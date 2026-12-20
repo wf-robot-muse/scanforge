@@ -1,0 +1,193 @@
+//! CLI integration tests: run the real `plyforge` binary and check exit
+//! codes, help/examples, switch aliases, batch partial failure, and
+//! output placement — the contract scripts and users rely on.
+
+use std::path::PathBuf;
+use std::process::{Command, Output};
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+static COUNTER: AtomicUsize = AtomicUsize::new(0);
+
+fn temp_dir(name: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!(
+        "plyforge-cli-test-{}-{}-{}",
+        std::process::id(),
+        name,
+        COUNTER.fetch_add(1, Ordering::SeqCst)
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+fn plyforge(args: &[&str], cwd: &PathBuf) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_plyforge"))
+        .args(args)
+        .current_dir(cwd)
+        .output()
+        .unwrap()
+}
+
+const MESH: &str = "\
+ply
+format ascii 1.0
+element vertex 4
+property float x
+property float y
+property float z
+element face 4
+property list uchar int vertex_indices
+end_header
+0 0 0
+1 0 0
+0 1 0
+0 0 1
+3 0 2 1
+3 0 1 3
+3 1 2 3
+3 2 0 3
+";
+
+const POINTS: &str = "\
+ply
+format ascii 1.0
+element vertex 3
+property float x
+property float y
+property float z
+end_header
+0 0 0
+1 1 1
+2 2 2
+";
+
+#[test]
+fn help_has_examples_and_version_works() {
+    let dir = temp_dir("help");
+    let out = plyforge(&["--help"], &dir);
+    assert!(out.status.success());
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(text.contains("EXAMPLES:"));
+    assert!(text.contains("plyforge scan.ply -u m"));
+    assert!(text.contains("--reduce"));
+    assert!(text.contains("RESUME:"));
+
+    let out = plyforge(&["-V"], &dir);
+    assert!(out.status.success());
+    assert!(String::from_utf8_lossy(&out.stdout).starts_with("plyforge "));
+}
+
+#[test]
+fn missing_units_refuses_with_exit_3() {
+    let dir = temp_dir("units");
+    std::fs::write(dir.join("mesh.ply"), MESH).unwrap();
+    let out = plyforge(&["mesh.ply"], &dir);
+    assert_eq!(out.status.code(), Some(3));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("Units not declared"));
+    assert!(!dir.join("mesh.dxf").exists(), "no output without units");
+}
+
+#[test]
+fn convert_with_aliases_and_output_forms() {
+    let dir = temp_dir("convert");
+    std::fs::write(dir.join("mesh.ply"), MESH).unwrap();
+    std::fs::write(dir.join("cloud.ply"), POINTS).unwrap();
+
+    // Short forms.
+    let out = plyforge(&["mesh.ply", "-u", "m"], &dir);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(dir.join("mesh.dxf").exists());
+
+    // Long forms with =value, explicit output file, scaled units.
+    let out = plyforge(
+        &[
+            "cloud.ply",
+            "--units=m:ft",
+            "--output=site.dxf",
+            "--mode=point",
+        ],
+        &dir,
+    );
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let dxf = std::fs::read_to_string(dir.join("site.dxf")).unwrap();
+    assert!(dxf.contains("POINT"));
+    assert!(dxf.contains("$INSUNITS"));
+}
+
+#[test]
+fn batch_partial_failure_continues_and_summarizes() {
+    let dir = temp_dir("batch");
+    std::fs::write(dir.join("good.ply"), MESH).unwrap();
+    std::fs::write(dir.join("bad.ply"), "this is not ply").unwrap();
+    std::fs::write(dir.join("also-good.ply"), POINTS).unwrap();
+
+    let out = plyforge(
+        &[
+            "good.ply",
+            "bad.ply",
+            "also-good.ply",
+            "-u",
+            "m",
+            "-o",
+            "converted/",
+        ],
+        &dir,
+    );
+    // First (only) failure is invalid PLY = exit 6.
+    assert_eq!(out.status.code(), Some(6));
+    assert!(dir.join("converted/good.dxf").exists());
+    assert!(dir.join("converted/also-good.dxf").exists());
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("2 converted, 1 failed, 3 total"));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("not a PLY file"));
+}
+
+#[test]
+fn wildcard_expansion_and_unknown_switch() {
+    let dir = temp_dir("wildcard");
+    std::fs::write(dir.join("a.ply"), MESH).unwrap();
+    std::fs::write(dir.join("b.ply"), POINTS).unwrap();
+    let out = plyforge(&["*.ply", "-u", "m", "-q"], &dir);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(dir.join("a.dxf").exists() && dir.join("b.dxf").exists());
+    // Quiet: no summaries on stdout.
+    assert!(out.stdout.is_empty());
+
+    let out = plyforge(&["a.ply", "-u", "m", "--bogus"], &dir);
+    assert_eq!(out.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("Unknown switch"));
+}
+
+#[test]
+fn invalid_option_values_are_descriptive() {
+    let dir = temp_dir("invalid");
+    std::fs::write(dir.join("mesh.ply"), MESH).unwrap();
+
+    let out = plyforge(&["mesh.ply", "-u", "furlongs"], &dir);
+    assert_eq!(out.status.code(), Some(4));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("Unknown unit"));
+
+    let out = plyforge(&["mesh.ply", "-u", "m", "-r", "banana"], &dir);
+    assert_eq!(out.status.code(), Some(4));
+
+    let out = plyforge(&["mesh.ply", "-u", "m", "-f", "obj"], &dir);
+    assert_eq!(out.status.code(), Some(4));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("DXF only"));
+
+    let out = plyforge(&["missing.ply", "-u", "m"], &dir);
+    assert_eq!(out.status.code(), Some(5));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("does not exist"));
+}

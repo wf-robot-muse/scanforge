@@ -1,0 +1,63 @@
+name: CI
+
+# Fast checks on every push/PR: formatting, clippy, unit + integration
+# tests for the core engine and CLI, JS syntax, and a WebAssembly build
+# of the web engine. Platform installers are built by build.yml /
+# macos.yml; the web deploy is pages.yml. Push/PR triggered only — no
+# manual dispatch dependency (deploy keys are git-transport only and
+# cannot dispatch workflows).
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test:
+    name: Test (core + CLI + web engine)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+          targets: wasm32-unknown-unknown
+
+      - name: Cache Rust build
+        uses: swatinem/rust-cache@v2
+
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+      - name: Clippy (core, CLI, wasm)
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Unit + integration tests
+        run: cargo test --workspace --exclude plyforge-wasm
+
+      - name: Build web engine (WebAssembly)
+        run: cargo build -p plyforge-wasm --target wasm32-unknown-unknown --release
+
+      - name: Set up Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Check frontend JavaScript syntax
+        run: npm run check:js
+
+      - name: CLI smoke test (help, units gate, convert)
+        run: |
+          cargo build --release -p plyforge-cli
+          ./target/release/plyforge --help | head -5
+          mkdir -p /tmp/smoke
+          printf 'ply\nformat ascii 1.0\nelement vertex 3\nproperty float x\nproperty float y\nproperty float z\nend_header\n0 0 0\n1 1 1\n2 2 2\n' > /tmp/smoke/cloud.ply
+          if ./target/release/plyforge /tmp/smoke/cloud.ply; then
+            echo "units gate failed: conversion ran without declared units"
+            exit 1
+          fi
+          ./target/release/plyforge /tmp/smoke/cloud.ply -u m
+          test -f /tmp/smoke/cloud.dxf
+          grep -q "POINT" /tmp/smoke/cloud.dxf

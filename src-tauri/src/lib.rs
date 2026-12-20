@@ -1,0 +1,320 @@
+//! PlyForge desktop GUI (Tauri 2) — command layer.
+//!
+//! The webview (`gui/`) is a clean single window; everything substantive
+//! happens here and in `plyforge-core`: inspecting dropped files,
+//! converting with progress events, cancellation, and the shared help
+//! text. The frontend never touches the filesystem directly — paths come
+//! from the native dialog plugin or drag-and-drop, and all user text is
+//! rendered as text, never HTML (input-security rule).
+//!
+//! Conversions run on a blocking worker thread so the window stays
+//! responsive; progress is emitted as `plyforge-progress` events,
+//! throttled to ~10/second. Cancel sets a flag the engine polls at chunk
+//! boundaries — the checkpoint is kept, so converting again resumes.
+
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use plyforge_core::{
+    convert_file, inspect_file, thousands, ConvertOptions, Mode, Progress, ProgressSink, Reduce,
+    Units, HELP_TEXT, VERSION,
+};
+use serde::{Deserialize, Serialize};
+use tauri::{AppHandle, Emitter, State};
+
+/// Shared cancellation flag for the running conversion batch.
+struct CancelFlag(Arc<AtomicBool>);
+
+/// Header facts for one file in the GUI list.
+#[derive(Serialize)]
+struct InspectDto {
+    path: String,
+    name: String,
+    description: String,
+    is_mesh: bool,
+    vertex_count: u64,
+    face_count: u64,
+}
+
+/// One file's outcome in a batch (success summary or descriptive error).
+#[derive(Serialize)]
+struct FileResultDto {
+    input: String,
+    output: String,
+    ok: bool,
+    message: String,
+    notes: Vec<String>,
+}
+
+/// Batch outcome returned to the frontend.
+#[derive(Serialize)]
+struct BatchDto {
+    results: Vec<FileResultDto>,
+    converted: usize,
+    failed: usize,
+}
+
+/// Conversion request from the frontend. Option strings are parsed by
+/// the same core parsers the CLI uses, so values and errors match
+/// everywhere (`units`: `m` or `m:ft`; `reduce`: ``, `25%`, `500000`).
+#[derive(Deserialize)]
+struct ConvertRequest {
+    paths: Vec<String>,
+    output_dir: Option<String>,
+    units: String,
+    mode: String,
+    reduce: String,
+    restart: bool,
+}
+
+/// Progress event payload for the GUI bar + numbers.
+#[derive(Serialize, Clone)]
+struct ProgressDto {
+    file_index: usize,
+    file_total: usize,
+    file_name: String,
+    stage: String,
+    done: u64,
+    total: u64,
+    output_bytes: u64,
+    resumed: bool,
+}
+
+/// Engine progress sink that forwards to the webview (throttled) and
+/// polls the shared cancel flag.
+struct GuiSink {
+    app: AppHandle,
+    cancel: Arc<AtomicBool>,
+    file_index: usize,
+    file_total: usize,
+    file_name: String,
+    last_emit: Instant,
+}
+
+impl ProgressSink for GuiSink {
+    fn progress(&mut self, progress: &Progress) {
+        if self.last_emit.elapsed() < Duration::from_millis(100)
+            && progress.done < progress.total
+        {
+            return;
+        }
+        self.last_emit = Instant::now();
+        let _ = self.app.emit(
+            "plyforge-progress",
+            ProgressDto {
+                file_index: self.file_index,
+                file_total: self.file_total,
+                file_name: self.file_name.clone(),
+                stage: progress.stage.label().to_string(),
+                done: progress.done,
+                total: progress.total,
+                output_bytes: progress.output_bytes,
+                resumed: progress.resumed,
+            },
+        );
+    }
+
+    fn cancelled(&self) -> bool {
+        self.cancel.load(Ordering::SeqCst)
+    }
+}
+
+/// Inspect one PLY file for the file list (detected type + counts).
+#[tauri::command]
+fn inspect(path: String) -> Result<InspectDto, String> {
+    let path_buf = PathBuf::from(&path);
+    let info = inspect_file(&path_buf).map_err(|e| e.message)?;
+    Ok(InspectDto {
+        name: path_buf
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| path.clone()),
+        description: info.describe(),
+        is_mesh: info.is_mesh,
+        vertex_count: info.vertex_count,
+        face_count: info.face_count,
+        path,
+    })
+}
+
+/// The shared help text, identical to `plyforge --help`.
+#[tauri::command]
+fn help_text() -> String {
+    format!(
+        "{HELP_TEXT}\nABOUT:\n    PlyForge {VERSION} — © Wade Feltman. Licensed under the Apache License, Version 2.0.\n"
+    )
+}
+
+/// PlyForge version for the About line.
+#[tauri::command]
+fn version() -> String {
+    VERSION.to_string()
+}
+
+/// Request cancellation of the running batch. The engine stops at the
+/// next chunk boundary and keeps its checkpoint for resume.
+#[tauri::command]
+fn cancel_conversion(state: State<'_, CancelFlag>) {
+    state.0.store(true, Ordering::SeqCst);
+}
+
+/// Convert every requested file. One bad file does not stop the batch;
+/// each result carries its summary or descriptive error.
+#[tauri::command]
+async fn convert_files(
+    app: AppHandle,
+    state: State<'_, CancelFlag>,
+    request: ConvertRequest,
+) -> Result<BatchDto, String> {
+    // Parse options with the core parsers (identical errors to the CLI).
+    if request.units.trim().is_empty() {
+        return Err(plyforge_core::units::missing_units_error().message);
+    }
+    let units = Units::parse(&request.units).map_err(|e| e.message)?;
+    let mode = Mode::parse(&request.mode).map_err(|e| e.message)?;
+    let reduce = if request.reduce.trim().is_empty() {
+        None
+    } else {
+        Some(Reduce::parse(&request.reduce).map_err(|e| e.message)?)
+    };
+    if request.paths.is_empty() {
+        return Err(
+            "No files selected. Drop PLY files onto the window or use Add files… first."
+                .to_string(),
+        );
+    }
+
+    let cancel = state.0.clone();
+    cancel.store(false, Ordering::SeqCst);
+
+    // The engine is CPU/IO-bound and synchronous; run it off the UI
+    // thread so progress events and Cancel stay live.
+    let batch = tauri::async_runtime::spawn_blocking(move || {
+        let options = ConvertOptions {
+            mode,
+            units,
+            reduce,
+            restart: request.restart,
+        };
+        let total = request.paths.len();
+        let mut results = Vec::new();
+        let mut converted = 0usize;
+
+        for (index, input) in request.paths.iter().enumerate() {
+            let input_path = PathBuf::from(input);
+            let output_path = match &request.output_dir {
+                Some(dir) if !dir.trim().is_empty() => {
+                    let mut name = input_path.clone();
+                    name.set_extension("dxf");
+                    PathBuf::from(dir).join(
+                        name.file_name()
+                            .map(|n| n.to_os_string())
+                            .unwrap_or_else(|| "output.dxf".into()),
+                    )
+                }
+                _ => {
+                    let mut path = input_path.clone();
+                    path.set_extension("dxf");
+                    path
+                }
+            };
+            let file_name = input_path
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| input.clone());
+            let mut sink = GuiSink {
+                app: app.clone(),
+                cancel: cancel.clone(),
+                file_index: index + 1,
+                file_total: total,
+                file_name,
+                last_emit: Instant::now() - Duration::from_secs(1),
+            };
+            match convert_file(&input_path, &output_path, &options, &mut sink) {
+                Ok(summary) => {
+                    converted += 1;
+                    let mut message = format!(
+                        "{} vertices in",
+                        thousands(summary.vertices_in)
+                    );
+                    if summary.mode_used == Mode::Mesh {
+                        message += &format!(
+                            ", {} faces in, {} faces out in {} polyface {}",
+                            thousands(summary.faces_in),
+                            thousands(summary.faces_out),
+                            thousands(summary.entities_out),
+                            if summary.entities_out == 1 {
+                                "entity"
+                            } else {
+                                "entities"
+                            }
+                        );
+                    } else {
+                        message += &format!(
+                            ", {} points out",
+                            thousands(summary.points_out)
+                        );
+                    }
+                    if summary.colors_preserved {
+                        message += ", colors preserved";
+                    }
+                    if summary.resumed {
+                        message += ", resumed from checkpoint";
+                    }
+                    message += &format!(
+                        ". Output {} bytes in {:.2}s.",
+                        thousands(summary.output_bytes),
+                        summary.elapsed_secs
+                    );
+                    results.push(FileResultDto {
+                        input: input.clone(),
+                        output: output_path.display().to_string(),
+                        ok: true,
+                        message,
+                        notes: summary.notes,
+                    });
+                }
+                Err(error) => {
+                    results.push(FileResultDto {
+                        input: input.clone(),
+                        output: output_path.display().to_string(),
+                        ok: false,
+                        message: error.message,
+                        notes: Vec::new(),
+                    });
+                }
+            }
+            if cancel.load(Ordering::SeqCst) {
+                break;
+            }
+        }
+
+        BatchDto {
+            failed: results.iter().filter(|r| !r.ok).count(),
+            converted,
+            results,
+        }
+    })
+    .await
+    .map_err(|e| format!("Conversion worker failed unexpectedly: {e}"))?;
+
+    Ok(batch)
+}
+
+/// Build and run the Tauri application.
+pub fn run() {
+    tauri::Builder::default()
+        .plugin(tauri_plugin_dialog::init())
+        .manage(CancelFlag(Arc::new(AtomicBool::new(false))))
+        .invoke_handler(tauri::generate_handler![
+            inspect,
+            help_text,
+            version,
+            cancel_conversion,
+            convert_files
+        ])
+        .run(tauri::generate_context!())
+        .expect("PlyForge GUI failed to start");
+}

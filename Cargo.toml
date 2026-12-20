@@ -1,0 +1,37 @@
+# PlyForge workspace.
+#
+# Members:
+#   crates/plyforge-core  - the converter engine (PLY in, DXF out). No
+#                           external dependencies, so it compiles anywhere
+#                           Rust does, including WebAssembly.
+#   crates/plyforge-cli   - the `plyforge` command-line binary.
+#   crates/plyforge-wasm  - WebAssembly bindings used by the web version.
+#
+# src-tauri (the desktop GUI) is intentionally NOT a workspace member: it
+# needs platform GUI libraries (WebKitGTK on Linux, etc.) that the core,
+# CLI, and web builds should never have to wait for. It depends on
+# plyforge-core by path and is built by its own CI jobs.
+
+[workspace]
+resolver = "2"
+members = [
+    "crates/plyforge-core",
+    "crates/plyforge-cli",
+    "crates/plyforge-wasm",
+]
+exclude = ["src-tauri"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+authors = ["Wade Feltman"]
+repository = "https://github.com/wf-robot-muse/plyforge"
+
+# Release profile tuned for a small, fast converter binary. The workload is
+# streaming text/binary transformation, so LTO + one codegen unit is worth
+# the extra compile time in CI.
+[profile.release]
+lto = true
+codegen-units = 1
+opt-level = 3

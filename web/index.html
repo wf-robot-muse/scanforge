@@ -1,0 +1,125 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>PlyForge — PLY to AutoCAD DXF</title>
+<meta name="description" content="Convert PLY mesh and point-cloud files to AutoCAD DXF in your browser. Files convert locally — nothing is uploaded.">
+<link rel="icon" href="favicon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<main>
+  <header>
+    <img src="logo.png" alt="PlyForge logo">
+    <div>
+      <h1>Ply<span>Forge</span></h1>
+      <p>Convert PLY mesh / point-cloud files to AutoCAD DXF — locally in
+         your browser, nothing is uploaded</p>
+    </div>
+    <div class="spacer"></div>
+    <button id="help-btn" type="button">Help</button>
+  </header>
+
+  <section class="card">
+    <div id="dropzone" role="button" tabindex="0">
+      <strong>Drop .ply files here</strong><br>
+      or click to choose files — mesh or point cloud, detected automatically
+    </div>
+    <input id="file-input" type="file" accept=".ply" multiple hidden>
+    <ul id="files"></ul>
+  </section>
+
+  <section class="card">
+    <div class="options">
+      <div class="field">
+        <label for="units-source">Units (required)</label>
+        <div class="units-row">
+          <select id="units-source">
+            <option value="">Select units…</option>
+            <option value="mm">millimeters (mm)</option>
+            <option value="cm">centimeters (cm)</option>
+            <option value="m">meters (m)</option>
+            <option value="km">kilometers (km)</option>
+            <option value="in">inches (in)</option>
+            <option value="ft">feet (ft)</option>
+            <option value="yd">yards (yd)</option>
+            <option value="mi">miles (mi)</option>
+          </select>
+          <span class="arrow">&rarr;</span>
+          <select id="units-target" aria-label="Target units">
+            <option value="">same</option>
+            <option value="mm">mm</option>
+            <option value="cm">cm</option>
+            <option value="m">m</option>
+            <option value="km">km</option>
+            <option value="in">in</option>
+            <option value="ft">ft</option>
+            <option value="yd">yd</option>
+            <option value="mi">mi</option>
+          </select>
+        </div>
+        <div class="hint">PLY files carry no units, so PlyForge never guesses.
+          Source only = label the DXF, coordinates unchanged. Source &rarr; target
+          = scale coordinates and label the target.</div>
+      </div>
+
+      <div class="field">
+        <label for="mode">Mode</label>
+        <select id="mode">
+          <option value="auto">Auto-detect (recommended)</option>
+          <option value="mesh">Mesh</option>
+          <option value="point">Point cloud</option>
+        </select>
+        <div class="hint">Forcing the wrong mode is an error, never a silent
+          conversion.</div>
+      </div>
+
+      <div class="field">
+        <label for="reduce-kind">Reduce</label>
+        <div class="reduce-row">
+          <select id="reduce-kind">
+            <option value="">Off — keep everything</option>
+            <option value="percent">Keep percent</option>
+            <option value="count">Target count</option>
+          </select>
+          <input id="reduce-value" type="number" min="1" step="any"
+                 placeholder="25 or 500000" disabled>
+        </div>
+        <div class="hint">Percent kept (25 = keep a quarter) or target
+          faces/points (500000). Mesh simplification is approximate; the
+          summary reports the achieved count.</div>
+      </div>
+
+      <div class="field">
+        <label>Output</label>
+        <div class="hint" style="margin-top:0">Each converted file downloads as
+          <em>name.dxf</em>. Very large files convert faster in the desktop app,
+          which also resumes interrupted conversions; the web version converts
+          in one pass in this tab.</div>
+      </div>
+    </div>
+  </section>
+
+  <button id="convert" type="button" disabled>Select units to convert</button>
+
+  <div class="progress-wrap" id="progress-wrap">
+    <div class="progress-track"><div id="progress-bar"></div></div>
+    <div id="progress-text"></div>
+  </div>
+
+  <section class="card" id="results"></section>
+
+  <footer id="about"></footer>
+</main>
+
+<dialog id="help-dialog">
+  <div class="dialog-body"><pre id="help-text"></pre></div>
+  <div class="dialog-actions">
+    <button id="help-close" type="button">Close</button>
+  </div>
+</dialog>
+
+<script type="module" src="app.js"></script>
+</body>
+</html>

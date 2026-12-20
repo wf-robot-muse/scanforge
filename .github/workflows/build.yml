@@ -1,0 +1,171 @@
+name: Build
+
+# Platform builds: Windows (CLI + NSIS installer), Linux (CLI + deb /
+# AppImage). macOS lives in macos.yml on its own so a scarce macOS
+# runner can never hold a release hostage (standing 5-minute rule: if a
+# macOS job has not acquired a runner in 5 minutes, cancel that run and
+# move forward with the platforms that are working; no retry watches).
+#
+# Push to main builds artifacts; pushing a v* tag also publishes a
+# GitHub Release with the Windows/Linux artifacts attached. The macOS
+# DMG is attached to the release when its workflow lands.
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: Build (${{ matrix.name }})
+    runs-on: ${{ matrix.platform }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Windows
+            platform: windows-latest
+            bundles: nsis
+            artifact: plyforge-windows
+          - name: Linux x64
+            platform: ubuntu-latest
+            bundles: deb,appimage
+            artifact: plyforge-linux-x64
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Linux system dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libwebkit2gtk-4.1-dev \
+            build-essential \
+            curl \
+            wget \
+            file \
+            libxdo-dev \
+            libssl-dev \
+            libayatana-appindicator3-dev \
+            librsvg2-dev
+
+      - name: Set up Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust build
+        uses: swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            .
+            src-tauri
+
+      - name: Build CLI
+        run: cargo build --release -p plyforge-cli
+
+      - name: Install Tauri CLI
+        run: npm install
+
+      - name: Build desktop app (${{ matrix.bundles }})
+        run: npx tauri build --bundles ${{ matrix.bundles }}
+
+      # Windows signing: Wade's self-signed certificate (CN=Wade
+      # Feltman), the same one used for GoodEnoughCraft and Zero Light.
+      # The encrypted PFX is committed at signing/; only its password is
+      # a repo secret (WINDOWS_CERT_PASSWORD). The step verifies the
+      # certificate fingerprint before signing anything, and skips with
+      # a loud warning if the secret is not set yet (unsigned build)
+      # rather than failing the release. Self-signing is tamper
+      # evidence only — SmartScreen may still warn on other machines.
+      - name: Sign Windows bundles
+        if: matrix.name == 'Windows'
+        shell: pwsh
+        env:
+          WINDOWS_CERT_PASSWORD: ${{ secrets.WINDOWS_CERT_PASSWORD }}
+        run: |
+          if (-not $env:WINDOWS_CERT_PASSWORD) {
+            Write-Warning "WINDOWS_CERT_PASSWORD secret is not set - shipping UNSIGNED Windows build"
+            exit 0
+          }
+          $expected = "AFFAFC91081572F081C9F0783A59595E61F4BE00D8F377CA5582DD3D52CE62B3"
+          $secure = ConvertTo-SecureString $env:WINDOWS_CERT_PASSWORD -AsPlainText -Force
+          $cert = Import-PfxCertificate -FilePath "signing/wade-feltman-codesign.pfx" -CertStoreLocation Cert:\CurrentUser\My -Password $secure
+          $sha256 = [System.BitConverter]::ToString($cert.GetCertHash([System.Security.Cryptography.HashAlgorithmName]::SHA256)).Replace("-", "")
+          if ($sha256 -ne $expected) {
+            Write-Error "Signing certificate fingerprint mismatch: got $sha256"
+            exit 1
+          }
+          $signtool = Get-ChildItem "C:\Program Files (x86)\Windows Kits\10\bin\*\x64\signtool.exe" | Sort-Object FullName -Descending | Select-Object -First 1 -ExpandProperty FullName
+          if (-not $signtool) { Write-Error "signtool.exe not found"; exit 1 }
+          $targets = @()
+          $targets += Get-ChildItem "src-tauri/target/release/bundle/nsis/*.exe" -ErrorAction SilentlyContinue
+          $targets += Get-Item "target/release/plyforge.exe" -ErrorAction SilentlyContinue
+          if (-not $targets) { Write-Error "No Windows binaries found to sign"; exit 1 }
+          foreach ($t in $targets) {
+            & $signtool sign /sha1 $cert.Thumbprint /fd SHA256 /tr http://timestamp.digicert.com /td SHA256 $t.FullName
+            if ($LASTEXITCODE -ne 0) { Write-Error "signtool failed for $($t.FullName)"; exit 1 }
+            $sig = Get-AuthenticodeSignature $t.FullName
+            $signerSha = [System.BitConverter]::ToString($sig.SignerCertificate.GetCertHash([System.Security.Cryptography.HashAlgorithmName]::SHA256)).Replace("-", "")
+            if ($signerSha -ne $expected) {
+              Write-Error "Signed file $($t.Name) does not carry the expected certificate"
+              exit 1
+            }
+            Write-Host "Signed and verified: $($t.Name)"
+          }
+
+      - name: Stage artifacts
+        shell: bash
+        run: |
+          mkdir -p dist-artifacts
+          if [ "${{ runner.os }}" = "Windows" ]; then
+            cp target/release/plyforge.exe dist-artifacts/
+            cp src-tauri/target/release/bundle/nsis/*.exe dist-artifacts/
+          else
+            cp target/release/plyforge dist-artifacts/
+            cp src-tauri/target/release/bundle/deb/*.deb dist-artifacts/ || true
+            cp src-tauri/target/release/bundle/appimage/*.AppImage dist-artifacts/ || true
+          fi
+          ls -la dist-artifacts
+
+      - name: Upload artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.artifact }}
+          path: dist-artifacts/*
+          if-no-files-found: error
+
+  release:
+    name: Publish release
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download build artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: release-assets/*
+          generate_release_notes: true
+          body: |
+            PlyForge converts PLY mesh / point-cloud files to AutoCAD DXF.
+
+            - Windows: NSIS installer + standalone `plyforge.exe` CLI
+            - Linux: .deb / AppImage + standalone `plyforge` CLI
+            - macOS: DMG attached when the macOS build lands
+            - Web: https://wf-robot-muse.github.io/plyforge/
+
+            Units must be declared (PLY carries none): `-u m` labels,
+            `-u m:ft` scales. See the README for the full guide.

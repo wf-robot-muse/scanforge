@@ -1,0 +1,12 @@
+<!-- PlyForge logo A: faceted P. Dark slate #1f2937 + forge orange #f97316.
+     Master vector; PNG/ICO/ICNS icon sets are generated from this geometry. -->
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100">
+  <rect x="2" y="2" width="96" height="96" rx="22" fill="#1f2937"/>
+  <polygon points="30,20 45,20 45,80 30,80" fill="#e5e7eb"/>
+  <polygon points="45,20 66,20 56,34 45,34" fill="#f97316"/>
+  <polygon points="66,20 82,34 70,34 56,34" fill="#fdba74"/>
+  <polygon points="82,34 82,50 70,50 70,34" fill="#e5e7eb"/>
+  <polygon points="82,50 66,62 56,50 70,50" fill="#9ca3af"/>
+  <polygon points="45,50 56,50 66,62 45,62" fill="#d1d5db"/>
+  <polygon points="56,34 70,34 70,50 56,50" fill="#1f2937"/>
+</svg>

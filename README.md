@@ -1,0 +1,400 @@
+# PlyForge
+
+**Convert PLY files — mesh or point cloud — to AutoCAD-compatible DXF.**
+Desktop app (macOS / Windows / Linux), command-line tool, and web version,
+all sharing one Rust converter engine. Large files stream with bounded
+memory, interrupted conversions resume automatically, and every failure
+explains why it happened and what to do about it.
+
+![PlyForge logo](assets/logo-1024.png)
+
+- **Web version:** https://wf-robot-muse.github.io/plyforge/ — files convert
+  locally in your browser; nothing is uploaded.
+- **Desktop + CLI downloads:** [GitHub Releases](https://github.com/wf-robot-muse/plyforge/releases)
+
+---
+
+## Why PlyForge exists
+
+PLY is the interchange format photogrammetry and scanning tools export
+(Metashape, CloudCompare, MeshLab, …). AutoCAD does not read PLY. The usual
+workarounds — a heavyweight GIS suite, a Python script that loads the whole
+file into RAM, or a web converter you upload client data to — are all worse
+than they need to be, especially when a scan is hundreds of megabytes and
+millions of faces.
+
+PlyForge does one job carefully:
+
+- **Mesh PLY → DXF polyface mesh**, **point-cloud PLY → DXF POINT entities**,
+  detected automatically from the file.
+- **Geometry and true color preserved exactly** (vertex colors, and face
+  colors when the PLY carries them).
+- **Streaming, bounded memory.** Records are processed in chunks; vertices
+  spill to a temporary file during mesh conversion. A multi-gigabyte scan
+  converts in roughly the same RAM as a kilobyte test file.
+- **Resumable.** Interrupted conversions (crash, cancel, power loss, disk
+  full) resume automatically on re-run from a checkpoint. The finished
+  `.dxf` only appears when conversion completes — a partial file is never
+  mistaken for a finished drawing.
+- **Units are never guessed** (see below).
+- **Descriptive errors.** Every failure says what PlyForge was doing, why it
+  failed, and what to do — including the record index and byte offset for
+  corrupt files.
+- **Progress everywhere:** bar + stage, counts, throughput, ETA, and output
+  size in both the GUI and the CLI.
+
+DXF is the output because it is AutoCAD's open interchange format: AutoCAD
+opens it natively and can save-as DWG from there. DWG itself is proprietary
+and would require a commercial or GPL SDK, so PlyForge does not write it.
+
+## Install
+
+### Desktop app
+
+Download the installer for your platform from
+[Releases](https://github.com/wf-robot-muse/plyforge/releases):
+
+- **Windows:** `PlyForge_0.1.0_x64-setup.exe` (NSIS, per-user install)
+- **macOS:** `PlyForge_0.1.0_aarch64.dmg` (Apple Silicon)
+- **Linux:** `.deb` or `.AppImage`
+
+The Windows binaries are signed with the author's self-signed certificate
+(tamper evidence; SmartScreen may still warn because the certificate is not
+from a commercial CA). The macOS build is not notarized; on first launch,
+right-click → Open if Gatekeeper objects.
+
+### Command line
+
+The standalone `plyforge` binary ships in every release next to the
+installers (`plyforge.exe` on Windows, `plyforge-macos` on macOS). Put it
+anywhere on your `PATH`. It has no runtime dependencies.
+
+### Web
+
+Open https://wf-robot-muse.github.io/plyforge/ — no install. The converter
+engine runs as WebAssembly in your tab; files never leave your machine. The
+one desktop-only feature is checkpoint/resume (a browser tab has nowhere
+durable to keep a checkpoint), and very large files convert faster in the
+desktop app.
+
+## Using the desktop app / web version
+
+1. **Drop `.ply` files** onto the window (or click to choose). Each file
+   shows what was detected: mesh or point cloud, vertex/face counts, format,
+   and whether it carries colors. A file that cannot be read says why,
+   right in the list.
+2. **Declare the units** (required — see [Units](#units-the-part-ply-leaves-out)).
+   The Convert button stays disabled until you do.
+3. Optionally set **Mode** (auto-detect is right almost always), **Reduce**
+   (keep a percent, or target a face/point count), and an **output folder**
+   (default: beside each input).
+4. **Convert.** The progress bar shows file *n* of total, stage, percent,
+   records processed, throughput, ETA, and output size. Cancel keeps the
+   checkpoint; converting again resumes.
+5. Results list each file's outcome. **Details** expanders carry the honest
+   notes: data DXF cannot hold, achieved reduction, resume notes.
+
+The **Help** button shows the same help text as `plyforge --help`, examples
+included.
+
+## Using the command line
+
+```
+plyforge [OPTIONS] <input.ply> [more.ply ...]
+```
+
+Every switch has a short and long form that do exactly the same thing, and
+accepts `--name value` or `--name=value`.
+
+| Switch | Meaning |
+|---|---|
+| `-o, --output <file\|folder>` | Output destination. Default: beside each input, same name, `.dxf`. Multiple inputs need a folder (created if missing). |
+| `-f, --format <format>` | Output format. v1 writes `dxf` (default and only choice); the switch exists so future formats don't break scripts. |
+| `-m, --mode <auto\|mesh\|point>` | Geometry kind. `auto` (default) detects from the file. Forcing the wrong mode is an error, not a silent conversion. |
+| `-r, --reduce <percent%\|count>` | Reduce detail: `-r 25%` keeps a quarter; `-r 500000` targets ~500k faces/points. |
+| `-u, --units <unit\|source:target>` | Declared units. **Required.** See below. |
+| `--restart` | Discard any checkpoint and convert from scratch. |
+| `-q, --quiet` | Suppress progress bar and summaries. Errors still print. |
+| `-h, --help` | Full help with examples. |
+| `-V, --version` | Version. |
+
+### Examples
+
+```sh
+# Convert scan.ply (meters) to scan.dxf, labelled meters, coordinates unchanged
+plyforge scan.ply -u m
+
+# Convert meters to feet (coordinates scaled), write site.dxf
+plyforge scan.ply -u m:ft -o site.dxf
+
+# Keep 25% of the mesh faces for a lighter DXF
+plyforge mesh.ply -u ft -r 25%
+
+# Thin a point cloud to about 500,000 points
+plyforge cloud.ply -u m -r 500000
+
+# Batch-convert every PLY into converted/ (one bad file doesn't stop the batch)
+plyforge *.ply -u m -o converted/
+```
+
+Wildcards (`*`, `?`) are expanded by PlyForge itself, so they behave the
+same on Windows, macOS, and Linux. Output defaults to the input's folder and
+name with a `.dxf` extension.
+
+Progress is a single updating line on stderr (suppressed by `-q` and when
+stderr is not a terminal, so scripts and logs stay clean):
+
+```
+[2/5] scan.ply writing mesh [########------------] 42% 1,234,567/2,940,000 850,000/s ETA 2s out 48.2 MB elapsed 3.1s
+```
+
+## Units: the part PLY leaves out
+
+**PLY files carry no unit information.** A coordinate of `1.0` might be a
+meter, a foot, or a millimeter, and nothing in the file says which. Guessing
+wrong produces a drawing at the wrong size with no warning — the worst kind
+of error in CAD work. So PlyForge refuses to convert until you declare the
+units, in every front-end. Two forms:
+
+- **`-u m`** — "the PLY coordinates are meters." Coordinates are copied
+  **unchanged** and the DXF header declares meters (AutoCAD `INSUNITS`).
+  This is *label only*: insert that DXF into a feet-based drawing and
+  AutoCAD rescales on insert, because the label tells it to. Nothing is
+  lost and the numbers stay exactly as the PLY had them.
+- **`-u m:ft`** — "the PLY is meters; give me feet." Coordinates are
+  **scaled** during conversion (×3.28084) and the DXF is labelled feet.
+
+Scaling only ever happens when you explicitly name a different target unit,
+so there is no silent double-scaling risk. If source and target are the
+same, the two forms are identical.
+
+Supported units: `mm`, `cm`, `m`, `km`, `in`, `ft`, `yd`, `mi` — full names
+work too (`-u meters`, `-u feet`, `-u meters:feet`). Feet and miles use the
+exact international definitions (1 ft = 0.3048 m, 1 mi = 1609.344 m).
+
+In the GUI/web version the same choice is two dropdowns: source (required)
+→ target (default "same" = label only).
+
+## Reduction (`--reduce`)
+
+Reduction deliberately lowers detail to shrink the output — important
+because DXF is a text format (much larger than binary PLY) and because
+AutoCAD slows down hard with millions of POINT entities or mesh faces.
+
+Two forms, both accepted everywhere:
+
+- **Percent kept:** `-r 25%` keeps a quarter of the faces/points.
+- **Target count:** `-r 500000` aims for about half a million, whatever the
+  input size. Better when you know what your CAD session can handle.
+
+How it works, honestly:
+
+- **Point clouds** are thinned by even-spread stride selection. The kept
+  count is exact, the spread is uniform, and it streams.
+- **Meshes** are simplified by **vertex clustering**: vertices falling in
+  the same grid cell merge to their centroid (colors averaged), faces that
+  collapse to a line or point drop out, and exact duplicate faces are
+  removed. The grid size is derived from your target, memory is
+  proportional to the *target* cluster count (not the input size), and the
+  summary reports the face count actually achieved — clustering is
+  approximate by nature, and PlyForge says so rather than pretending
+  otherwise.
+
+Asking to reduce to more than the input has is an error with an explanation,
+not a no-op. `-r 100%` is an explicit no-op.
+
+## Resume: interrupted conversions finish themselves
+
+Conversions write to `<output>.partial` with a
+`<output>.plyforge-checkpoint.json` beside it recording the input identity
+(path, size, modification time, header hash), the options, the next record
+index, the input byte offset, and the durable output byte count.
+Checkpoints are written at chunk boundaries after flushing.
+
+- **Re-running the same conversion resumes automatically** — the partial
+  file is truncated to the last durable byte (anything beyond it may be
+  torn) and conversion continues. The summary notes the resume.
+- **`--restart`** (or the GUI checkbox) discards the checkpoint and starts
+  fresh.
+- **If the input or options changed** since the interruption, PlyForge
+  refuses to resume and explains exactly what changed — resuming would
+  splice two different conversions into one DXF.
+- **The finished `.dxf` only appears via rename of a complete file.** A
+  crash, cancel, or disk-full never leaves a corrupt file that looks
+  finished.
+- Batch mode: each file checkpoints independently; one bad file does not
+  stop the batch, and the final summary lists failures with reasons.
+
+Temporary spill files (`*.plyforge-spill`, `*.plyforge-remap`) may appear
+beside the output during mesh conversion; they are rebuildable scratch and
+are removed on completion.
+
+## What is preserved, and the honest limits
+
+Preserved exactly:
+
+- Geometry (vertex positions; face winding; quads stay quads, n-gons are
+  fan-triangulated because DXF polyface faces hold at most 4 vertices).
+- True color: vertex colors (and per-face colors when present), written as
+  DXF group code 420.
+- Declared units in the DXF header (`INSUNITS` + `MEASUREMENT`).
+
+DXF mesh/point entities **cannot** store, so PlyForge reports and drops:
+
+- Vertex normals.
+- UV texture coordinates / texture mapping.
+- Alpha/transparency (DXF true color has no alpha channel).
+- Non-geometry PLY elements (only `vertex` and `face` convert).
+
+Other limits worth knowing:
+
+- **Large meshes split into multiple polyface entities** of at most 30,000
+  vertices each, because some DXF readers treat polyface vertex indices as
+  16-bit. AutoCAD shows them as one continuous mesh; boundary vertices
+  repeat between entities.
+- **Point clouds become individual POINT entities.** AutoCAD's native point
+  cloud format (Recap RCP/RCS) is proprietary. Millions of POINTs make
+  AutoCAD crawl — use `--reduce` for very large clouds.
+- **DXF is text**, so output is typically much larger than binary PLY input.
+  Plan disk space accordingly; if the disk fills, the error says so and the
+  checkpoint lets you resume after freeing space.
+- Input PLY may be ASCII or binary (little- or big-endian), with the classic
+  (`uchar`, `float`) or sized (`uint8`, `float32`) property type names.
+  Colors may be byte or float (0.0–1.0), `red/green/blue` or
+  `diffuse_red/...`.
+
+## Errors and exit codes
+
+Every failure explains what PlyForge was doing, **why** it failed, and what
+to do about it. Examples:
+
+```
+Error: "scan.ply" is truncated: the header declares 4,200,000 "vertex"
+records but the file ends after 3,871,204 (byte 58,234,112). The file is
+likely an incomplete export or download. Re-export or re-download it and
+try again; no output was finalized.
+```
+
+```
+Error: Units not declared, so PlyForge will not convert. PLY files carry
+no unit information — a coordinate of 1.0 could be a meter, a foot, or a
+millimeter, and guessing wrong would silently produce a drawing at the
+wrong size. Declare the units: -u m labels the output meters without
+changing coordinates; -u m:ft converts meters to feet. ...
+```
+
+CLI exit codes are stable and per-category, so scripts can react to the
+*kind* of failure. In a batch, the exit code is that of the first failure.
+
+| Code | Meaning |
+|---|---|
+| 0 | Success |
+| 2 | Usage error (unknown switch, missing value, …) |
+| 3 | Units not declared |
+| 4 | Invalid option value |
+| 5 | Input unreadable (missing, permission, folder given, …) |
+| 6 | Invalid PLY (corrupt structure, bad indices, non-finite coordinates, …) |
+| 7 | Truncated PLY |
+| 8 | Unsupported PLY feature (named in the message) |
+| 9 | Mode mismatch (`--mode` disagrees with the file) |
+| 10 | Output unwritable (permission, locked/open in AutoCAD, bad path) |
+| 11 | Disk full |
+| 12 | Checkpoint mismatch (input/options changed; use `--restart`) |
+| 13 | Reduce target too large |
+| 14 | Cancelled (checkpoint kept; re-run resumes) |
+| 15 | Internal error |
+
+## Architecture
+
+One Rust engine, three front-ends. The architecture is multi-format from
+the start — importer/exporter modules around a streaming core — with DXF
+the only exporter in v1.
+
+```
+crates/
+  plyforge-core/    The engine. Zero external dependencies.
+    src/ply.rs      Streaming PLY reader (ASCII + binary LE/BE),
+                    untrusted-input validation, exact byte offsets.
+    src/dxf.rs      Streaming DXF writer (POINT, polyface, INSUNITS).
+    src/convert.rs  Pipeline: units, reduction, checkpoint/resume,
+                    progress, summaries.
+    src/units.rs    Unit declaration, labelling, scaling.
+    src/error.rs    Descriptive error categories + exit codes.
+    src/help.rs     The one help text shared by CLI, GUI, and web.
+  plyforge-cli/     The `plyforge` binary: switch parsing (short/long
+                    aliases), wildcard expansion, progress bar, batch.
+  plyforge-wasm/    WebAssembly bindings for the web version.
+src-tauri/          Desktop GUI (Tauri 2): command layer over the core.
+gui/                Desktop frontend (dependency-free HTML/CSS/JS).
+web/                Web frontend; pkg/ (WASM) is generated in CI.
+assets/             Logo master (SVG) and renders.
+signing/            Encrypted Windows signing certificate (password is a
+                    CI secret; see build.yml).
+.github/workflows/  CI, platform builds, macOS, Pages deploy.
+```
+
+Design rules the code follows:
+
+- **Bounded memory.** Chunked records, spill files for mesh vertices,
+  reduction memory proportional to the target. The core has zero
+  dependencies so it builds identically for desktop and WebAssembly.
+- **Untrusted input.** Every count, length, and index from a file is
+  range-checked before it sizes an allocation or an offset; header size,
+  line length, list lengths, and face indices all have hard caps. Front-ends
+  render file-derived text as text, never HTML.
+- **Fully documented code.** Module docs explain *why*, doc comments cover
+  public items, and non-obvious logic carries plain-language comments.
+  `cargo doc --open` renders the engine docs.
+
+### Building from source
+
+Prerequisites: Rust (stable), Node 22 (Tauri CLI only — the frontend itself
+has no dependencies).
+
+```sh
+# Core + CLI + tests
+cargo test --workspace --exclude plyforge-wasm
+cargo build --release -p plyforge-cli        # target/release/plyforge
+
+# Desktop app (needs platform webview libraries; see Tauri prerequisites)
+npm install
+npx tauri build                              # installers in src-tauri/target/release/bundle/
+
+# Web version
+cargo install wasm-pack   # or use a prebuilt wasm-pack binary
+wasm-pack build crates/plyforge-wasm --target web --release --out-dir ../../web/pkg
+# then serve web/ with any static file server
+```
+
+### CI and releases
+
+GitHub Actions, push-triggered (no manual dispatch dependency):
+
+- **`ci.yml`** — every push/PR: `cargo fmt --check`, clippy with warnings
+  denied, unit + integration tests, WebAssembly build, frontend JS syntax
+  check, CLI smoke test (including the units gate).
+- **`build.yml`** — Windows (CLI + NSIS, signed when the
+  `WINDOWS_CERT_PASSWORD` secret is set, with certificate fingerprint
+  verification) and Linux (CLI + deb/AppImage). Pushing a `v*` tag publishes
+  a GitHub Release with those artifacts.
+- **`macos.yml`** — macOS Apple Silicon DMG + CLI on `macos-15`, decoupled
+  so a scarce macOS runner never holds a release hostage; the DMG attaches
+  to the release when it lands.
+- **`pages.yml`** — builds the WASM package and deploys `web/` to GitHub
+  Pages. (Pages is enabled once by hand in Settings → Pages; a failed
+  deploy job is never re-run — a fresh push replaces it, because re-running
+  duplicates the Pages artifact and wedges the deploy.)
+
+Version numbers live in the workspace `Cargo.toml`, `src-tauri/Cargo.toml`,
+`src-tauri/tauri.conf.json`, and `package.json`, and are kept in agreement.
+
+## License
+
+PlyForge is licensed under the **Apache License, Version 2.0** — see
+[LICENSE](LICENSE) and [NOTICE](NOTICE).
+
+In plain language: you may use, copy, modify, and share this code, including
+in commercial products, as long as you keep the copyright and license
+notices and state what you changed. The license includes an express patent
+grant from contributors, and it comes with no warranty. Copyright © 2026
+Wade Feltman.

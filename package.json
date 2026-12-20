@@ -1,0 +1,1 @@
+{"description":"PlyForge — convert PLY (mesh and point cloud) to AutoCAD DXF. Desktop GUI (Tauri), CLI, and web (WebAssembly) from one Rust core.","devDependencies":{"@tauri-apps/cli":"^2"},"name":"plyforge","private":true,"scripts":{"check:js":"node --check gui/app.js && node --check web/app.js","tauri":"tauri"},"type":"module","version":"0.1.0"}

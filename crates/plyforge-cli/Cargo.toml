@@ -1,0 +1,15 @@
+[package]
+name = "plyforge-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "PlyForge command-line converter: PLY (mesh and point cloud) to AutoCAD DXF."
+repository.workspace = true
+
+[[bin]]
+name = "plyforge"
+path = "src/main.rs"
+
+[dependencies]
+plyforge-core = { path = "../plyforge-core" }

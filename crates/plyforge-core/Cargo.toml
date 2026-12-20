@@ -1,0 +1,12 @@
+[package]
+name = "plyforge-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "PlyForge converter engine: streaming PLY (mesh and point cloud) to AutoCAD DXF, with units, reduction, and resumable conversions."
+repository.workspace = true
+
+# Deliberately zero dependencies: the engine must build for desktop, CLI,
+# and WebAssembly from the same source with no supply-chain surface.
+[dependencies]

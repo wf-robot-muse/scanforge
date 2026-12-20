@@ -1,0 +1,69 @@
+name: Web (GitHub Pages)
+
+# Deploys the web version: the Rust core compiled to WebAssembly
+# (wasm-pack) plus the static page in web/. Files convert locally in
+# the visitor's browser; nothing is uploaded.
+#
+# Notes from hard experience (Zero Light):
+# - GitHub Pages must be enabled once by hand in repo Settings > Pages
+#   (source: GitHub Actions); the Actions token cannot enable it.
+# - NEVER re-run a failed deploy-pages job: re-running uploads a second
+#   "github-pages" artifact into the same run and deploy-pages then
+#   refuses permanently. Push a fresh commit instead.
+
+on:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages
+  cancel-in-progress: true
+
+jobs:
+  deploy:
+    name: Build WASM and deploy web version
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+
+      - name: Cache Rust build
+        uses: swatinem/rust-cache@v2
+
+      # Prebuilt wasm-bindgen CLI matching the pinned crate version
+      # (crates/plyforge-wasm/Cargo.toml). Compiling wasm-bindgen-cli
+      # from source in CI is slow and flaky; the release tarball is not.
+      - name: Install wasm-bindgen CLI (prebuilt, pinned)
+        run: |
+          curl -sSL https://github.com/rustwasm/wasm-bindgen/releases/download/0.2.130/wasm-bindgen-0.2.130-x86_64-unknown-linux-musl.tar.gz -o /tmp/wasm-bindgen.tgz
+          tar xzf /tmp/wasm-bindgen.tgz -C /tmp
+          echo "/tmp/wasm-bindgen-0.2.130-x86_64-unknown-linux-musl" >> "$GITHUB_PATH"
+
+      - name: Build WebAssembly package
+        run: |
+          cargo build -p plyforge-wasm --target wasm32-unknown-unknown --release
+          mkdir -p web/pkg
+          wasm-bindgen --target web --out-dir web/pkg \
+            target/wasm32-unknown-unknown/release/plyforge_wasm.wasm
+          ls -la web/pkg
+
+      - uses: actions/configure-pages@v5
+
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: web
+
+      - id: deployment
+        uses: actions/deploy-pages@v4
