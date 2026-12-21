@@ -1,6 +1,6 @@
 [package]
 name = "plyforge-gui"
-version = "0.1.0"
+version = "0.2.0"
 description = "PlyForge desktop app: convert PLY (mesh and point cloud) to AutoCAD DXF."
 authors = ["Wade Feltman"]
 edition = "2021"

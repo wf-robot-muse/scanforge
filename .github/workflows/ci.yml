@@ -48,7 +48,7 @@ jobs:
       - name: Check frontend JavaScript syntax
         run: npm run check:js
 
-      - name: CLI smoke test (help, units gate, convert)
+      - name: CLI smoke test (help, units gate, convert, views)
         run: |
           cargo build --release -p plyforge-cli
           ./target/release/plyforge --help | head -5
@@ -61,3 +61,15 @@ jobs:
           ./target/release/plyforge /tmp/smoke/cloud.ply -u m
           test -f /tmp/smoke/cloud.dxf
           grep -q "POINT" /tmp/smoke/cloud.dxf
+          # Views smoke: units gate, six views + section, PNG signature.
+          if ./target/release/plyforge views /tmp/smoke/cloud.ply; then
+            echo "views units gate failed"
+            exit 1
+          fi
+          ./target/release/plyforge views examples/tetrahedron.ply -u m --section 0.4 --size 512 -o /tmp/smoke/views
+          for v in front back left right top bottom section; do
+            test -f "/tmp/smoke/views/tetrahedron_$v.png"
+            test -f "/tmp/smoke/views/tetrahedron_$v.dxf"
+          done
+          head -c 8 /tmp/smoke/views/tetrahedron_front.png | grep -q "PNG"
+          grep -q "SECTION AT" /tmp/smoke/views/tetrahedron_section.dxf

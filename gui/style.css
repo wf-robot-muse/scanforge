@@ -145,3 +145,41 @@ dialog pre {
   font-size: 13px; line-height: 1.5; margin: 0;
 }
 dialog .dialog-actions { padding: 12px 20px; border-top: 1px solid var(--border); text-align: right; }
+
+/* Convert/Views segmented switch + view chips + thumbnails (v0.2.0). */
+.segmented {
+  display: flex; gap: 3px; padding: 3px; margin-bottom: 14px;
+  background: var(--surface-2); border: 1px solid var(--border);
+  border-radius: 12px;
+}
+.segmented button {
+  flex: 1; border: none; background: none; padding: 9px;
+  font-weight: 700; color: var(--muted); border-radius: 9px;
+}
+.segmented button.on { background: var(--orange); color: #fff; }
+.chips { display: flex; flex-wrap: wrap; gap: 7px; }
+.chip {
+  border-radius: 999px; padding: 6px 14px; font-size: 14px;
+  font-weight: 600; color: var(--muted);
+}
+.chip.on {
+  border-color: var(--orange); color: var(--orange);
+  background: rgba(249, 115, 22, .10);
+}
+.toggles { display: flex; flex-direction: column; gap: 7px; font-size: 14px; }
+.toggles label { text-transform: none; letter-spacing: 0; color: var(--text);
+  font-weight: 500; margin: 0; }
+.thumbs {
+  display: grid; grid-template-columns: repeat(auto-fill, minmax(150px, 1fr));
+  gap: 10px; margin-top: 10px;
+}
+.thumbs figure { margin: 0; text-align: center; }
+.thumbs img {
+  width: 100%; border: 1px solid var(--border); border-radius: 8px;
+  background: #fff;
+}
+.thumbs figcaption { font-size: 12px; color: var(--muted); margin-top: 3px;
+  text-transform: capitalize; }
+.result .files { font-size: 12.5px; color: var(--muted); margin-top: 4px;
+  line-height: 1.5; word-break: break-all; }
+.result .open-folder { margin-top: 8px; padding: 6px 12px; font-size: 13px; }

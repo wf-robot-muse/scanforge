@@ -215,6 +215,11 @@ pub enum Stage {
     WritingMesh,
     /// Writing the DXF footer and renaming the output into place.
     Finalizing,
+    /// Views: computing principal axes (PCA) and loading the model.
+    Aligning,
+    /// Views: rendering/writing one orthographic view at a time
+    /// (`done`/`total` count views, including the section when asked).
+    RenderingViews,
 }
 
 impl Stage {
@@ -226,6 +231,8 @@ impl Stage {
             Stage::Simplifying => "simplifying mesh",
             Stage::WritingMesh => "writing mesh",
             Stage::Finalizing => "finalizing",
+            Stage::Aligning => "aligning to principal axes",
+            Stage::RenderingViews => "rendering views",
         }
     }
 }

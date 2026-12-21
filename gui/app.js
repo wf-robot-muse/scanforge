@@ -30,6 +30,16 @@ const els = {
   progressBar: document.getElementById("progress-bar"),
   progressText: document.getElementById("progress-text"),
   results: document.getElementById("results"),
+  tabConvert: document.getElementById("tab-convert"),
+  tabViews: document.getElementById("tab-views"),
+  viewsOptions: document.getElementById("views-options"),
+  modeField: document.getElementById("mode-field"),
+  viewChips: document.getElementById("view-chips"),
+  sectionHeight: document.getElementById("section-height"),
+  imageSize: document.getElementById("image-size"),
+  fmtPng: document.getElementById("fmt-png"),
+  fmtDxf: document.getElementById("fmt-dxf"),
+  optDimensions: document.getElementById("opt-dimensions"),
   helpBtn: document.getElementById("help-btn"),
   helpDialog: document.getElementById("help-dialog"),
   helpText: document.getElementById("help-text"),
@@ -40,6 +50,7 @@ const els = {
 // File list state: [{path, name, description, ok}]
 let files = [];
 let converting = false;
+let appMode = "convert"; // "convert" | "views"
 let stageStarted = null;
 let lastStageKey = "";
 
@@ -58,18 +69,61 @@ function humanBytes(bytes) {
   return unit === 0 ? `${bytes} B` : `${value.toFixed(1)} ${units[unit]}`;
 }
 
+function selectedViews() {
+  return [...els.viewChips.querySelectorAll(".chip.on")].map(
+    (chip) => chip.dataset.view
+  );
+}
+
 function refreshConvertEnabled() {
+  const viewsReady =
+    appMode !== "views" ||
+    ((selectedViews().length > 0 || els.sectionHeight.value.trim() !== "") &&
+      (els.fmtPng.checked || els.fmtDxf.checked));
   const ready =
     !converting &&
     files.some((f) => f.ok) &&
-    els.unitsSource.value !== "";
+    els.unitsSource.value !== "" &&
+    viewsReady;
   els.convert.disabled = !ready;
+  const verb = appMode === "views" ? "generate views" : "convert";
   els.convert.textContent =
     els.unitsSource.value === ""
-      ? "Select units to convert"
+      ? `Select units to ${verb}`
       : files.length === 0
-        ? "Add PLY files to convert"
-        : "Convert to DXF";
+        ? `Add PLY files to ${verb}`
+        : !viewsReady
+          ? "Select at least one view and format"
+          : appMode === "views"
+            ? "Generate Views"
+            : "Convert to DXF";
+}
+
+function setAppMode(mode) {
+  appMode = mode;
+  els.tabConvert.classList.toggle("on", mode === "convert");
+  els.tabViews.classList.toggle("on", mode === "views");
+  els.viewsOptions.hidden = mode !== "views";
+  els.modeField.style.display = mode === "views" ? "none" : "";
+  els.restart.closest("label").style.display = mode === "views" ? "none" : "";
+  els.cancel.textContent =
+    mode === "views"
+      ? "Cancel"
+      : "Cancel (progress is saved — converting again resumes)";
+  refreshConvertEnabled();
+}
+
+els.tabConvert.addEventListener("click", () => setAppMode("convert"));
+els.tabViews.addEventListener("click", () => setAppMode("views"));
+els.viewChips.addEventListener("click", (event) => {
+  const chip = event.target.closest(".chip");
+  if (!chip) return;
+  chip.classList.toggle("on");
+  refreshConvertEnabled();
+});
+for (const el of [els.fmtPng, els.fmtDxf, els.sectionHeight]) {
+  el.addEventListener("input", refreshConvertEnabled);
+  el.addEventListener("change", refreshConvertEnabled);
 }
 
 function renderFiles() {
@@ -245,6 +299,28 @@ els.convert.addEventListener("click", async () => {
   els.progressText.textContent = "Starting…";
   lastStageKey = "";
   try {
+    if (appMode === "views") {
+      const batch = await invoke("generate_views", {
+        request: {
+          paths: files.filter((f) => f.ok).map((f) => f.path),
+          output_dir: els.outputDir.value.trim() || null,
+          units: unitsString(),
+          views: selectedViews().join(","),
+          format: [
+            els.fmtPng.checked ? "png" : "",
+            els.fmtDxf.checked ? "dxf" : "",
+          ]
+            .filter(Boolean)
+            .join(","),
+          section: els.sectionHeight.value.trim(),
+          size: Number(els.imageSize.value),
+          dimensions: els.optDimensions.checked,
+          reduce: reduceString(),
+        },
+      });
+      renderViewsResults(batch);
+      return;
+    }
     const batch = await invoke("convert_files", {
       request: {
         paths: files.filter((f) => f.ok).map((f) => f.path),
@@ -275,7 +351,9 @@ els.convert.addEventListener("click", async () => {
 els.cancel.addEventListener("click", async () => {
   await invoke("cancel_conversion");
   els.progressText.textContent =
-    "Cancelling… progress is checkpointed; converting again resumes.";
+    appMode === "views"
+      ? "Cancelling…"
+      : "Cancelling… progress is checkpointed; converting again resumes.";
 });
 
 // --- Help / About ----------------------------------------------------------
@@ -289,6 +367,81 @@ els.helpClose.addEventListener("click", () => els.helpDialog.close());
   const version = await invoke("version");
   els.about.textContent =
     `PlyForge ${version} · © Wade Feltman · Apache License 2.0 · ` +
-    "DXF output for AutoCAD; geometry and true color preserved.";
+    "DXF output for AutoCAD; geometry and true color preserved; six orthogonal views in Views mode.";
   refreshConvertEnabled();
 })();
+
+// --- Views results: summary, thumbnail grid, open folder -----------------
+function renderViewsResults(batch) {
+  els.results.replaceChildren();
+  els.results.style.display = "block";
+  const heading = document.createElement("div");
+  heading.className = "result";
+  const title = document.createElement("strong");
+  title.textContent =
+    batch.failed === 0
+      ? `Done — views generated for ${batch.done} file${batch.done === 1 ? "" : "s"}.`
+      : `Done — ${batch.done} done, ${batch.failed} failed.`;
+  heading.appendChild(title);
+  els.results.appendChild(heading);
+
+  for (const result of batch.results) {
+    const div = document.createElement("div");
+    div.className = "result";
+    const status = document.createElement("span");
+    status.className = result.ok ? "ok" : "fail";
+    status.textContent = result.ok ? "Views: " : "Failed: ";
+    const name = document.createElement("span");
+    name.textContent = result.input;
+    const msg = document.createElement("div");
+    msg.className = "msg";
+    msg.textContent = result.message;
+    div.append(status, name, msg);
+    if (result.ok && result.previews && result.previews.length > 0) {
+      const grid = document.createElement("div");
+      grid.className = "thumbs";
+      for (const preview of result.previews) {
+        const figure = document.createElement("figure");
+        const img = document.createElement("img");
+        img.src = preview.data_url;
+        img.alt = `${preview.name} view`;
+        const caption = document.createElement("figcaption");
+        caption.textContent = preview.name;
+        figure.append(img, caption);
+        grid.appendChild(figure);
+      }
+      div.appendChild(grid);
+    }
+    if (result.ok && result.files && result.files.length > 0) {
+      const list = document.createElement("div");
+      list.className = "files";
+      list.textContent = result.files.join("  ·  ");
+      div.appendChild(list);
+      const open = document.createElement("button");
+      open.type = "button";
+      open.className = "open-folder";
+      open.textContent = "Open folder";
+      open.addEventListener("click", async () => {
+        try {
+          await invoke("open_folder", { path: result.output_dir });
+        } catch (error) {
+          msg.textContent = String(error);
+        }
+      });
+      div.appendChild(open);
+    }
+    if (result.notes && result.notes.length > 0) {
+      const details = document.createElement("details");
+      const summary = document.createElement("summary");
+      summary.textContent = "Details";
+      details.appendChild(summary);
+      for (const note of result.notes) {
+        const line = document.createElement("div");
+        line.textContent = note;
+        details.appendChild(line);
+      }
+      div.appendChild(details);
+    }
+    els.results.appendChild(div);
+  }
+}

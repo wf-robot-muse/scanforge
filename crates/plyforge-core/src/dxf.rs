@@ -111,6 +111,19 @@ pub fn write_header<W: Write>(
     unit: Unit,
     extents: Option<([f64; 3], [f64; 3])>,
 ) -> std::io::Result<()> {
+    write_header_with_layers(w, unit, extents, &[(LAYER, 7)])
+}
+
+/// Like [`write_header`], but declares extra named layers (name, ACI
+/// color index) in the LAYER table. The views exporter uses this so
+/// geometry, dimensions, and text land on separate CAD layers
+/// (`GEOMETRY`, `DIMENSIONS`, `TEXT`) that can be toggled in AutoCAD.
+pub fn write_header_with_layers<W: Write>(
+    w: &mut W,
+    unit: Unit,
+    extents: Option<([f64; 3], [f64; 3])>,
+    layers: &[(&str, i32)],
+) -> std::io::Result<()> {
     pair(w, 0, "SECTION")?;
     pair(w, 2, "HEADER")?;
     pair(w, 9, "$ACADVER")?;
@@ -150,12 +163,14 @@ pub fn write_header<W: Write>(
 
     pair(w, 0, "TABLE")?;
     pair(w, 2, "LAYER")?;
-    pair(w, 70, "1")?;
-    pair(w, 0, "LAYER")?;
-    pair(w, 2, LAYER)?;
-    pair(w, 70, "0")?;
-    pair(w, 62, "7")?;
-    pair(w, 6, "Continuous")?;
+    pair(w, 70, &layers.len().to_string())?;
+    for (name, color) in layers {
+        pair(w, 0, "LAYER")?;
+        pair(w, 2, name)?;
+        pair(w, 70, "0")?;
+        pair(w, 62, &color.to_string())?;
+        pair(w, 6, "Continuous")?;
+    }
     pair(w, 0, "ENDTAB")?;
 
     pair(w, 0, "TABLE")?;
@@ -199,6 +214,104 @@ pub fn write_point<W: Write>(
     pair(w, 10, &format_coord(xyz[0]))?;
     pair(w, 20, &format_coord(xyz[1]))?;
     pair(w, 30, &format_coord(xyz[2]))?;
+    Ok(())
+}
+
+/// Write one `POINT` entity on a named layer (views linework puts
+/// projected points on `GEOMETRY`).
+pub fn write_point_on_layer<W: Write>(
+    w: &mut W,
+    xyz: [f64; 3],
+    color: Option<[u8; 3]>,
+    layer: &str,
+) -> std::io::Result<()> {
+    pair(w, 0, "POINT")?;
+    pair(w, 8, layer)?;
+    if let Some(rgb) = color {
+        pair(w, 420, &true_color(rgb).to_string())?;
+    }
+    pair(w, 10, &format_coord(xyz[0]))?;
+    pair(w, 20, &format_coord(xyz[1]))?;
+    pair(w, 30, &format_coord(xyz[2]))?;
+    Ok(())
+}
+
+/// Write one `LINE` entity on a named layer (view edges, section
+/// segments, dimension/scale-bar geometry).
+pub fn write_line<W: Write>(
+    w: &mut W,
+    from: [f64; 3],
+    to: [f64; 3],
+    color: Option<[u8; 3]>,
+    layer: &str,
+) -> std::io::Result<()> {
+    pair(w, 0, "LINE")?;
+    pair(w, 8, layer)?;
+    if let Some(rgb) = color {
+        pair(w, 420, &true_color(rgb).to_string())?;
+    }
+    pair(w, 10, &format_coord(from[0]))?;
+    pair(w, 20, &format_coord(from[1]))?;
+    pair(w, 30, &format_coord(from[2]))?;
+    pair(w, 11, &format_coord(to[0]))?;
+    pair(w, 21, &format_coord(to[1]))?;
+    pair(w, 31, &format_coord(to[2]))?;
+    Ok(())
+}
+
+/// Horizontal text alignment for [`write_text`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TextAlign {
+    /// Anchor at the left edge of the text.
+    Left,
+    /// Anchor at the horizontal center of the text.
+    Center,
+    /// Anchor at the right edge of the text.
+    Right,
+}
+
+/// Write one `TEXT` entity on a named layer. `height` is in drawing
+/// units (true scale, like all views geometry). The alignment point is
+/// written in group codes 11/21/31 with the justification flags DXF
+/// requires (72 = horizontal, 73 = vertical-middle) whenever the anchor
+/// is not plain left-baseline.
+pub fn write_text<W: Write>(
+    w: &mut W,
+    anchor: [f64; 3],
+    height: f64,
+    text: &str,
+    align: TextAlign,
+    layer: &str,
+) -> std::io::Result<()> {
+    pair(w, 0, "TEXT")?;
+    pair(w, 8, layer)?;
+    pair(w, 10, &format_coord(anchor[0]))?;
+    pair(w, 20, &format_coord(anchor[1]))?;
+    pair(w, 30, &format_coord(anchor[2]))?;
+    pair(w, 40, &format_coord(height))?;
+    // DXF text cannot contain newlines; labels PlyForge generates never
+    // do, but sanitize anyway because file-derived names reach here.
+    let clean: String = text
+        .chars()
+        .map(|c| if c == '\n' || c == '\r' { ' ' } else { c })
+        .collect();
+    pair(w, 1, &clean)?;
+    pair(w, 7, "Standard")?;
+    if align != TextAlign::Left {
+        pair(
+            w,
+            72,
+            match align {
+                TextAlign::Center => "1",
+                TextAlign::Right => "2",
+                TextAlign::Left => "0",
+            },
+        )?;
+        pair(w, 73, "2")?; // vertical: middle
+        pair(w, 11, &format_coord(anchor[0]))?;
+        pair(w, 21, &format_coord(anchor[1]))?;
+        pair(w, 31, &format_coord(anchor[2]))?;
+    }
     Ok(())
 }
 

@@ -1,8 +1,10 @@
 # PlyForge
 
-**Convert PLY files — mesh or point cloud — to AutoCAD-compatible DXF.**
+**Convert PLY files — mesh or point cloud — to AutoCAD-compatible DXF,
+and generate the six principal orthogonal views (front / back / left /
+right / top / bottom) as PNG renders + DXF linework.**
 Desktop app (macOS / Windows / Linux), command-line tool, and web version,
-all sharing one Rust converter engine. Large files stream with bounded
+all sharing one Rust engine. Large-file conversion streams with bounded
 memory, interrupted conversions resume automatically, and every failure
 explains why it happened and what to do about it.
 
@@ -42,6 +44,10 @@ PlyForge does one job carefully:
   corrupt files.
 - **Progress everywhere:** bar + stage, counts, throughput, ETA, and output
   size in both the GUI and the CLI.
+- **Orthogonal views:** auto-align to principal axes (PCA) and produce the
+  six principal views plus an optional section cut — shaded PNG renders and
+  true-scale DXF linework, each annotated with a scale bar and overall
+  dimensions (see [Orthogonal views](#orthogonal-views-plyforge-views)).
 
 DXF is the output because it is AutoCAD's open interchange format: AutoCAD
 opens it natively and can save-as DWG from there. DWG itself is proprietary
@@ -54,8 +60,8 @@ and would require a commercial or GPL SDK, so PlyForge does not write it.
 Download the installer for your platform from
 [Releases](https://github.com/wf-robot-muse/plyforge/releases):
 
-- **Windows:** `PlyForge_0.1.0_x64-setup.exe` (NSIS, per-user install)
-- **macOS:** `PlyForge_0.1.0_aarch64.dmg` (Apple Silicon)
+- **Windows:** `PlyForge_0.2.0_x64-setup.exe` (NSIS, per-user install)
+- **macOS:** `PlyForge_0.2.0_aarch64.dmg` (Apple Silicon)
 - **Linux:** `.deb` or `.AppImage`
 
 The Windows binaries are signed with the author's self-signed certificate
@@ -71,11 +77,13 @@ anywhere on your `PATH`. It has no runtime dependencies.
 
 ### Web
 
-Open https://wf-robot-muse.github.io/plyforge/ — no install. The converter
-engine runs as WebAssembly in your tab; files never leave your machine. The
-one desktop-only feature is checkpoint/resume (a browser tab has nowhere
-durable to keep a checkpoint), and very large files convert faster in the
-desktop app.
+Open https://wf-robot-muse.github.io/plyforge/ — no install. The engine
+runs as WebAssembly in your tab; files never leave your machine. Both
+Convert and Views work on the web (views download as one
+`<name>_views.zip` containing the individual PNG/DXF files, with a
+thumbnail grid on the page). The one desktop-only feature is
+checkpoint/resume for conversion (a browser tab has nowhere durable to
+keep a checkpoint), and very large files run faster in the desktop app.
 
 ## Using the desktop app / web version
 
@@ -94,6 +102,13 @@ desktop app.
 5. Results list each file's outcome. **Details** expanders carry the honest
    notes: data DXF cannot hold, achieved reduction, resume notes.
 
+The **Convert / Views** switch at the top selects the mode. In Views mode:
+pick which of the six views (chips, all on by default), an optional
+section-cut height, image size, and PNG / DXF / scale+dimensions toggles;
+**Generate Views** stays disabled until a file is chosen and units are
+declared. Results show a thumbnail grid of the views so alignment can be
+eyeballed immediately, the file list, and an **Open folder** button.
+
 The **Help** button shows the same help text as `plyforge --help`, examples
 included.
 
@@ -109,7 +124,7 @@ accepts `--name value` or `--name=value`.
 | Switch | Meaning |
 |---|---|
 | `-o, --output <file\|folder>` | Output destination. Default: beside each input, same name, `.dxf`. Multiple inputs need a folder (created if missing). |
-| `-f, --format <format>` | Output format. v1 writes `dxf` (default and only choice); the switch exists so future formats don't break scripts. |
+| `-f, --format <format>` | Output format. Conversion writes `dxf` (default and currently only choice); the switch exists so future formats don't break scripts. |
 | `-m, --mode <auto\|mesh\|point>` | Geometry kind. `auto` (default) detects from the file. Forcing the wrong mode is an error, not a silent conversion. |
 | `-r, --reduce <percent%\|count>` | Reduce detail: `-r 25%` keeps a quarter; `-r 500000` targets ~500k faces/points. |
 | `-u, --units <unit\|source:target>` | Declared units. **Required.** See below. |
@@ -147,6 +162,84 @@ stderr is not a terminal, so scripts and logs stay clean):
 ```
 [2/5] scan.ply writing mesh [########------------] 42% 1,234,567/2,940,000 850,000/s ETA 2s out 48.2 MB elapsed 3.1s
 ```
+
+## Orthogonal views (`plyforge views`)
+
+```
+plyforge views house.ply -u m
+```
+
+That one line auto-aligns the model to its principal axes and writes six
+PNG renders + six DXF drawings beside the input —
+`house_front.png/.dxf`, `house_back.*`, `house_left.*`, `house_right.*`,
+`house_top.*`, `house_bottom.*` — each annotated with a scale bar and the
+overall dimensions. It works for meshes and point clouds, detected
+automatically.
+
+| Switch | Meaning |
+|---|---|
+| `-u, --units <unit\|source:target>` | Declared units. **Required**, same rules as conversion: `-u m` labels dimensions meters; `-u m:ft` scales to feet first. |
+| `-o, --output <folder>` | Output folder (created if missing). Default: beside each input. |
+| `--views <front,back,left,right,top,bottom>` | Which views to generate. Default: all six. |
+| `-f, --format <png,dxf>` | `png`, `dxf`, or `png,dxf` (default both). |
+| `--section <height>` | Add a section-cut plan at this height above the model's bottom, in target units: `--section 4` with `-u m:ft` cuts 4 ft up and writes `house_section.png/.dxf`. |
+| `--size <pixels>` | PNG long-edge size. Default 2048. |
+| `--no-dimensions` | Omit the scale bar and overall dimensions. |
+| `-r, --reduce <percent%\|count>` | Reduce detail before rendering (same forms as conversion). |
+| `-q, --quiet` | Suppress progress and summaries. Errors still print. |
+
+```sh
+# Six views, PNG + DXF, dimensions in meters
+plyforge views house.ply -u m
+
+# Scaled to feet, plus a floor-plan section cut 4 ft up, into views/
+plyforge views house.ply -u m:ft --section 4 -o views/
+
+# Just the top and front DXF linework
+plyforge views scan.ply -u ft --views top,front -f dxf
+```
+
+How orientation is decided (deterministic — same file, same views):
+
+- **Up** is the principal axis (PCA eigenvector) most aligned with the
+  file's +Z, so a model that was upright in the PLY stays upright.
+- **Width** is the remaining principal axis with the larger extent, so
+  front/back are the long facades; signs are chosen to agree with the
+  file's +X/+Z where unambiguous.
+- **Honest limit:** PCA cannot know which long side is a building's real
+  front, so front/back (and left/right) may be swapped versus intent.
+  The summary and the GUI thumbnail grid make this easy to spot; rename
+  or mirror in CAD if needed.
+- The **top view is a roof plan**. For a floor plan, use `--section`:
+  meshes are cut exactly (triangle/plane intersection segments); point
+  clouds gather points in a thin slab (1% of height) around the cut.
+  Section height is measured from the aligned model's bottom, in target
+  units.
+
+What each output is:
+
+- **PNG** — orthographic shaded render (z-buffered; vertex/face colors
+  when the PLY carries them, slate/orange flat shading by face angle
+  otherwise; point clouds as depth-shaded splats), with title, dimension
+  lines, and a round-number scale bar drawn on.
+- **DXF** — true-scale vector linework in target units (`INSUNITS` set),
+  on `GEOMETRY` / `DIMENSIONS` / `TEXT` layers so annotations toggle in
+  AutoCAD. Meshes draw *visible edges* (boundary, silhouette, and crease
+  edges sharper than ~30° on viewer-facing surfaces). That is an honest
+  approximation, not full hidden-line removal: an edge behind the model
+  on a front-facing surface (the far side of a concave notch) can still
+  appear. The PNG is the exact-visibility reference. Point clouds draw
+  projected `POINT` entities with true color; sections draw `LINE`
+  segments (mesh) or slab `POINT`s (cloud).
+
+Memory honesty: conversion streams, but views must hold geometry to
+project it six times — positions as `f32` (12 bytes/vertex), packed
+colors (4 bytes), triangles (12 bytes each). `--reduce` bounds this
+(point clouds thin while loading; meshes vertex-cluster to the target
+before faces are stored), and absurd inputs without `--reduce` are
+refused with an explanation instead of exhausting RAM. View files are
+written via `.partial` + rename, like conversion output. There is no
+checkpoint/resume for views; re-running regenerates the set.
 
 ## Units: the part PLY leaves out
 
@@ -307,8 +400,8 @@ CLI exit codes are stable and per-category, so scripts can react to the
 ## Architecture
 
 One Rust engine, three front-ends. The architecture is multi-format from
-the start — importer/exporter modules around a streaming core — with DXF
-the only exporter in v1.
+the start — importer/exporter modules around a streaming core. Conversion
+exports DXF; views export PNG + DXF linework.
 
 ```
 crates/
@@ -318,11 +411,17 @@ crates/
     src/dxf.rs      Streaming DXF writer (POINT, polyface, INSUNITS).
     src/convert.rs  Pipeline: units, reduction, checkpoint/resume,
                     progress, summaries.
+    src/views.rs    Six principal orthogonal views: PCA alignment
+                    (Jacobi eigensolver), PNG renders, DXF linework,
+                    section cut, scale bar + dimensions, ZIP bundle.
+    src/image.rs    RGB canvas, 5x7 bitmap font, PNG encoder with a
+                    fixed-Huffman DEFLATE/LZ77 compressor (zero deps).
     src/units.rs    Unit declaration, labelling, scaling.
     src/error.rs    Descriptive error categories + exit codes.
     src/help.rs     The one help text shared by CLI, GUI, and web.
-  plyforge-cli/     The `plyforge` binary: switch parsing (short/long
-                    aliases), wildcard expansion, progress bar, batch.
+  plyforge-cli/     The `plyforge` binary: convert + `views`
+                    subcommand, switch parsing (short/long aliases),
+                    wildcard expansion, progress bar, batch.
   plyforge-wasm/    WebAssembly bindings for the web version.
 src-tauri/          Desktop GUI (Tauri 2): command layer over the core.
 gui/                Desktop frontend (dependency-free HTML/CSS/JS).
@@ -372,7 +471,7 @@ GitHub Actions, push-triggered (no manual dispatch dependency):
 
 - **`ci.yml`** — every push/PR: `cargo fmt --check`, clippy with warnings
   denied, unit + integration tests, WebAssembly build, frontend JS syntax
-  check, CLI smoke test (including the units gate).
+  check, CLI smoke tests (units gate, conversion, and views generation).
 - **`build.yml`** — Windows (CLI + NSIS, signed when the
   `WINDOWS_CERT_PASSWORD` secret is set, with certificate fingerprint
   verification) and Linux (CLI + deb/AppImage). Pushing a `v*` tag publishes

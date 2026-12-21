@@ -4,10 +4,12 @@
 
 /// Full help text (plain text, 80-column friendly).
 pub const HELP_TEXT: &str = "\
-PlyForge — convert PLY files (mesh or point cloud) to AutoCAD DXF.
+PlyForge — convert PLY files (mesh or point cloud) to AutoCAD DXF,
+and generate six principal orthogonal views (PNG + DXF).
 
 USAGE:
-    plyforge [OPTIONS] <input.ply> [more.ply ...]
+    plyforge [OPTIONS] <input.ply> [more.ply ...]     convert to DXF
+    plyforge views [OPTIONS] <input.ply> [...]        orthogonal views
 
     The desktop app and web version offer the same options in a window.
     Mesh vs. point cloud is detected automatically from the file.
@@ -32,9 +34,9 @@ OPTIONS:
                 same name with a .dxf extension. With multiple inputs,
                 give a folder. A single input may name the exact file.
     -f, --format <format>
-                Output format. Version 1 writes dxf (the default and
-                only choice); the switch exists so future formats slot
-                in without changing scripts.
+                Output format. Conversion writes dxf (the default and
+                currently only choice); the switch exists so future
+                formats slot in without changing scripts.
     -m, --mode <auto|mesh|point>
                 Geometry kind. Default auto detects from the file: a
                 face element means mesh, vertices only means point
@@ -65,6 +67,46 @@ OPTIONS:
     Every switch accepts --name value and --name=value forms. Short and
     long forms do exactly the same thing.
 
+VIEWS (plyforge views ...):
+    Auto-aligns the model to its principal axes (PCA: up follows the
+    file's +Z, front is the long facade) and writes the six principal
+    orthogonal views — front, back, left, right, top, bottom — as
+    individual files: <name>_front.png, <name>_front.dxf, and so on.
+    PNGs are shaded orthographic renders; DXFs are true-scale vector
+    linework (visible edges for meshes, projected points for point
+    clouds) on GEOMETRY / DIMENSIONS / TEXT layers. Each view carries
+    a scale bar and overall dimensions unless --no-dimensions is given.
+    Units are required here too (-u m labels, -u m:ft scales), and
+    dimensions are labelled in the target unit. Note: PCA cannot know
+    which long side is a building's real front, so front/back may be
+    swapped versus intent. The top view is a roof plan; use --section
+    for a floor plan.
+
+    plyforge views <input.ply> [more.ply ...] -u <units> [OPTIONS]
+    -o, --output <folder>
+                Where to write the view files. Default: beside each
+                input. Created if missing.
+        --views <front,back,left,right,top,bottom>
+                Which views to generate (comma-separated). Default:
+                all six.
+    -f, --format <png,dxf>
+                Output formats: png, dxf, or png,dxf (default both).
+        --section <height>
+                Add a section-cut plan at this height above the
+                model's bottom, in target units (e.g. --section 4
+                with -u m:ft cuts 4 feet up). Writes
+                <name>_section.png/.dxf.
+        --size <pixels>
+                PNG long-edge size. Default 2048 (range 64..=16384).
+        --no-dimensions
+                Omit the scale bar and overall dimensions.
+    -r, --reduce <percent%|count>
+                Reduce detail before rendering (same forms as
+                conversion). Useful for very large models: views hold
+                geometry in memory to project it six times, and
+                --reduce bounds that memory by the target.
+    -q, --quiet Suppress progress and summaries. Errors still print.
+
 EXAMPLES:
     plyforge scan.ply -u m
         Convert scan.ply (meters) to scan.dxf, labelled meters,
@@ -83,6 +125,16 @@ EXAMPLES:
         Batch-convert every PLY into the converted/ folder. One bad
         file does not stop the batch; the summary lists failures with
         reasons.
+
+    plyforge views house.ply -u m
+        Six views, PNG + DXF, dimensions in meters, beside house.ply.
+
+    plyforge views house.ply -u m:ft --section 4 -o views/
+        Views scaled to feet, plus a floor-plan section cut 4 ft up,
+        written into views/.
+
+    plyforge views scan.ply -u ft --views top,front -f dxf
+        Just the top and front DXF linework.
 
 RESUME:
     Conversions write to <output>.partial with a checkpoint file beside

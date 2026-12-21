@@ -11,6 +11,7 @@
 import init, {
   convert_ply,
   inspect_ply,
+  views_ply,
   help_text,
   version,
 } from "./pkg/plyforge_wasm.js";
@@ -24,6 +25,16 @@ const els = {
   mode: document.getElementById("mode"),
   reduceKind: document.getElementById("reduce-kind"),
   reduceValue: document.getElementById("reduce-value"),
+  tabConvert: document.getElementById("tab-convert"),
+  tabViews: document.getElementById("tab-views"),
+  viewsOptions: document.getElementById("views-options"),
+  modeField: document.getElementById("mode-field"),
+  viewChips: document.getElementById("view-chips"),
+  sectionHeight: document.getElementById("section-height"),
+  imageSize: document.getElementById("image-size"),
+  fmtPng: document.getElementById("fmt-png"),
+  fmtDxf: document.getElementById("fmt-dxf"),
+  optDimensions: document.getElementById("opt-dimensions"),
   convert: document.getElementById("convert"),
   progressWrap: document.getElementById("progress-wrap"),
   progressBar: document.getElementById("progress-bar"),
@@ -40,6 +51,7 @@ const els = {
 let files = [];
 let converting = false;
 let wasmReady = false;
+let appMode = "convert"; // "convert" | "views"
 
 function thousands(n) {
   return Number(n).toLocaleString("en-US");
@@ -56,20 +68,58 @@ function humanBytes(bytes) {
   return unit === 0 ? `${bytes} B` : `${value.toFixed(1)} ${units[unit]}`;
 }
 
+function selectedViews() {
+  return [...els.viewChips.querySelectorAll(".chip.on")].map(
+    (chip) => chip.dataset.view
+  );
+}
+
 function refreshConvertEnabled() {
+  const viewsReady =
+    appMode !== "views" ||
+    ((selectedViews().length > 0 || els.sectionHeight.value.trim() !== "") &&
+      (els.fmtPng.checked || els.fmtDxf.checked));
   const ready =
     wasmReady &&
     !converting &&
     files.some((f) => f.ok) &&
-    els.unitsSource.value !== "";
+    els.unitsSource.value !== "" &&
+    viewsReady;
   els.convert.disabled = !ready;
+  const verb = appMode === "views" ? "generate views" : "convert";
   els.convert.textContent = !wasmReady
     ? "Loading converter…"
     : els.unitsSource.value === ""
-      ? "Select units to convert"
+      ? `Select units to ${verb}`
       : files.length === 0
-        ? "Add PLY files to convert"
-        : "Convert to DXF";
+        ? `Add PLY files to ${verb}`
+        : !viewsReady
+          ? "Select at least one view and format"
+          : appMode === "views"
+            ? "Generate Views"
+            : "Convert to DXF";
+}
+
+function setAppMode(mode) {
+  appMode = mode;
+  els.tabConvert.classList.toggle("on", mode === "convert");
+  els.tabViews.classList.toggle("on", mode === "views");
+  els.viewsOptions.hidden = mode !== "views";
+  els.modeField.style.display = mode === "views" ? "none" : "";
+  refreshConvertEnabled();
+}
+
+els.tabConvert.addEventListener("click", () => setAppMode("convert"));
+els.tabViews.addEventListener("click", () => setAppMode("views"));
+els.viewChips.addEventListener("click", (event) => {
+  const chip = event.target.closest(".chip");
+  if (!chip) return;
+  chip.classList.toggle("on");
+  refreshConvertEnabled();
+});
+for (const el of [els.fmtPng, els.fmtDxf, els.sectionHeight]) {
+  el.addEventListener("input", refreshConvertEnabled);
+  el.addEventListener("change", refreshConvertEnabled);
 }
 
 function renderFiles() {
@@ -166,12 +216,12 @@ function reduceString() {
   return kind === "percent" ? `${value}%` : value;
 }
 
-function downloadDxf(name, bytes) {
-  const blob = new Blob([bytes], { type: "application/dxf" });
+function download(name, bytes, type) {
+  const blob = new Blob([bytes], { type });
   const url = URL.createObjectURL(blob);
   const link = document.createElement("a");
   link.href = url;
-  link.download = name.replace(/\.ply$/i, "") + ".dxf";
+  link.download = name;
   document.body.appendChild(link);
   link.click();
   link.remove();
@@ -188,8 +238,8 @@ function renderResults(results) {
   const title = document.createElement("strong");
   title.textContent =
     failed === 0
-      ? `Done — ${converted} converted and downloaded.`
-      : `Done — ${converted} converted, ${failed} failed.`;
+      ? `Done — ${converted} ${appMode === "views" ? "view set(s)" : "converted"} and downloaded.`
+      : `Done — ${converted} done, ${failed} failed.`;
   heading.appendChild(title);
   els.results.appendChild(heading);
 
@@ -198,13 +248,32 @@ function renderResults(results) {
     div.className = "result";
     const status = document.createElement("span");
     status.className = result.ok ? "ok" : "fail";
-    status.textContent = result.ok ? "Converted: " : "Failed: ";
+    status.textContent = result.ok
+      ? appMode === "views"
+        ? "Views: "
+        : "Converted: "
+      : "Failed: ";
     const name = document.createElement("span");
     name.textContent = result.name;
     const msg = document.createElement("div");
     msg.className = "msg";
     msg.textContent = result.message;
     div.append(status, name, msg);
+    if (result.ok && result.previews && result.previews.length > 0) {
+      const grid = document.createElement("div");
+      grid.className = "thumbs";
+      for (const preview of result.previews) {
+        const figure = document.createElement("figure");
+        const img = document.createElement("img");
+        img.src = preview.url;
+        img.alt = `${preview.name} view`;
+        const caption = document.createElement("figcaption");
+        caption.textContent = preview.name;
+        figure.append(img, caption);
+        grid.appendChild(figure);
+      }
+      div.appendChild(grid);
+    }
     els.results.appendChild(div);
   }
 }
@@ -223,33 +292,63 @@ els.convert.addEventListener("click", async () => {
     const entry = queue[i];
     try {
       const bytes = new Uint8Array(await entry.file.arrayBuffer());
+      const onProgress = (stage, done, total, outputBytes) => {
+        if (stage !== lastStage) {
+          lastStage = stage;
+          stageStarted = performance.now();
+        }
+        const fraction = total > 0 ? Math.min(1, done / total) : 1;
+        els.progressBar.style.width = `${(fraction * 100).toFixed(1)}%`;
+        const elapsed = (performance.now() - stageStarted) / 1000;
+        const rate = elapsed > 0.05 ? done / elapsed : 0;
+        const eta =
+          rate > 0 && done < total
+            ? ` · ETA ${Math.ceil((total - done) / rate)}s`
+            : "";
+        els.progressText.textContent =
+          `[${i + 1}/${queue.length}] ${entry.name} — ${stage} · ` +
+          `${(fraction * 100).toFixed(0)}% · ${thousands(done)}/${thousands(total)}` +
+          (rate > 0 ? ` · ${thousands(Math.round(rate))}/s` : "") +
+          `${eta} · output ${humanBytes(outputBytes)}`;
+      };
+      if (appMode === "views") {
+        const base = entry.name.replace(/\.ply$/i, "");
+        const result = views_ply(
+          bytes,
+          entry.name,
+          base,
+          unitsString(),
+          selectedViews().join(","),
+          [els.fmtPng.checked ? "png" : "", els.fmtDxf.checked ? "dxf" : ""]
+            .filter(Boolean)
+            .join(","),
+          els.sectionHeight.value.trim(),
+          Number(els.imageSize.value),
+          els.optDimensions.checked,
+          reduceString(),
+          onProgress,
+        );
+        download(`${base}_views.zip`, result.zip, "application/zip");
+        const names = JSON.parse(result.preview_names);
+        const previews = names.map((name, index) => ({
+          name,
+          url: URL.createObjectURL(
+            new Blob([result.preview(index)], { type: "image/png" })
+          ),
+        }));
+        results.push({ name: entry.name, ok: true, message: result.summary, previews });
+        await new Promise((resolve) => setTimeout(resolve, 0));
+        continue;
+      }
       const result = convert_ply(
         bytes,
         entry.name,
         unitsString(),
         els.mode.value,
         reduceString(),
-        (stage, done, total, outputBytes) => {
-          if (stage !== lastStage) {
-            lastStage = stage;
-            stageStarted = performance.now();
-          }
-          const fraction = total > 0 ? Math.min(1, done / total) : 1;
-          els.progressBar.style.width = `${(fraction * 100).toFixed(1)}%`;
-          const elapsed = (performance.now() - stageStarted) / 1000;
-          const rate = elapsed > 0.05 ? done / elapsed : 0;
-          const eta =
-            rate > 0 && done < total
-              ? ` · ETA ${Math.ceil((total - done) / rate)}s`
-              : "";
-          els.progressText.textContent =
-            `[${i + 1}/${queue.length}] ${entry.name} — ${stage} · ` +
-            `${(fraction * 100).toFixed(0)}% · ${thousands(done)}/${thousands(total)}` +
-            (rate > 0 ? ` · ${thousands(Math.round(rate))}/s` : "") +
-            `${eta} · output ${humanBytes(outputBytes)}`;
-        },
+        onProgress,
       );
-      downloadDxf(entry.name, result.dxf);
+      download(entry.name.replace(/\.ply$/i, "") + ".dxf", result.dxf, "application/dxf");
       results.push({ name: entry.name, ok: true, message: result.summary });
     } catch (error) {
       // One bad file does not stop the batch.

@@ -191,3 +191,96 @@ fn invalid_option_values_are_descriptive() {
     assert_eq!(out.status.code(), Some(5));
     assert!(String::from_utf8_lossy(&out.stderr).contains("does not exist"));
 }
+
+#[test]
+fn views_subcommand_writes_six_views_plus_section() {
+    let dir = temp_dir("views");
+    std::fs::write(dir.join("tetra.ply"), MESH).unwrap();
+    let out = plyforge(
+        &[
+            "views",
+            "tetra.ply",
+            "-u",
+            "m",
+            "--section",
+            "0.4",
+            "--size",
+            "256",
+            "-o",
+            "views-out",
+        ],
+        &dir,
+    );
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("Overall dimensions:"), "{stdout}");
+    assert!(stdout.contains("Wrote 14 files"), "{stdout}");
+    for view in ["front", "back", "left", "right", "top", "bottom", "section"] {
+        for ext in ["png", "dxf"] {
+            let path = dir.join(format!("views-out/tetra_{view}.{ext}"));
+            assert!(path.exists(), "missing {}", path.display());
+        }
+    }
+    let png = std::fs::read(dir.join("views-out/tetra_front.png")).unwrap();
+    assert_eq!(&png[..8], &[137, 80, 78, 71, 13, 10, 26, 10]);
+}
+
+#[test]
+fn views_units_gate_and_subsets() {
+    let dir = temp_dir("views-gate");
+    std::fs::write(dir.join("tetra.ply"), MESH).unwrap();
+    // No units: exit 3, same as conversion.
+    let out = plyforge(&["views", "tetra.ply"], &dir);
+    assert_eq!(out.status.code(), Some(3));
+    // Subset + format subset + no dimensions, beside the input.
+    let out = plyforge(
+        &[
+            "views",
+            "tetra.ply",
+            "--units=m:ft",
+            "--views",
+            "top,front",
+            "-f",
+            "dxf",
+            "--no-dimensions",
+            "-q",
+        ],
+        &dir,
+    );
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(dir.join("tetra_front.dxf").exists());
+    assert!(dir.join("tetra_top.dxf").exists());
+    assert!(!dir.join("tetra_front.png").exists());
+    assert!(!dir.join("tetra_back.dxf").exists());
+    let dxf = std::fs::read_to_string(dir.join("tetra_front.dxf")).unwrap();
+    assert!(dxf.contains("$INSUNITS\n 70\n2\n"), "feet after m:ft");
+    // Unknown view name: invalid option exit 4.
+    let out = plyforge(
+        &["views", "tetra.ply", "-u", "m", "--views", "sideways"],
+        &dir,
+    );
+    assert_eq!(out.status.code(), Some(4));
+}
+
+#[test]
+fn help_contains_views_examples() {
+    let dir = temp_dir("help-views");
+    let out = plyforge(&["--help"], &dir);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("plyforge views house.ply -u m"), "{stdout}");
+    assert!(stdout.contains("--section 4"));
+    assert!(stdout.contains("--views top,front"));
+    let out = plyforge(&["views", "--help"], &dir);
+    assert_eq!(out.status.code(), Some(0));
+    assert!(String::from_utf8_lossy(&out.stdout).contains("VIEWS"));
+}

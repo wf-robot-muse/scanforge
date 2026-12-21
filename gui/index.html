@@ -12,7 +12,7 @@
     <img src="logo.png" alt="PlyForge logo">
     <div>
       <h1>Ply<span>Forge</span></h1>
-      <p>Convert PLY mesh / point-cloud files to AutoCAD DXF</p>
+      <p>Convert PLY mesh / point-cloud files to AutoCAD DXF, or generate six orthogonal views</p>
     </div>
     <div class="spacer"></div>
     <button id="help-btn" type="button">Help</button>
@@ -24,6 +24,53 @@
       or click to choose files — mesh or point cloud, detected automatically
     </div>
     <ul id="files"></ul>
+  </section>
+
+  <div class="segmented" role="tablist" aria-label="Mode">
+    <button id="tab-convert" type="button" class="on">Convert</button>
+    <button id="tab-views" type="button">Views</button>
+  </div>
+
+  <section class="card" id="views-options" hidden>
+    <div class="options">
+      <div class="field" style="grid-column: 1 / -1">
+        <label>Views — auto-aligned to principal axes</label>
+        <div class="chips" id="view-chips">
+          <button type="button" class="chip on" data-view="front">Front</button>
+          <button type="button" class="chip on" data-view="back">Back</button>
+          <button type="button" class="chip on" data-view="left">Left</button>
+          <button type="button" class="chip on" data-view="right">Right</button>
+          <button type="button" class="chip on" data-view="top">Top</button>
+          <button type="button" class="chip on" data-view="bottom">Bottom</button>
+        </div>
+        <div class="hint">Front is the long facade; up follows the file's +Z.
+          Six individual files, not a contact sheet.</div>
+      </div>
+      <div class="field">
+        <label for="section-height">Section cut height</label>
+        <input id="section-height" type="number" min="0" step="any"
+               placeholder="Off — e.g. 4">
+        <div class="hint">Height above the model's bottom, in target units.
+          Adds a floor-plan section view. Leave empty for none.</div>
+      </div>
+      <div class="field">
+        <label for="image-size">Image size</label>
+        <select id="image-size">
+          <option value="1024">1024 px</option>
+          <option value="2048" selected>2048 px</option>
+          <option value="4096">4096 px</option>
+        </select>
+        <div class="hint">PNG long edge.</div>
+      </div>
+      <div class="field">
+        <label>Output</label>
+        <div class="toggles">
+          <label><input id="fmt-png" type="checkbox" checked> PNG images</label>
+          <label><input id="fmt-dxf" type="checkbox" checked> DXF linework</label>
+          <label><input id="opt-dimensions" type="checkbox" checked> Scale + dimensions</label>
+        </div>
+      </div>
+    </div>
   </section>
 
   <section class="card">
@@ -60,7 +107,7 @@
           = scale coordinates and label the target.</div>
       </div>
 
-      <div class="field">
+      <div class="field" id="mode-field">
         <label for="mode">Mode</label>
         <select id="mode">
           <option value="auto">Auto-detect (recommended)</option>

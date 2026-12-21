@@ -16,8 +16,9 @@ use std::process::ExitCode;
 use std::time::Instant;
 
 use plyforge_core::{
-    convert_file, thousands, ConvertOptions, ErrorKind, Mode, PlyError, Progress, ProgressSink,
-    Reduce, Summary, Units, HELP_TEXT, VERSION,
+    convert_file, generate_views_file, parse_view_formats, thousands, ConvertOptions, ErrorKind,
+    Mode, PlyError, Progress, ProgressSink, Reduce, Summary, Units, ViewKind, ViewsOptions,
+    HELP_TEXT, VERSION,
 };
 
 /// Parsed command line.
@@ -32,9 +33,25 @@ struct Args {
     quiet: bool,
 }
 
+/// Parsed `plyforge views ...` command line.
+struct ViewsArgs {
+    inputs: Vec<String>,
+    output: Option<String>,
+    views: Vec<ViewKind>,
+    png: bool,
+    dxf: bool,
+    section: Option<f64>,
+    size: u32,
+    dimensions: bool,
+    reduce: Option<Reduce>,
+    units: Option<Units>,
+    quiet: bool,
+}
+
 /// What `main` should do after parsing.
 enum Parsed {
     Run(Box<Args>),
+    Views(Box<ViewsArgs>),
     /// Print text to stdout and exit 0 (help / version).
     Print(String),
 }
@@ -50,6 +67,7 @@ fn main() -> ExitCode {
             ExitCode::from(0)
         }
         Ok(Parsed::Run(args)) => ExitCode::from(run(&args) as u8),
+        Ok(Parsed::Views(args)) => ExitCode::from(run_views(&args) as u8),
         Err(error) => {
             eprintln!("Error: {}", error.message);
             ExitCode::from(error.kind.exit_code() as u8)
@@ -61,6 +79,12 @@ fn main() -> ExitCode {
 /// and `--output=value`. Unknown switches and missing values are usage
 /// errors that name the switch and point at `--help`.
 fn parse_args(argv: &[String]) -> Result<Parsed, PlyError> {
+    // `views` as the first argument selects the orthogonal-views
+    // subcommand; conversion syntax is unchanged otherwise. (A PLY
+    // file literally named `views` can be given as `./views`.)
+    if argv.first().map(|a| a.as_str()) == Some("views") {
+        return parse_views_args(&argv[1..]);
+    }
     let mut args = Args {
         inputs: Vec::new(),
         output: None,
@@ -152,8 +176,9 @@ fn parse_args(argv: &[String]) -> Result<Parsed, PlyError> {
                     return Err(PlyError::usage(format!(
                         "Unknown switch \"{other}\". PlyForge switches: -o/--output, \
                          -f/--format, -m/--mode, -r/--reduce, -u/--units, --restart, \
-                         -q/--quiet, -h/--help, -V/--version. Run plyforge --help for \
-                         explanations and examples."
+                         -q/--quiet, -h/--help, -V/--version. For orthogonal views \
+                         use the views subcommand (plyforge views house.ply -u m). \
+                         Run plyforge --help for explanations and examples."
                     )));
                 }
             }
@@ -204,38 +229,13 @@ fn run(args: &Args) -> i32 {
         return error.kind.exit_code();
     }
 
-    // Expand wildcards ourselves: Unix shells already did, Windows
-    // shells do not. A pattern matching nothing is an error naming it,
-    // unless it is a literal existing path.
-    let mut inputs: Vec<PathBuf> = Vec::new();
-    for pattern in &args.inputs {
-        if pattern.contains('*') || pattern.contains('?') {
-            match expand_wildcard(pattern) {
-                Ok(mut matches) if !matches.is_empty() => {
-                    matches.sort();
-                    inputs.extend(matches);
-                }
-                Ok(_) => {
-                    let error = PlyError::new(
-                        ErrorKind::InputUnreadable,
-                        format!(
-                            "No files match \"{pattern}\". Check the folder and the \
-                             pattern; PlyForge expands * and ? wildcards itself so \
-                             they work the same on Windows, macOS, and Linux."
-                        ),
-                    );
-                    eprintln!("Error: {}", error.message);
-                    return error.kind.exit_code();
-                }
-                Err(error) => {
-                    eprintln!("Error: {}", error.message);
-                    return error.kind.exit_code();
-                }
-            }
-        } else {
-            inputs.push(PathBuf::from(pattern));
+    let inputs = match expand_inputs(&args.inputs) {
+        Ok(inputs) => inputs,
+        Err(error) => {
+            eprintln!("Error: {}", error.message);
+            return error.kind.exit_code();
         }
-    }
+    };
 
     // Resolve output destinations.
     let outputs = match resolve_outputs(&inputs, args.output.as_deref()) {
@@ -295,6 +295,36 @@ fn run(args: &Args) -> i32 {
         None => 0,
         Some((_, error)) => error.kind.exit_code(),
     }
+}
+
+/// Expand wildcard inputs ourselves: Unix shells already did, Windows
+/// shells do not. A pattern matching nothing is an error naming it.
+fn expand_inputs(patterns: &[String]) -> Result<Vec<PathBuf>, PlyError> {
+    let mut inputs: Vec<PathBuf> = Vec::new();
+    for pattern in patterns {
+        if pattern.contains('*') || pattern.contains('?') {
+            match expand_wildcard(pattern) {
+                Ok(mut matches) if !matches.is_empty() => {
+                    matches.sort();
+                    inputs.extend(matches);
+                }
+                Ok(_) => {
+                    return Err(PlyError::new(
+                        ErrorKind::InputUnreadable,
+                        format!(
+                            "No files match \"{pattern}\". Check the folder and the \
+                             pattern; PlyForge expands * and ? wildcards itself so \
+                             they work the same on Windows, macOS, and Linux."
+                        ),
+                    ));
+                }
+                Err(error) => return Err(error),
+            }
+        } else {
+            inputs.push(PathBuf::from(pattern));
+        }
+    }
+    Ok(inputs)
 }
 
 /// Decide each output path. Default: beside the input, `.dxf` extension.
@@ -562,5 +592,228 @@ impl ProgressSink for ProgressBar {
         );
         let _ = std::io::stderr().flush();
         self.drawn = true;
+    }
+}
+
+/// Parse `plyforge views ...` switches. Same conventions as convert:
+/// short/long aliases, `--name value` and `--name=value`.
+fn parse_views_args(argv: &[String]) -> Result<Parsed, PlyError> {
+    let mut args = ViewsArgs {
+        inputs: Vec::new(),
+        output: None,
+        views: ViewKind::SIX.to_vec(),
+        png: true,
+        dxf: true,
+        section: None,
+        size: 2048,
+        dimensions: true,
+        reduce: None,
+        units: None,
+        quiet: false,
+    };
+    let mut only_inputs = false;
+    let mut i = 0;
+    while i < argv.len() {
+        let arg = &argv[i];
+        i += 1;
+        if only_inputs || !arg.starts_with('-') || arg == "-" {
+            args.inputs.push(arg.clone());
+            continue;
+        }
+        if arg == "--" {
+            only_inputs = true;
+            continue;
+        }
+        let (name, inline_value) = match arg.split_once('=') {
+            Some((name, value)) if name.starts_with("--") => {
+                (name.to_string(), Some(value.to_string()))
+            }
+            _ => (arg.clone(), None),
+        };
+        let mut take_value = |switch: &str, example: &str| -> Result<String, PlyError> {
+            if let Some(value) = &inline_value {
+                return Ok(value.clone());
+            }
+            if i >= argv.len() {
+                return Err(PlyError::usage(format!(
+                    "Switch {switch} needs a value (for example: {switch} {example}). \
+                     Run plyforge --help for the full list with examples."
+                )));
+            }
+            let value = argv[i].clone();
+            i += 1;
+            Ok(value)
+        };
+        match name.as_str() {
+            "-h" | "--help" => return Ok(Parsed::Print(HELP_TEXT.to_string())),
+            "-V" | "--version" => {
+                return Ok(Parsed::Print(format!("plyforge {VERSION}\n")));
+            }
+            "-o" | "--output" => args.output = Some(take_value("--output", "views/")?),
+            "-f" | "--format" => {
+                let value = take_value("--format", "png,dxf")?;
+                let (png, dxf) = parse_view_formats(&value)?;
+                args.png = png;
+                args.dxf = dxf;
+            }
+            "--views" => {
+                let value = take_value("--views", "front,top")?;
+                args.views = ViewKind::parse_list(&value)?;
+            }
+            "--section" => {
+                let value = take_value("--section", "4")?;
+                args.section = Some(value.trim().parse::<f64>().map_err(|_| {
+                    PlyError::invalid_option(format!(
+                        "Cannot read --section value \"{value}\". Give the cut height \
+                         above the model's bottom in target units, e.g. --section 4 \
+                         (with -u m:ft, 4 feet up)."
+                    ))
+                })?);
+            }
+            "--size" => {
+                let value = take_value("--size", "2048")?;
+                args.size = value.trim().parse::<u32>().map_err(|_| {
+                    PlyError::invalid_option(format!(
+                        "Cannot read --size value \"{value}\". Give the PNG long edge \
+                         in pixels, e.g. --size 2048 (range 64..=16384)."
+                    ))
+                })?;
+            }
+            "--no-dimensions" => args.dimensions = false,
+            "-r" | "--reduce" => {
+                let value = take_value("--reduce", "25%")?;
+                args.reduce = Some(Reduce::parse(&value)?);
+            }
+            "-u" | "--units" => {
+                let value = take_value("--units", "m")?;
+                args.units = Some(Units::parse(&value)?);
+            }
+            "-q" | "--quiet" => args.quiet = true,
+            other => {
+                return Err(PlyError::usage(format!(
+                    "Unknown switch \"{other}\" for plyforge views. Switches: \
+                     -u/--units (required), -o/--output, --views, -f/--format, \
+                     --section, --size, --no-dimensions, -r/--reduce, -q/--quiet, \
+                     -h/--help, -V/--version. Run plyforge --help for explanations \
+                     and examples."
+                )));
+            }
+        }
+    }
+    Ok(Parsed::Views(Box::new(args)))
+}
+
+/// Run the views subcommand; returns the process exit code. Batch
+/// continues past failures, like conversion.
+fn run_views(args: &ViewsArgs) -> i32 {
+    let Some(units) = args.units else {
+        let error = plyforge_core::units::missing_units_error();
+        eprintln!("Error: {}", error.message);
+        return error.kind.exit_code();
+    };
+    if args.inputs.is_empty() {
+        let error = PlyError::usage(
+            "No input files given. Usage: plyforge views <input.ply> [more.ply ...] \
+             -u <units> — for example: plyforge views house.ply -u m. Run plyforge \
+             --help for examples."
+                .to_string(),
+        );
+        eprintln!("Error: {}", error.message);
+        return error.kind.exit_code();
+    }
+    let inputs = match expand_inputs(&args.inputs) {
+        Ok(inputs) => inputs,
+        Err(error) => {
+            eprintln!("Error: {}", error.message);
+            return error.kind.exit_code();
+        }
+    };
+
+    let options = ViewsOptions {
+        units,
+        views: args.views.clone(),
+        png: args.png,
+        dxf: args.dxf,
+        section: args.section,
+        size: args.size,
+        dimensions: args.dimensions,
+        reduce: args.reduce,
+        previews: false,
+    };
+
+    let total = inputs.len();
+    let mut failures: Vec<(PathBuf, PlyError)> = Vec::new();
+    let mut done = 0usize;
+    for (index, input) in inputs.iter().enumerate() {
+        let output_dir = match &args.output {
+            Some(dir) => PathBuf::from(dir),
+            None => input
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .map(|p| p.to_path_buf())
+                .unwrap_or_else(|| PathBuf::from(".")),
+        };
+        let mut bar = ProgressBar::new(args.quiet, index + 1, total, input);
+        match generate_views_file(input, &output_dir, &options, &mut bar) {
+            Ok(summary) => {
+                bar.finish();
+                done += 1;
+                if !args.quiet {
+                    let kind = match summary.mode_used {
+                        Mode::Mesh => format!("mesh, {} faces", thousands(summary.faces_in)),
+                        _ => format!("point cloud, {} points", thousands(summary.vertices_in)),
+                    };
+                    println!(
+                        "{} — {}, {} vertices. Units: {}.",
+                        input.display(),
+                        kind,
+                        thousands(summary.vertices_in),
+                        units.describe()
+                    );
+                    println!(
+                        "Overall dimensions: {} (auto-aligned to principal axes).",
+                        summary.dimensions_line(units)
+                    );
+                    println!(
+                        "Wrote {} files in {} ({} total, {:.2}s):",
+                        summary.files.len(),
+                        output_dir.display(),
+                        human_bytes(summary.output_bytes),
+                        summary.elapsed_secs
+                    );
+                    for file in &summary.files {
+                        println!(
+                            "  {}",
+                            file.file_name()
+                                .map(|n| n.to_string_lossy().into_owned())
+                                .unwrap_or_else(|| file.display().to_string())
+                        );
+                    }
+                    for note in &summary.notes {
+                        println!("  Note: {note}");
+                    }
+                }
+            }
+            Err(error) => {
+                bar.finish();
+                eprintln!("Error: {}", error.message);
+                failures.push((input.clone(), error));
+            }
+        }
+    }
+    if total > 1 && !args.quiet {
+        println!(
+            "Batch complete: {} done, {} failed, {} total.",
+            done,
+            failures.len(),
+            total
+        );
+        for (input, error) in &failures {
+            println!("  Failed: {} ({})", input.display(), error.kind.label());
+        }
+    }
+    match failures.first() {
+        None => 0,
+        Some((_, error)) => error.kind.exit_code(),
     }
 }

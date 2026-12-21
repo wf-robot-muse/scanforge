@@ -167,3 +167,151 @@ pub fn help_text() -> String {
 pub fn version() -> String {
     VERSION.to_string()
 }
+
+/// Result of a web views run: one ZIP with every view file, a human
+/// summary, and preview PNGs for the thumbnail grid.
+#[wasm_bindgen]
+pub struct ViewsResult {
+    zip: Vec<u8>,
+    summary: String,
+    /// JSON array of view names, parallel to `preview(index)`.
+    preview_names: String,
+    previews: Vec<Vec<u8>>,
+}
+
+#[wasm_bindgen]
+impl ViewsResult {
+    /// ZIP archive containing `<name>_<view>.png/.dxf` for every view.
+    #[wasm_bindgen(getter)]
+    pub fn zip(&self) -> Vec<u8> {
+        self.zip.clone()
+    }
+
+    /// Human-readable summary (same wording as CLI/GUI).
+    #[wasm_bindgen(getter)]
+    pub fn summary(&self) -> String {
+        self.summary.clone()
+    }
+
+    /// JSON array of preview view names (`["front","back",...]`).
+    #[wasm_bindgen(getter)]
+    pub fn preview_names(&self) -> String {
+        self.preview_names.clone()
+    }
+
+    /// Number of preview thumbnails.
+    #[wasm_bindgen(getter)]
+    pub fn preview_count(&self) -> usize {
+        self.previews.len()
+    }
+
+    /// Preview PNG bytes by index.
+    pub fn preview(&self, index: usize) -> Vec<u8> {
+        self.previews.get(index).cloned().unwrap_or_default()
+    }
+}
+
+/// Generate the six orthogonal views from PLY bytes.
+///
+/// * `units` — `m` (label only) or `m:ft` (scale), required.
+/// * `views` — `` (all six) or a comma list (`front,top`).
+/// * `format` — `png`, `dxf`, or `png,dxf`.
+/// * `section` — `` (none) or cut height in target units (`4`).
+/// * `size` — PNG long edge in pixels.
+/// * `dimensions` — annotate scale bar + overall dimensions.
+/// * `reduce` — `` (none), `25%`, or `500000`.
+/// * `progress` — optional JS callback `(stage, done, total, bytes)`.
+///
+/// Throws the descriptive error message as a string on failure.
+#[wasm_bindgen]
+#[allow(clippy::too_many_arguments)]
+pub fn views_ply(
+    bytes: &[u8],
+    label: &str,
+    base_name: &str,
+    units: &str,
+    views: &str,
+    format: &str,
+    section: &str,
+    size: u32,
+    dimensions: bool,
+    reduce: &str,
+    progress: Option<js_sys::Function>,
+) -> Result<ViewsResult, JsValue> {
+    use plyforge_core::{
+        bundle_zip, generate_views_bytes, parse_view_formats, ViewKind, ViewsOptions,
+    };
+    if units.trim().is_empty() {
+        return Err(JsValue::from_str(
+            &plyforge_core::units::missing_units_error().message,
+        ));
+    }
+    let units = Units::parse(units).map_err(|e| JsValue::from_str(&e.message))?;
+    let view_list = if views.trim().is_empty() {
+        ViewKind::SIX.to_vec()
+    } else {
+        ViewKind::parse_list(views).map_err(|e| JsValue::from_str(&e.message))?
+    };
+    let (png, dxf) = parse_view_formats(format).map_err(|e| JsValue::from_str(&e.message))?;
+    let section = if section.trim().is_empty() {
+        None
+    } else {
+        Some(section.trim().parse::<f64>().map_err(|_| {
+            JsValue::from_str(&format!(
+                "Cannot read section height \"{section}\". Give the cut height above \
+                 the model's bottom in target units, e.g. 4."
+            ))
+        })?)
+    };
+    let reduce = if reduce.trim().is_empty() {
+        None
+    } else {
+        Some(Reduce::parse(reduce).map_err(|e| JsValue::from_str(&e.message))?)
+    };
+    let options = ViewsOptions {
+        units,
+        views: view_list,
+        png,
+        dxf,
+        section,
+        size,
+        dimensions,
+        reduce,
+        previews: true,
+    };
+    let mut sink = JsSink { callback: progress };
+    let (outputs, summary) = generate_views_bytes(bytes, label, base_name, &options, &mut sink)
+        .map_err(|e| JsValue::from_str(&e.message))?;
+
+    let file_count: usize = outputs
+        .iter()
+        .map(|o| o.png.is_some() as usize + o.dxf.is_some() as usize)
+        .sum();
+    let mut text = format!(
+        "Views for {} ({}): overall dimensions {} (auto-aligned to principal axes). \
+         {} files in the ZIP, {} bytes total.",
+        label,
+        units.describe(),
+        summary.dimensions_line(units),
+        file_count,
+        plyforge_core::thousands(summary.output_bytes)
+    );
+    for note in &summary.notes {
+        text += &format!("\nNote: {note}");
+    }
+    let preview_names = format!(
+        "[{}]",
+        summary
+            .previews
+            .iter()
+            .map(|(name, _)| format!("{name:?}"))
+            .collect::<Vec<_>>()
+            .join(",")
+    );
+    Ok(ViewsResult {
+        zip: bundle_zip(&outputs),
+        summary: text,
+        preview_names,
+        previews: summary.previews.into_iter().map(|(_, png)| png).collect(),
+    })
+}

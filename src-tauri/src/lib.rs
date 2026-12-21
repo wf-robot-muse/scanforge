@@ -18,8 +18,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use plyforge_core::{
-    convert_file, inspect_file, thousands, ConvertOptions, Mode, Progress, ProgressSink, Reduce,
-    Units, HELP_TEXT, VERSION,
+    convert_file, generate_views_file, inspect_file, parse_view_formats, thousands, ConvertOptions,
+    Mode, Progress, ProgressSink, Reduce, Units, ViewKind, ViewsOptions, HELP_TEXT, VERSION,
 };
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, State};
@@ -95,9 +95,7 @@ struct GuiSink {
 
 impl ProgressSink for GuiSink {
     fn progress(&mut self, progress: &Progress) {
-        if self.last_emit.elapsed() < Duration::from_millis(100)
-            && progress.done < progress.total
-        {
+        if self.last_emit.elapsed() < Duration::from_millis(100) && progress.done < progress.total {
             return;
         }
         self.last_emit = Instant::now();
@@ -235,10 +233,7 @@ async fn convert_files(
             match convert_file(&input_path, &output_path, &options, &mut sink) {
                 Ok(summary) => {
                     converted += 1;
-                    let mut message = format!(
-                        "{} vertices in",
-                        thousands(summary.vertices_in)
-                    );
+                    let mut message = format!("{} vertices in", thousands(summary.vertices_in));
                     if summary.mode_used == Mode::Mesh {
                         message += &format!(
                             ", {} faces in, {} faces out in {} polyface {}",
@@ -252,10 +247,7 @@ async fn convert_files(
                             }
                         );
                     } else {
-                        message += &format!(
-                            ", {} points out",
-                            thousands(summary.points_out)
-                        );
+                        message += &format!(", {} points out", thousands(summary.points_out));
                     }
                     if summary.colors_preserved {
                         message += ", colors preserved";
@@ -313,8 +305,265 @@ pub fn run() {
             help_text,
             version,
             cancel_conversion,
-            convert_files
+            convert_files,
+            generate_views,
+            open_folder
         ])
         .run(tauri::generate_context!())
         .expect("PlyForge GUI failed to start");
+}
+
+/// Views request from the frontend. Option strings are parsed by the
+/// same core parsers the CLI uses (`views`: comma list or empty for
+/// all six; `format`: `png`, `dxf`, or `png,dxf`; `section`: empty or
+/// a height in target units).
+#[derive(Deserialize)]
+struct ViewsRequest {
+    paths: Vec<String>,
+    output_dir: Option<String>,
+    units: String,
+    views: String,
+    format: String,
+    section: String,
+    size: u32,
+    dimensions: bool,
+    reduce: String,
+}
+
+/// One preview thumbnail for the post-generation grid.
+#[derive(Serialize)]
+struct PreviewDto {
+    name: String,
+    /// `data:image/png;base64,...` for direct use as an img src.
+    data_url: String,
+}
+
+/// One file's views outcome.
+#[derive(Serialize)]
+struct ViewsFileResultDto {
+    input: String,
+    output_dir: String,
+    ok: bool,
+    message: String,
+    notes: Vec<String>,
+    files: Vec<String>,
+    previews: Vec<PreviewDto>,
+}
+
+/// Views batch outcome returned to the frontend.
+#[derive(Serialize)]
+struct ViewsBatchDto {
+    results: Vec<ViewsFileResultDto>,
+    done: usize,
+    failed: usize,
+}
+
+/// Minimal base64 encoder for preview data URLs (no extra dependency
+/// for one small job).
+fn base64_encode(data: &[u8]) -> String {
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(data.len().div_ceil(3) * 4);
+    for chunk in data.chunks(3) {
+        let b = [
+            chunk[0] as u32,
+            *chunk.get(1).unwrap_or(&0) as u32,
+            *chunk.get(2).unwrap_or(&0) as u32,
+        ];
+        let n = (b[0] << 16) | (b[1] << 8) | b[2];
+        out.push(ALPHABET[(n >> 18) as usize & 63] as char);
+        out.push(ALPHABET[(n >> 12) as usize & 63] as char);
+        out.push(if chunk.len() > 1 {
+            ALPHABET[(n >> 6) as usize & 63] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            ALPHABET[n as usize & 63] as char
+        } else {
+            '='
+        });
+    }
+    out
+}
+
+/// Generate orthogonal views for every requested file. One bad file
+/// does not stop the batch; each result carries its summary (with
+/// preview thumbnails) or descriptive error.
+#[tauri::command]
+async fn generate_views(
+    app: AppHandle,
+    state: State<'_, CancelFlag>,
+    request: ViewsRequest,
+) -> Result<ViewsBatchDto, String> {
+    if request.units.trim().is_empty() {
+        return Err(plyforge_core::units::missing_units_error().message);
+    }
+    let units = Units::parse(&request.units).map_err(|e| e.message)?;
+    let views = if request.views.trim().is_empty() {
+        ViewKind::SIX.to_vec()
+    } else {
+        ViewKind::parse_list(&request.views).map_err(|e| e.message)?
+    };
+    let (png, dxf) = parse_view_formats(&request.format).map_err(|e| e.message)?;
+    let section = if request.section.trim().is_empty() {
+        None
+    } else {
+        Some(request.section.trim().parse::<f64>().map_err(|_| {
+            format!(
+                "Cannot read section height \"{}\". Give the cut height above the \
+                 model's bottom in target units, e.g. 4.",
+                request.section
+            )
+        })?)
+    };
+    let reduce = if request.reduce.trim().is_empty() {
+        None
+    } else {
+        Some(Reduce::parse(&request.reduce).map_err(|e| e.message)?)
+    };
+    if request.paths.is_empty() {
+        return Err(
+            "No files selected. Drop PLY files onto the window or use Add files… first."
+                .to_string(),
+        );
+    }
+
+    let cancel = state.0.clone();
+    cancel.store(false, Ordering::SeqCst);
+
+    let batch = tauri::async_runtime::spawn_blocking(move || {
+        let options = ViewsOptions {
+            units,
+            views,
+            png,
+            dxf,
+            section,
+            size: request.size,
+            dimensions: request.dimensions,
+            reduce,
+            previews: true,
+        };
+        let total = request.paths.len();
+        let mut results = Vec::new();
+        let mut done = 0usize;
+
+        for (index, input) in request.paths.iter().enumerate() {
+            let input_path = PathBuf::from(input);
+            let output_dir = match &request.output_dir {
+                Some(dir) if !dir.trim().is_empty() => PathBuf::from(dir),
+                _ => input_path
+                    .parent()
+                    .filter(|p| !p.as_os_str().is_empty())
+                    .map(|p| p.to_path_buf())
+                    .unwrap_or_else(|| PathBuf::from(".")),
+            };
+            let file_name = input_path
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| input.clone());
+            let mut sink = GuiSink {
+                app: app.clone(),
+                cancel: cancel.clone(),
+                file_index: index + 1,
+                file_total: total,
+                file_name,
+                last_emit: Instant::now() - Duration::from_secs(1),
+            };
+            match generate_views_file(&input_path, &output_dir, &options, &mut sink) {
+                Ok(summary) => {
+                    done += 1;
+                    let message = format!(
+                        "Overall dimensions: {} (auto-aligned to principal axes). \
+                         Wrote {} files, {} bytes in {:.2}s.",
+                        summary.dimensions_line(units),
+                        summary.files.len(),
+                        thousands(summary.output_bytes),
+                        summary.elapsed_secs
+                    );
+                    results.push(ViewsFileResultDto {
+                        input: input.clone(),
+                        output_dir: output_dir.display().to_string(),
+                        ok: true,
+                        message,
+                        notes: summary.notes,
+                        files: summary
+                            .files
+                            .iter()
+                            .map(|f| {
+                                f.file_name()
+                                    .map(|n| n.to_string_lossy().into_owned())
+                                    .unwrap_or_else(|| f.display().to_string())
+                            })
+                            .collect(),
+                        previews: summary
+                            .previews
+                            .iter()
+                            .map(|(name, png)| PreviewDto {
+                                name: name.clone(),
+                                data_url: format!("data:image/png;base64,{}", base64_encode(png)),
+                            })
+                            .collect(),
+                    });
+                }
+                Err(error) => {
+                    results.push(ViewsFileResultDto {
+                        input: input.clone(),
+                        output_dir: output_dir.display().to_string(),
+                        ok: false,
+                        message: error.message,
+                        notes: Vec::new(),
+                        files: Vec::new(),
+                        previews: Vec::new(),
+                    });
+                }
+            }
+            if cancel.load(Ordering::SeqCst) {
+                break;
+            }
+        }
+
+        ViewsBatchDto {
+            failed: results.iter().filter(|r| !r.ok).count(),
+            done,
+            results,
+        }
+    })
+    .await
+    .map_err(|e| format!("Views worker failed unexpectedly: {e}"))?;
+
+    Ok(batch)
+}
+
+/// Open a folder in the OS file manager (the "Open folder" button
+/// after views generation). The path must exist and be a directory.
+#[tauri::command]
+fn open_folder(path: String) -> Result<(), String> {
+    let dir = PathBuf::from(&path);
+    if !dir.is_dir() {
+        return Err(format!(
+            "Cannot open \"{path}\": it is not an existing folder."
+        ));
+    }
+    #[cfg(target_os = "macos")]
+    let mut command = {
+        let mut c = std::process::Command::new("open");
+        c.arg(&dir);
+        c
+    };
+    #[cfg(target_os = "windows")]
+    let mut command = {
+        let mut c = std::process::Command::new("explorer");
+        c.arg(&dir);
+        c
+    };
+    #[cfg(all(unix, not(target_os = "macos")))]
+    let mut command = {
+        let mut c = std::process::Command::new("xdg-open");
+        c.arg(&dir);
+        c
+    };
+    command
+        .spawn()
+        .map(|_| ())
+        .map_err(|e| format!("Cannot open folder \"{path}\": {e}"))
 }

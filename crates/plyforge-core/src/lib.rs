@@ -12,10 +12,12 @@
 //! * `plyforge-wasm` — the web version (files convert locally in the
 //!   browser; nothing is uploaded).
 //!
-//! Architecture (multi-format from the start, DXF only in v1): importers
-//! ([`ply`]) and exporters ([`dxf`]) plug into the streaming pipeline in
-//! [`convert`]. A future format adds a module and a `--format` value; the
-//! pipeline, units, reduction, progress, and error contracts stay put.
+//! Architecture (multi-format from the start): importers ([`ply`]) and
+//! exporters ([`dxf`], [`image`]) plug into the streaming pipeline in
+//! [`convert`]; [`views`] adds the six principal orthogonal views
+//! (PCA-aligned PNG renders + DXF linework + section cut). A future
+//! format adds a module and a `--format` value; the pipeline, units,
+//! reduction, progress, and error contracts stay put.
 //!
 //! The crate has zero external dependencies so it builds identically for
 //! desktop and WebAssembly, and treats all input as untrusted: counts,
@@ -25,8 +27,10 @@ pub mod convert;
 pub mod dxf;
 pub mod error;
 pub mod help;
+pub mod image;
 pub mod ply;
 pub mod units;
+pub mod views;
 
 pub use convert::{
     convert_bytes, convert_file, inspect_bytes, inspect_file, thousands, ConvertOptions,
@@ -35,6 +39,10 @@ pub use convert::{
 pub use error::{ErrorKind, PlyError, Result};
 pub use help::HELP_TEXT;
 pub use units::{Unit, Units};
+pub use views::{
+    bundle_zip, format_dimension, generate_views_bytes, generate_views_file, parse_view_formats,
+    ViewKind, ViewOutput, ViewsOptions, ViewsSummary,
+};
 
 /// PlyForge version, shared by every front-end.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
