@@ -134,3 +134,10 @@ jobs:
           done
           head -c 8 /tmp/smoke/views/tetrahedron_front.png | grep -q "PNG"
           grep -q "SECTION AT" /tmp/smoke/views/tetrahedron_section.dxf
+          # Known-size test files: rotated box must auto-align to
+          # exactly 10 x 6 x 4 m; house mesh views + section in feet.
+          ./target/release/plyforge views examples/test-files/test-rotated-box-meters.ply -u m --size 256 -o /tmp/smoke/box | grep -q "10 m wide x 6 m deep x 4 m high"
+          ./target/release/plyforge views examples/test-files/test-house-mesh-meters.ply -u m:ft --section 4 --size 256 -o /tmp/smoke/house | grep -q "39.5 ft wide"
+          test -f /tmp/smoke/house/test-house-mesh-meters_section.dxf
+          ./target/release/plyforge examples/test-files/test-cube-10ft.ply -u ft:m -o /tmp/smoke/cube.dxf
+          grep -q "POINT\|POLYLINE" /tmp/smoke/cube.dxf
