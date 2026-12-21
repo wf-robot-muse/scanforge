@@ -312,8 +312,31 @@ pub const HELP_TOPICS: &[HelpTopic] = &[
 ];
 
 /// Render one topic body with the version token substituted.
+///
+/// Command/example lines are (re)indented with four spaces here:
+/// Rust string line-continuation strips leading whitespace in the
+/// topic literals above, and the GUI/web modal renderer treats
+/// 4-space lines as code blocks — so the indent is restored in the
+/// one shared rendering path both JSON and CLI text use.
 fn render_body(body: &str) -> String {
-    body.replace("{VERSION}", crate::VERSION)
+    let body = body.replace("{VERSION}", crate::VERSION);
+    body.lines()
+        .map(|line| {
+            let trimmed = line.trim_start();
+            let is_command = trimmed.starts_with("PlyForge ")
+                || trimmed.starts_with("--")
+                || (trimmed.starts_with('-')
+                    && trimmed[1..2]
+                        .chars()
+                        .all(|c| c.is_ascii_alphabetic() || c == '?'));
+            if is_command && !line.starts_with("    ") {
+                format!("    {trimmed}")
+            } else {
+                line.to_string()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 /// The full plain-text help the CLI prints for `-?` / `-h` / `--help`:
@@ -506,6 +529,8 @@ mod tests {
             assert!(json.contains(&format!("\"id\":\"{}\"", topic.id)));
             assert!(json.contains(&json_escape(topic.title)));
         }
+        // Command lines carry the 4-space code indent for modals.
+        assert!(json.contains("\\n    PlyForge scan.ply -u m"), "{json}");
         // No unescaped control characters inside the JSON text.
         assert!(!json.chars().any(|c| (c as u32) < 0x20));
     }
