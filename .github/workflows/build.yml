@@ -444,16 +444,14 @@ jobs:
               view markers are in `examples/test-files/` in the repo;
               see its README for check commands.
 
-            New in v0.4.3: entity-level DXF fixes for AutoCAD 2027.
-            v0.4.2's reference-aligned skeleton still opened black
-            for mesh/view DXFs (points opened correctly); diffing
-            against the working reference files isolated the
-            defects: polyface VERTEX records are now owned by their
-            POLYLINE, face records carry exactly the reference
-            subclass markers, layer 0 is always declared, and TEXT
-            always carries both AcDbText subclass markers. CI
-            audits generated DXFs with ezdxf (0 errors, 0 fixes).
-            AutoCAD retest pending.
+            New in v0.5.0: output execution history and upload
+            cleanup. The Output button opens a history of every
+            Convert / Generate Views run (newest first, current run
+            pinned live, full log per run), persisted across
+            restarts with capped size and Clear history. After a
+            file succeeds it leaves the upload box and its memory
+            is released; failed files stay for retry. Includes the
+            v0.4.3 DXF fixes verified in AutoCAD 2027.
 
             Units: `-u m` labels, `-u m:ft` scales; files that
             declare units in header comments need no `-u`. See the

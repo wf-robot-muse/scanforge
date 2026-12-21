@@ -239,6 +239,12 @@ pub const HELP_TOPICS: &[HelpTopic] = &[
                still print)",
     },
     HelpTopic {
+        id: "output-history",
+        group: "Options",
+        title: "Output history",
+        body: "The Output button opens the execution history: every Convert / Generate Views run, newest first, with its task, file, time, status, and duration. Select a run to see its full output log; the current run is pinned at the top and updates live. History persists across restarts (desktop: app data, 8 MiB cap; web: browser storage, 2 MiB cap; at most 500 runs, oldest pruned first) and stores the text log only, never file contents or thumbnails. Clear history wipes it without disturbing a running job. After a file succeeds it is removed from the upload box and its memory released — the run stays in history; failed or cancelled files stay loaded so you can retry.",
+    },
+    HelpTopic {
         id: "errors",
         group: "Options",
         title: "Errors",

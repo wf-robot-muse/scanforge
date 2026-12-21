@@ -2103,18 +2103,18 @@ dependencies = [
 
 [[package]]
 name = "plyforge-cli"
-version = "0.4.3"
+version = "0.5.0"
 dependencies = [
  "plyforge-core",
 ]
 
 [[package]]
 name = "plyforge-core"
-version = "0.4.3"
+version = "0.5.0"
 
 [[package]]
 name = "plyforge-gui"
-version = "0.4.3"
+version = "0.5.0"
 dependencies = [
  "plyforge-cli",
  "plyforge-core",

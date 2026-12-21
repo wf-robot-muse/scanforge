@@ -98,7 +98,7 @@ the window, run it with arguments for the command line.
   logo icon; it needs FUSE, or run it with
   `--appimage-extract-and-run`. It requires a glibc at least as new
   as the build machine's (Ubuntu 22.04-era or newer is fine).
-- **macOS:** `PlyForge_0.4.3_aarch64.dmg` (Apple Silicon) containing
+- **macOS:** `PlyForge_0.5.0_aarch64.dmg` (Apple Silicon) containing
   `PlyForge.app` — drag to Applications, double-click for the GUI.
   macOS GUI apps must be `.app` bundles, so there is no single-file
   executable; the CLI is the executable inside the bundle:
@@ -141,9 +141,17 @@ honors the same adaptive layout.
    overlay over the app: progress bar (file *n* of total, stage,
    percent, records, throughput, ETA, output size), output log, and
    results with a thumbnail grid after views generation. Closing the
-   overlay does not cancel the job — the **Output** button reopens it
-   anytime — and **Clear** wipes the log and resets progress. Cancel
-   keeps the checkpoint; converting again resumes.
+   overlay does not cancel the job. The **Output** button opens the
+   **execution history**: every run, newest first (task, file, time,
+   status, duration), current run pinned at the top updating live,
+   full output log per run. History persists across restarts —
+   desktop app data (8 MiB cap), web browser storage (2 MiB cap), at
+   most 500 runs, oldest pruned first, text log only — and **Clear
+   history** wipes it without disturbing a running job. After a file
+   succeeds it is removed from the upload box and its memory
+   released (the run stays in history); failed or cancelled files
+   stay loaded for retry. Cancel keeps the checkpoint; converting
+   again resumes.
 
 No explanatory paragraphs clutter the main screen: every section label
 has an **ⓘ** — click or tap it (never hover) for that section's explanation

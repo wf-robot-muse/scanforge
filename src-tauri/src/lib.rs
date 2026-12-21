@@ -23,7 +23,7 @@ use plyforge_core::{
     VERSION,
 };
 use serde::{Deserialize, Serialize};
-use tauri::{AppHandle, Emitter, State};
+use tauri::{AppHandle, Emitter, Manager, State};
 
 /// Shared cancellation flag for the running conversion batch.
 struct CancelFlag(Arc<AtomicBool>);
@@ -304,6 +304,64 @@ async fn convert_files(
     Ok(batch)
 }
 
+
+/// Output-history persistence (v0.5.0): the frontend owns the entry
+/// schema/caps (gui/history.js, 8 MiB budget); Rust only stores the
+/// serialized JSON in the app-data directory, size-capped and
+/// written atomically (temp file + rename) so a crash mid-write
+/// cannot corrupt the previous history.
+const HISTORY_MAX_BYTES: usize = 8 * 1024 * 1024;
+
+fn history_path(app: &AppHandle) -> Result<PathBuf, String> {
+    let dir = app
+        .path()
+        .app_data_dir()
+        .map_err(|e| format!("Cannot find the app data folder for output history: {e}"))?;
+    std::fs::create_dir_all(&dir)
+        .map_err(|e| format!("Cannot create the app data folder for output history: {e}"))?;
+    Ok(dir.join("history.json"))
+}
+
+#[tauri::command]
+fn history_load(app: AppHandle) -> Result<String, String> {
+    let path = history_path(&app)?;
+    match std::fs::read_to_string(&path) {
+        Ok(text) if text.len() <= HISTORY_MAX_BYTES * 2 => Ok(text),
+        Ok(_) => Ok(String::new()), // oversized: frontend treats as empty
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(String::new()),
+        Err(e) => Err(format!("Cannot read output history: {e}")),
+    }
+}
+
+#[tauri::command]
+fn history_save(app: AppHandle, text: String) -> Result<(), String> {
+    if text.len() > HISTORY_MAX_BYTES {
+        return Err("Output history is too large to save.".to_string());
+    }
+    // Shape-check untrusted frontend text before storing; the
+    // frontend schema-validates every entry again on load.
+    let trimmed = text.trim();
+    if !trimmed.starts_with('[') || !trimmed.ends_with(']') {
+        return Err("Output history data was not a JSON array.".to_string());
+    }
+    let path = history_path(&app)?;
+    let tmp = path.with_extension("json.tmp");
+    std::fs::write(&tmp, &text)
+        .map_err(|e| format!("Cannot save output history: {e}"))?;
+    std::fs::rename(&tmp, &path)
+        .map_err(|e| format!("Cannot save output history: {e}"))
+}
+
+#[tauri::command]
+fn history_clear(app: AppHandle) -> Result<(), String> {
+    let path = history_path(&app)?;
+    match std::fs::remove_file(&path) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(format!("Cannot clear output history: {e}")),
+    }
+}
+
 /// Build and run the Tauri application.
 pub fn run() {
     tauri::Builder::default()
@@ -316,7 +374,10 @@ pub fn run() {
             cancel_conversion,
             convert_files,
             generate_views,
-            open_folder
+            open_folder,
+            history_load,
+            history_save,
+            history_clear
         ])
         .run(tauri::generate_context!())
         .unwrap_or_else(|error| {

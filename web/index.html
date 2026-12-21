@@ -1,5 +1,5 @@
 <!DOCTYPE html>
-<!-- PlyForge 0.4.3 adaptive UI -->
+<!-- PlyForge 0.5.0 adaptive UI -->
 <html lang="en">
 <head>
 <meta charset="utf-8">
@@ -10,7 +10,7 @@
 <link rel="icon" href="favicon.png" type="image/png">
 <link rel="stylesheet" href="style.css">
 </head>
-<body data-version="0.4.3">
+<body data-version="0.5.0">
 <div class="app">
   <nav class="side-rail" aria-label="Primary">
     <img class="rail-logo" src="logo.png" alt="PlyForge logo">
@@ -206,7 +206,7 @@
       <button id="output-button" class="output-open-btn" type="button"
               aria-haspopup="dialog" aria-controls="output-overlay">Output <span class="output-indicator" aria-hidden="true"></span><span class="output-state-text"></span></button>
 
-      <footer id="about">PlyForge 0.4.3 · © Wade Feltman · Apache 2.0</footer>
+      <footer id="about">PlyForge 0.5.0 · © Wade Feltman · Apache 2.0</footer>
     </main>
   </div>
 </div>
@@ -216,26 +216,37 @@
   <div class="output-panel" id="output-panel" role="dialog" aria-modal="true"
        aria-labelledby="output-title">
     <div class="output-head">
-      <h2 id="output-title">Output</h2>
+      <h2 id="output-title">Output history</h2>
       <span id="output-status" aria-live="polite"></span>
-      <button type="button" id="output-clear">Clear</button>
+      <button type="button" id="output-clear">Clear history</button>
       <button type="button" id="output-x" aria-label="Close output">&times;</button>
     </div>
     <div class="output-body" id="output-body">
-      <div class="progress-wrap" id="progress-wrap" hidden>
-        <div class="label-row">
-          <span class="section-label">Progress</span>
-          <button type="button" class="info-btn" data-help="progress"
-                  aria-label="About: Progress">ⓘ</button>
+      <div class="history-layout" id="history-layout">
+        <div class="history-list-wrap">
+          <ul class="history-list" id="history-list"
+              aria-label="Past executions"></ul>
+          <p class="history-empty" id="history-empty">No executions yet.
+            Convert or generate views and the run will be kept here.</p>
         </div>
-        <div class="progress-track"><div id="progress-bar"></div></div>
-        <div id="progress-text" aria-live="polite"></div>
+        <section class="history-detail" id="history-detail"
+                 aria-label="Execution output">
+          <div class="progress-wrap" id="progress-wrap" hidden>
+            <div class="label-row">
+              <span class="section-label">Progress</span>
+              <button type="button" class="info-btn" data-help="progress"
+                      aria-label="About: Progress">ⓘ</button>
+            </div>
+            <div class="progress-track"><div id="progress-bar"></div></div>
+            <div id="progress-text" aria-live="polite"></div>
+          </div>
+          <div class="output-log" id="output-log" aria-live="polite"
+               aria-label="Output log"></div>
+          <section id="results" hidden></section>
+        </section>
       </div>
-      <div class="output-log" id="output-log" aria-live="polite"
-           aria-label="Output log"></div>
-      <section id="results" hidden></section>
     </div>
-    <div class="output-foot">
+    <div class="output-foot">    <div class="output-foot">
       <button type="button" id="output-close">Close</button>
     </div>
   </div>
@@ -256,6 +267,7 @@
   </div>
 </div>
 
+<script src="history.js"></script>
 <script type="module" src="app.js"></script>
 </body>
 </html>

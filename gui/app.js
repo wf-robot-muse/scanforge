@@ -57,6 +57,8 @@ const els = {
   outputX: document.getElementById("output-x"),
   outputClose: document.getElementById("output-close"),
   outputLog: document.getElementById("output-log"),
+  historyList: document.getElementById("history-list"),
+  historyEmpty: document.getElementById("history-empty"),
   railHelp: document.getElementById("rail-help"),
   helpBtn: document.getElementById("help-btn"),
   helpModal: document.getElementById("help-modal"),
@@ -166,6 +168,7 @@ function applyDeclaredUnits(info) {
   if (!code) return null;
   if ([...els.unitsSource.options].some((option) => option.value === code)) {
     els.unitsSource.value = code;
+    declaredUnitsApplied = true;
   }
   return code;
 }
@@ -175,17 +178,32 @@ function descriptionWithUnits(description, code) {
   return `${description} · Units: ${UNIT_NAMES[code]} (from file)`;
 }
 
-// --- Progress/output overlay ----------------------------------------------
-// Convert/Generate opens this overlay over the app: progress bar, output
-// log, and results/thumbnails/errors all live inside it — nothing is
-// appended at the bottom of the main view. Closing the overlay does not
-// cancel the job; the persistent Output button (main view, side rail,
-// top bar) reopens it with state intact and shows a running/done/error
-// indicator. Clear wipes the output log (and results) and, when no job
-// is running, resets progress; during a run it clears the log only and
-// the progress bar keeps tracking.
+// --- Progress/output overlay + execution history (v0.5.0) ----------------
+// Convert/Generate opens this overlay over the app. It shows the
+// execution history (design A): list of runs newest first on the
+// left, selected run's progress/log/results on the right (stacked
+// when narrow). The current run is pinned at the top and updates
+// live. History persists across restarts (text log + metadata only,
+// capped/pruned by history.js); Clear history wipes it without
+// disturbing a running job. Closing the overlay does not cancel.
 let outputState = "idle"; // "idle" | "running" | "done" | "error"
 let outputOpener = null;
+let historyEntries = [];
+let currentRun = null;
+let selectedRunId = null;
+let declaredUnitsApplied = false;
+// Desktop persistence: app-data history.json via Tauri commands
+// (8 MiB budget). The Rust side caps size and writes atomically.
+const historyStore = PlyForgeHistory.createHistoryStore({
+  budgetBytes: 8 * 1024 * 1024,
+  load: () => invoke("history_load"),
+  save: (text) => invoke("history_save", { text }),
+  clear: () => invoke("history_clear"),
+});
+function releaseResultThumbnails() {
+  // Desktop previews are data URLs in the results DOM; dropping the
+  // nodes (clear/next run) releases them. Nothing else to revoke.
+}
 
 function setOutputState(state, label) {
   outputState = state;
@@ -198,19 +216,116 @@ function setOutputState(state, label) {
   }
 }
 
+function selectedRun() {
+  return historyEntries.find((e) => e.id === selectedRunId) || null;
+}
+
+function renderHistoryList() {
+  els.historyList.replaceChildren();
+  els.historyEmpty.hidden = historyEntries.length > 0;
+  for (const entry of historyEntries) {
+    const li = document.createElement("li");
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className =
+      "history-item" + (entry.id === selectedRunId ? " selected" : "");
+    btn.setAttribute("aria-current", entry.id === selectedRunId ? "true" : "false");
+    const title = document.createElement("span");
+    title.className = "history-title";
+    title.textContent =
+      `${entry.task === "views" ? "Views" : "Convert"} — ${entry.fileName}`;
+    const meta = document.createElement("span");
+    meta.className = "history-meta";
+    const when = new Date(entry.startedAt).toLocaleString();
+    const duration = PlyForgeHistory.formatDuration(entry.durationMs);
+    meta.textContent = `${when} · `;
+    const status = document.createElement("span");
+    status.className = `status-${entry.status}`;
+    status.textContent =
+      entry.status === "done" ? "Done" : entry.status === "failed" ? "Failed" : "Running…";
+    meta.appendChild(status);
+    if (duration) meta.appendChild(document.createTextNode(` · ${duration}`));
+    btn.append(title, meta);
+    btn.addEventListener("click", () => selectRun(entry.id));
+    li.appendChild(btn);
+    els.historyList.appendChild(li);
+  }
+}
+
+// Detail pane: selected run's log; progress + results/thumbnails
+// belong to the current session's run only (persisted history is
+// text + metadata), so they show only when it is selected.
+function renderHistoryDetail() {
+  const entry = selectedRun();
+  els.outputLog.replaceChildren();
+  if (entry) {
+    for (const line of entry.log) {
+      const div = document.createElement("div");
+      div.className = line.kind ? `log-line ${line.kind}` : "log-line";
+      div.textContent = line.text;
+      els.outputLog.appendChild(div);
+    }
+  }
+  const isCurrent = entry && currentRun && entry.id === currentRun.id;
+  els.progressWrap.hidden = !isCurrent;
+  els.results.hidden = !(isCurrent && els.results.childElementCount > 0);
+}
+
+function selectRun(id) {
+  selectedRunId = id;
+  renderHistoryList();
+  renderHistoryDetail();
+}
+
+async function initHistory() {
+  const loaded = await historyStore.init();
+  historyEntries = currentRun
+    ? [currentRun, ...loaded.filter((e) => e.id !== currentRun.id)]
+    : loaded;
+  if (!selectedRunId && historyEntries.length > 0) {
+    selectedRunId = historyEntries[0].id;
+  }
+  renderHistoryList();
+  renderHistoryDetail();
+}
+
+function persistRun(entry) {
+  // Fire-and-forget: historyStore never throws (quota prunes/retries).
+  historyStore.upsert(entry).then((entries) => {
+    // Keep the live current run object (streaming log) in the list.
+    historyEntries = entries.map((e) =>
+      currentRun && e.id === currentRun.id ? currentRun : e
+    );
+    renderHistoryList();
+  });
+}
+
 function appendOutputLog(text, kind) {
-  const line = document.createElement("div");
-  line.className = kind ? `log-line ${kind}` : "log-line";
-  line.textContent = text;
-  els.outputLog.appendChild(line);
-  if (!els.outputOverlay.hidden) {
-    els.outputBody.scrollTop = els.outputBody.scrollHeight;
+  if (currentRun) {
+    currentRun.log.push({ text: String(text), kind: kind || "" });
+    if (currentRun.log.length > PlyForgeHistory.MAX_LOG_LINES) {
+      currentRun.log.splice(
+        0,
+        currentRun.log.length - PlyForgeHistory.MAX_LOG_LINES
+      );
+    }
+  }
+  if (selectedRunId === (currentRun && currentRun.id)) {
+    const line = document.createElement("div");
+    line.className = kind ? `log-line ${kind}` : "log-line";
+    line.textContent = text;
+    els.outputLog.appendChild(line);
+    if (!els.outputOverlay.hidden) {
+      els.outputBody.scrollTop = els.outputBody.scrollHeight;
+    }
   }
 }
 
 function openOutput(opener) {
   if (opener) outputOpener = opener;
   els.outputOverlay.hidden = false;
+  renderHistoryList();
+  renderHistoryDetail();
   if (!els.outputPanel.contains(document.activeElement)) {
     els.outputX.focus();
   }
@@ -227,34 +342,67 @@ function closeOutput() {
   outputOpener = null;
 }
 
-function clearOutput() {
-  els.outputLog.replaceChildren();
+// Clear history: wipes persisted + listed runs. A running job is
+// unaffected — it stays pinned and is recorded when it finishes.
+async function clearOutput() {
+  await historyStore.clear();
+  releaseResultThumbnails();
   els.results.replaceChildren();
   els.results.hidden = true;
-  if (!converting) {
+  if (converting && currentRun) {
+    historyEntries = [currentRun];
+    selectedRunId = currentRun.id;
+  } else {
+    historyEntries = [];
+    currentRun = null;
+    selectedRunId = null;
     els.progressWrap.hidden = true;
     els.progressBar.style.width = "0%";
     els.progressText.textContent = "";
     setOutputState("idle", "");
   }
-  // During a run: log/results cleared only — progress bar, progress
-  // text, and the running indicator keep tracking the job.
+  renderHistoryList();
+  renderHistoryDetail();
 }
 
-function beginOutputRun() {
+function beginOutputRun(fileNames) {
+  releaseResultThumbnails();
   els.results.replaceChildren();
   els.results.hidden = true;
+  currentRun = {
+    id: `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`,
+    task: appMode,
+    fileName:
+      fileNames.length === 1
+        ? fileNames[0]
+        : `${fileNames.length} files (${fileNames[0] || ""}…)`,
+    startedAt: Date.now(),
+    status: "running",
+    durationMs: null,
+    log: [],
+  };
+  historyEntries = [
+    currentRun,
+    ...historyEntries.filter((e) => e.id !== currentRun.id),
+  ];
+  selectedRunId = currentRun.id;
   els.progressWrap.hidden = false;
   els.progressBar.style.width = "0%";
   els.progressText.textContent = "Starting…";
   setOutputState("running", "Running…");
-  appendOutputLog(
-    appMode === "views" ? "Generating views…" : "Converting…"
-  );
+  appendOutputLog(appMode === "views" ? "Generating views…" : "Converting…");
+  renderHistoryList();
+  renderHistoryDetail();
+  persistRun(currentRun);
   openOutput(els.outputButton);
 }
 
 function finishOutputRun(failed) {
+  if (currentRun) {
+    currentRun.status = failed > 0 ? "failed" : "done";
+    currentRun.durationMs = Date.now() - currentRun.startedAt;
+    persistRun(currentRun);
+  }
   els.progressBar.style.width = "100%";
   els.progressText.textContent =
     failed > 0 ? `Done — ${failed} failed.` : "Done.";
@@ -262,6 +410,31 @@ function finishOutputRun(failed) {
     failed > 0 ? "error" : "done",
     failed > 0 ? `Done — ${failed} failed` : "Done"
   );
+  renderHistoryList();
+  renderHistoryDetail();
+}
+
+// Item 2 (v0.5.0): after a file succeeds, remove it from the upload
+// box and release its memory — the run is in Output/history now.
+// Failed/cancelled files stay loaded for retry. Settings are kept;
+// a file-derived declared-units prepopulation resets with the file.
+function clearSucceededFromUpload(succeededKeys, keyOf, releaseEntry) {
+  if (succeededKeys.size === 0) return;
+  const kept = [];
+  for (const entry of files) {
+    if (succeededKeys.has(keyOf(entry))) {
+      if (releaseEntry) releaseEntry(entry);
+    } else {
+      kept.push(entry);
+    }
+  }
+  files = kept;
+  if (files.length === 0 && declaredUnitsApplied) {
+    els.unitsSource.value = "";
+    declaredUnitsApplied = false;
+  }
+  renderFiles();
+  refreshConvertEnabled();
 }
 
 for (const btn of document.querySelectorAll(".output-open-btn")) {
@@ -272,6 +445,7 @@ els.outputClose.addEventListener("click", closeOutput);
 els.outputScrim.addEventListener("click", closeOutput);
 els.outputClear.addEventListener("click", clearOutput);
 setOutputState("idle", "");
+initHistory();
 
 // --- Mode (side rail + segmented switch stay in sync) --------------------
 function setAppMode(mode) {
@@ -402,7 +576,10 @@ els.outputBrowse.addEventListener("click", async () => {
 });
 
 // --- Options -------------------------------------------------------------
-els.unitsSource.addEventListener("change", refreshConvertEnabled);
+els.unitsSource.addEventListener("change", () => {
+  declaredUnitsApplied = false;
+  refreshConvertEnabled();
+});
 els.reduceKind.addEventListener("change", () => {
   els.reduceValue.disabled = els.reduceKind.value === "";
   els.reduceValue.placeholder =
@@ -503,12 +680,13 @@ els.convert.addEventListener("click", async () => {
   els.cancel.hidden = false;
   lastStageKey = "";
   let runFailed = null;
-  beginOutputRun();
+  const queue = files.filter((f) => f.ok);
+  beginOutputRun(queue.map((f) => f.name));
   try {
     if (appMode === "views") {
       const batch = await invoke("generate_views", {
         request: {
-          paths: files.filter((f) => f.ok).map((f) => f.path),
+          paths: queue.map((f) => f.path),
           output_dir: els.outputDir.value.trim() || null,
           units: unitsString(),
           views: selectedViews().join(","),
@@ -526,11 +704,16 @@ els.convert.addEventListener("click", async () => {
       });
       renderViewsResults(batch);
       runFailed = batch.failed;
+      clearSucceededFromUpload(
+        new Set(batch.results.filter((r) => r.ok).map((r) => r.input)),
+        (entry) => entry.path,
+        (entry) => { entry.path = null; entry.description = ""; }
+      );
       return;
     }
     const batch = await invoke("convert_files", {
       request: {
-        paths: files.filter((f) => f.ok).map((f) => f.path),
+        paths: queue.map((f) => f.path),
         output_dir: els.outputDir.value.trim() || null,
         units: unitsString(),
         mode: els.mode.value,
@@ -540,6 +723,11 @@ els.convert.addEventListener("click", async () => {
     });
     renderResults(batch);
     runFailed = batch.failed;
+    clearSucceededFromUpload(
+      new Set(batch.results.filter((r) => r.ok).map((r) => r.input)),
+      (entry) => entry.path,
+      (entry) => { entry.path = null; entry.description = ""; }
+    );
   } catch (error) {
     runFailed = 1;
     renderResults({
