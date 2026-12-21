@@ -480,14 +480,17 @@ fn inspect_reports_declared_units() {
     }
 }
 
-/// Structural contract for the complete AC1021 skeleton (v0.4.1 fix:
-/// the old minimal HEADER/TABLES/ENTITIES file opened as a black,
-/// unresponsive screen in AutoCAD 2027). Every DXF PlyForge writes —
-/// mesh, point cloud, views — must carry all sections/tables, unique
-/// handles below $HANDSEED, owner + subclass markers on entities,
-/// extents matching the geometry, and a *Active viewport framed on
-/// the model. CI additionally audits generated files with ezdxf
-/// (0 errors, 0 fixes required).
+/// Structural contract for the reference-aligned AC1024 skeleton
+/// (v0.4.2: v0.4.1's hand-completed skeleton with a 34-variable
+/// HEADER still opened black in AutoCAD 2027 for mesh/view DXFs,
+/// while identical entities in a reference library's skeleton
+/// opened). Every DXF PlyForge writes — mesh, point cloud, views —
+/// must carry the full 250-variable HEADER, all sections/tables,
+/// the reference table/object inventory, unique handles with
+/// $HANDSEED exactly one past the largest, owner + subclass markers
+/// on entities, extents matching the geometry, and a *Active
+/// viewport framed on the model. CI additionally audits generated
+/// files with ezdxf (0 errors, 0 fixes required).
 fn assert_complete_dxf_skeleton(pairs: &[(i32, String)], ext_min: [f64; 3], ext_max: [f64; 3]) {
     // Sections present, in order.
     let sections: Vec<&str> = pairs
@@ -539,6 +542,58 @@ fn assert_complete_dxf_skeleton(pairs: &[(i32, String)], ext_min: [f64; 3], ext_
         }
     }
     assert!(handles.len() > 40, "skeleton + entity handles present");
+    // $HANDSEED is the actual next free handle, not a far-future
+    // placeholder (v0.4.1 wrote 3FFFFFFF).
+    assert_eq!(
+        handseed,
+        handles.iter().max().unwrap() + 1,
+        "$HANDSEED is max handle + 1"
+    );
+    // Reference-template alignment (v0.4.2): AC1024 + maintver 6,
+    // the full HEADER variable set, APPID entries, and OBJECTS
+    // dictionary variables matching the skeleton AutoCAD opens.
+    let header_value = |name: &str| -> &str {
+        let at = pairs.iter().position(|(_, v)| v == name).unwrap();
+        pairs[at + 1].1.trim()
+    };
+    assert_eq!(header_value("$ACADVER"), "AC1024");
+    assert_eq!(header_value("$ACADMAINTVER"), "6");
+    assert_eq!(header_value("$DIMSTYLE"), "ISO-25");
+    let header_vars = pairs.iter().filter(|(c, _)| *c == 9).count();
+    assert!(
+        header_vars >= 250,
+        "full HEADER variable set ({header_vars} vars)"
+    );
+    for var in [
+        "$INSUNITS",
+        "$MEASUREMENT",
+        "$PDMODE",
+        "$PDSIZE",
+        "$UCSORG",
+        "$PUCSORG",
+        "$FINGERPRINTGUID",
+        "$VERSIONGUID",
+        "$DIMTXSTY",
+        "$CMATERIAL",
+        "$TILEMODE",
+    ] {
+        assert!(
+            pairs.iter().any(|(c, v)| *c == 9 && v == var),
+            "HEADER {var} present"
+        );
+    }
+    for appid in ["ACAD", "HATCHBACKGROUNDCOLOR", "PLYFORGE"] {
+        assert!(
+            pairs.iter().any(|(c, v)| *c == 2 && v == appid),
+            "APPID {appid} present"
+        );
+    }
+    let count_records = |name: &str| pairs.iter().filter(|(c, v)| *c == 0 && v == name).count();
+    assert_eq!(count_records("CLASS"), 15, "CLASSES inventory");
+    assert_eq!(count_records("DICTIONARY"), 12, "OBJECTS dictionaries");
+    assert_eq!(count_records("DICTIONARYVAR"), 2, "dictionary variables");
+    assert_eq!(count_records("LAYOUT"), 2, "layouts");
+    assert_eq!(count_records("MATERIAL"), 3, "materials");
     // Entities: owner + AcDbEntity subclass on every ENTITIES record.
     let mut in_entities = false;
     let mut record: Vec<&(i32, String)> = Vec::new();

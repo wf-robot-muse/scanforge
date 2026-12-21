@@ -169,21 +169,24 @@ jobs:
           test -f /tmp/smoke/house-declared.dxf
           expect 0 'declared in file' $PF views examples/test-files/test-rotated-box-meters.ply --size 256 -o /tmp/smoke/box-declared
 
-      # DXF structure audit (v0.4.1): the pre-0.4.1 minimal skeleton
-      # opened as a black screen in AutoCAD 2027 while tolerant
-      # readers accepted it. Audit generated DXFs with ezdxf, a
-      # reference DXF library; any error OR repair fix fails CI.
+      # DXF structure audit (v0.4.2): earlier skeletons opened as a
+      # black screen in AutoCAD 2027 while tolerant readers accepted
+      # them; identical entities in a reference skeleton opened.
+      # Audit generated DXFs with ezdxf; any error OR repair fix
+      # fails CI. Also assert $HANDSEED is the actual next handle.
       - name: Audit DXF structure with ezdxf
         run: |
           pip install --quiet ezdxf
           ./target/release/plyforge examples/test-files/test-house-mesh-meters.ply -o /tmp/smoke/audit-house.dxf
           ./target/release/plyforge examples/test-files/test-cube-10ft.ply -u ft:m -o /tmp/smoke/audit-cube.dxf
+          ./target/release/plyforge examples/test-files/test-house-points-meters.ply -r 10% -o /tmp/smoke/audit-points.dxf
           ./target/release/plyforge views examples/test-files/test-house-mesh-meters.ply --views front --size 256 -o /tmp/smoke/audit-views
           python3 - <<'PYEOF'
           import ezdxf, sys
           files = [
               "/tmp/smoke/audit-house.dxf",
               "/tmp/smoke/audit-cube.dxf",
+              "/tmp/smoke/audit-points.dxf",
               "/tmp/smoke/audit-views/test-house-mesh-meters_front.dxf",
           ]
           failed = False
@@ -196,6 +199,16 @@ jobs:
               for f in auditor.fixes:
                   print("  FIX", f.code, f.message)
               if auditor.errors or auditor.fixes:
+                  failed = True
+              # $HANDSEED must be one past the largest handle in the
+              # file (v0.4.1 wrote 3FFFFFFF).
+              import re
+              text = open(path).read()
+              handles = [int(h, 16) for h in re.findall(r"^\s*(?:5|105)\n\s*([0-9A-Fa-f]+)\s*$", text, re.M)]
+              handseed = int(str(doc.header["$HANDSEED"]).strip(), 16)
+              # handles includes the $HANDSEED value itself once
+              if handseed != max(h for h in handles if h != handseed) + 1:
+                  print("  HANDSEED FAIL", hex(handseed))
                   failed = True
               # Framing: viewport must cover the extents, not the
               # 1000-unit template default.

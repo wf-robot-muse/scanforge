@@ -709,7 +709,7 @@ struct Checkpoint {
 impl Checkpoint {
     fn to_json(&self) -> String {
         format!(
-            "{{\n  \"plyforge_checkpoint\": 2,\n  \"input_path\": {},\n  \"input_size\": {},\n  \"input_mtime_secs\": {},\n  \"header_hash\": {},\n  \"options\": {},\n  \"stage\": {},\n  \"next_index\": {},\n  \"input_offset\": {},\n  \"output_bytes\": {},\n  \"entities_out\": {},\n  \"faces_out\": {},\n  \"points_out\": {},\n  \"vertices_out\": {},\n  \"bounds_valid\": {},\n  \"bounds_min_x\": {},\n  \"bounds_min_y\": {},\n  \"bounds_min_z\": {},\n  \"bounds_max_x\": {},\n  \"bounds_max_y\": {},\n  \"bounds_max_z\": {}\n}}\n",
+            "{{\n  \"plyforge_checkpoint\": 3,\n  \"input_path\": {},\n  \"input_size\": {},\n  \"input_mtime_secs\": {},\n  \"header_hash\": {},\n  \"options\": {},\n  \"stage\": {},\n  \"next_index\": {},\n  \"input_offset\": {},\n  \"output_bytes\": {},\n  \"entities_out\": {},\n  \"faces_out\": {},\n  \"points_out\": {},\n  \"vertices_out\": {},\n  \"bounds_valid\": {},\n  \"bounds_min_x\": {},\n  \"bounds_min_y\": {},\n  \"bounds_min_z\": {},\n  \"bounds_max_x\": {},\n  \"bounds_max_y\": {},\n  \"bounds_max_z\": {}\n}}\n",
             json_string(&self.input_path),
             self.input_size,
             self.input_mtime_secs,
@@ -845,10 +845,11 @@ fn json_get_f64(text: &str, key: &str) -> Option<f64> {
 /// exact match so two different conversions never mix.
 fn options_fingerprint(options: &ConvertOptions) -> String {
     format!(
-        // dxf=2: complete-skeleton writer (v0.4.1). A partial file from
-        // the old minimal-skeleton writer must never be resumed onto,
-        // so the fingerprint change forces a clean restart instead.
-        "mode={};units={}:{};reduce={};dxf=2",
+        // dxf=3: reference-aligned AC1024 skeleton writer (v0.4.2). A
+        // partial file from an older skeleton writer must never be
+        // resumed onto (placeholder offsets differ), so the
+        // fingerprint change forces a clean restart instead.
+        "mode={};units={}:{};reduce={};dxf=3",
         options.mode.name(),
         options.units.source.symbol(),
         options.units.target.symbol(),

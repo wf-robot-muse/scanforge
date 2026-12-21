@@ -1,6 +1,6 @@
 [package]
 name = "plyforge-gui"
-version = "0.4.1"
+version = "0.4.2"
 description = "PlyForge dual-mode app: GUI with no arguments, CLI with arguments. Convert PLY (mesh and point cloud) to AutoCAD DXF and generate six orthogonal views."
 authors = ["Wade Feltman"]
 edition = "2021"

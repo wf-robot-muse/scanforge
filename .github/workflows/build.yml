@@ -444,12 +444,15 @@ jobs:
               view markers are in `examples/test-files/` in the repo;
               see its README for check commands.
 
-            New in v0.4.1: DXF output is now a complete AC1021
-            drawing (all sections, tables, blocks, objects, entity
-            handles/owners) with extents and viewport framed on the
-            model. Earlier versions wrote a minimal skeleton that
-            AutoCAD 2027 opened as a black screen; that is fixed.
-            CI audits generated DXFs with ezdxf (0 errors, 0 fixes).
+            New in v0.4.2: DXF skeleton aligned comprehensively
+            with the reference-library structure AutoCAD 2027 opens
+            (complete AC1024 drawing, full 250-variable header,
+            $HANDSEED = actual next handle, extents/viewport framed
+            on the model). v0.4.1's skeleton still opened black for
+            mesh/view DXFs in AutoCAD 2027; identical entities in
+            the reference skeleton opened, so the writer now mirrors
+            that template. CI audits generated DXFs with ezdxf
+            (0 errors, 0 fixes). AutoCAD retest pending.
 
             Units: `-u m` labels, `-u m:ft` scales; files that
             declare units in header comments need no `-u`. See the

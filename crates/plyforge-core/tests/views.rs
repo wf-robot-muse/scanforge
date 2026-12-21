@@ -390,8 +390,9 @@ fn house_test_files_measure_exactly() {
 
 #[test]
 fn view_dxf_has_complete_skeleton_and_framing() {
-    // Same complete-skeleton contract as conversion DXF (v0.4.1):
-    // all sections/tables, unique handles, owner+subclass on entities,
+    // Same reference-aligned skeleton contract as conversion DXF
+    // (v0.4.2): AC1024, full HEADER, all sections/tables, unique
+    // handles with $HANDSEED = max + 1, owner+subclass on entities,
     // extents covering geometry + annotation bands, *Active viewport
     // framed on the drawing. CI also audits with ezdxf (0/0).
     let ply = box_ply(10.0, 6.0, 4.0, 0.0);
@@ -421,13 +422,25 @@ fn view_dxf_has_complete_skeleton_and_framing() {
             "layer {layer} declared"
         );
     }
+    let handseed_at = pairs.iter().position(|(_, v)| v == "$HANDSEED").unwrap();
+    let handseed = u64::from_str_radix(&pairs[handseed_at + 1].1, 16).unwrap();
     let mut handles = std::collections::HashSet::new();
-    for (code, value) in &pairs {
-        if *code == 5 && value != "3FFFFFFF" {
+    for (i, (code, value)) in pairs.iter().enumerate() {
+        if (*code == 5 || *code == 105) && i != handseed_at + 1 {
             let handle = u64::from_str_radix(value, 16).unwrap();
             assert!(handles.insert(handle), "handle {value} unique");
         }
     }
+    assert_eq!(
+        handseed,
+        handles.iter().max().unwrap() + 1,
+        "$HANDSEED is max handle + 1"
+    );
+    assert!(pairs.iter().any(|(c, v)| *c == 1 && v == "AC1024"));
+    assert!(
+        pairs.iter().filter(|(c, _)| *c == 9).count() >= 250,
+        "full HEADER variable set"
+    );
     // Extents include the annotation bands around the 10x4 front view.
     let header_point = |name: &str| -> [f64; 3] {
         let at = pairs.iter().position(|(_, v)| v == name).unwrap();

@@ -1,11 +1,11 @@
-//! Streaming DXF writer emitting a complete AC1021 (AutoCAD 2007)
+//! Streaming DXF writer emitting a complete AC1024 (AutoCAD 2010)
 //! drawing.
 //!
 //! DXF is a text format of group-code/value pairs, one per line. A file
 //! that declares a modern version must carry that version's full
 //! structure, and PlyForge writes all of it:
 //!
-//! * `HEADER`: `$ACADVER` (AC1021), `$INSUNITS` (the declared unit),
+//! * `HEADER`: `$ACADVER` (AC1024), `$INSUNITS` (the declared unit),
 //!   `$MEASUREMENT`, `$HANDSEED`, `$EXTMIN`/`$EXTMAX`,
 //!   `$LIMMIN`/`$LIMMAX`, and the drawing variables AutoCAD expects.
 //! * `CLASSES`, `TABLES` (VPORT with a `*Active` viewport framed on the
@@ -21,11 +21,14 @@
 //!   standard objects, then `EOF`.
 //!
 //! Why so complete: PlyForge's first writer emitted only
-//! HEADER/TABLES/ENTITIES under an AC1021 declaration. Tolerant readers
-//! accepted it, but AutoCAD 2027 opened it as a black, unresponsive
-//! screen (Wade's diagnostic set, 2026-12-21: the minimal file failed,
-//! the same geometry with a complete skeleton opened). The skeleton is
-//! ~10 KB of fixed records — cheap insurance, paid once per file.
+//! HEADER/TABLES/ENTITIES; AutoCAD 2027 opened it as a black screen.
+//! A hand-completed skeleton with a 34-variable HEADER still opened
+//! black for mesh/view DXFs, while the identical entities inside a
+//! reference library's skeleton opened correctly (Wade's diagnostics,
+//! 2026-12-21). The skeleton therefore mirrors that reference
+//! template comprehensively — full 250-variable HEADER, same
+//! table/object inventory, `$HANDSEED` patched to the actual next
+//! free handle. It is ~16 KB of fixed records, paid once per file.
 //!
 //! Framing: extents, limits, and the `*Active` viewport are derived
 //! from the actual geometry bounds, so the drawing opens with the model
@@ -67,11 +70,6 @@ const MODEL_SPACE_HANDLE: &str = "17";
 /// First handle allocated to entities. Skeleton records use the low
 /// range (below 0x40); entities start well clear of them.
 pub const FIRST_ENTITY_HANDLE: u64 = 0x100;
-
-/// `$HANDSEED` value: far above any handle a conversion can allocate
-/// (that would take over a billion entities), so AutoCAD's own handle
-/// allocation after opening can never collide with ours.
-const HANDSEED: &str = "3FFFFFFF";
 
 /// Width of the fixed-width placeholder values patched by
 /// [`write_footer`]. Formatted values are padded to exactly this many
@@ -159,6 +157,7 @@ enum Patch {
     ViewportCenterX,
     ViewportCenterY,
     ViewportHeight,
+    Handseed,
 }
 
 /// Mutable DXF writing state: the entity handle allocator, the running
@@ -265,6 +264,7 @@ const TOKENS: &[(&str, Patch)] = &[
     ("@PF_VPCX@...............", Patch::ViewportCenterX),
     ("@PF_VPCY@...............", Patch::ViewportCenterY),
     ("@PF_VPH@................", Patch::ViewportHeight),
+    ("@PF_HANDSEED@...........", Patch::Handseed),
 ];
 
 /// Render the HEADER + CLASSES + TABLES + BLOCKS skeleton and open the
@@ -273,91 +273,14 @@ const TOKENS: &[(&str, Patch)] = &[
 /// offsets for later patching; the skeleton is ~10 KB, so the buffer
 /// is bounded and tiny next to the entity stream.
 fn render_skeleton(unit: Unit, layers: &[(&str, i32)]) -> Vec<u8> {
-    let mut out: Vec<u8> = Vec::with_capacity(12 * 1024);
-    let mut p = |code: i32, value: &str| {
-        // Writing to a Vec cannot fail.
-        let _ = pair(&mut out, code, value);
-    };
-    p(0, "SECTION");
-    p(2, "HEADER");
-    p(9, "$ACADVER");
-    p(1, "AC1021");
-    p(9, "$ACADMAINTVER");
-    p(70, "25");
-    p(9, "$DWGCODEPAGE");
-    p(3, "ANSI_1252");
-    p(9, "$LASTSAVEDBY");
-    p(1, "PlyForge");
-    p(9, "$INSBASE");
-    p(10, "0");
-    p(20, "0");
-    p(30, "0");
-    p(9, "$EXTMIN");
-    p(10, "@PF_EXTMIN_X@...........");
-    p(20, "@PF_EXTMIN_Y@...........");
-    p(30, "@PF_EXTMIN_Z@...........");
-    p(9, "$EXTMAX");
-    p(10, "@PF_EXTMAX_X@...........");
-    p(20, "@PF_EXTMAX_Y@...........");
-    p(30, "@PF_EXTMAX_Z@...........");
-    p(9, "$LIMMIN");
-    p(10, "@PF_LIMMIN_X@...........");
-    p(20, "@PF_LIMMIN_Y@...........");
-    p(9, "$LIMMAX");
-    p(10, "@PF_LIMMAX_X@...........");
-    p(20, "@PF_LIMMAX_Y@...........");
-    p(9, "$ORTHOMODE");
-    p(70, "0");
-    p(9, "$REGENMODE");
-    p(70, "1");
-    p(9, "$FILLMODE");
-    p(70, "1");
-    p(9, "$QTEXTMODE");
-    p(70, "0");
-    p(9, "$MIRRTEXT");
-    p(70, "1");
-    p(9, "$LTSCALE");
-    p(40, "1");
-    p(9, "$ATTMODE");
-    p(70, "1");
-    p(9, "$TEXTSIZE");
-    p(40, "2.5");
-    p(9, "$TRACEWID");
-    p(40, "1");
-    p(9, "$TEXTSTYLE");
-    p(7, "Standard");
-    p(9, "$CLAYER");
-    p(8, "0");
-    p(9, "$CELTYPE");
-    p(6, "ByLayer");
-    p(9, "$CECOLOR");
-    p(62, "256");
-    p(9, "$CELTSCALE");
-    p(40, "1");
-    p(9, "$DIMSTYLE");
-    p(2, "Standard");
-    p(9, "$LUNITS");
-    p(70, "2");
-    p(9, "$LUPREC");
-    p(70, "4");
-    p(9, "$HANDSEED");
-    p(5, HANDSEED);
-    p(9, "$TILEMODE");
-    p(70, "1");
-    p(9, "$MAXACTVP");
-    p(70, "64");
-    p(9, "$MEASUREMENT");
-    p(70, if unit.is_metric() { "1" } else { "0" });
-    p(9, "$INSUNITS");
-    p(70, &unit.insunits_code().to_string());
-    p(9, "$EXTNAMES");
-    p(290, "1");
-    p(9, "$PSTYLEMODE");
-    p(290, "1");
-    p(9, "$CMATERIAL");
-    p(347, "20");
-    p(0, "ENDSEC");
-    drop(p);
+    let mut out: Vec<u8> = Vec::with_capacity(20 * 1024);
+    // HEADER: the reference template's full variable set, with the
+    // unit-dependent values substituted. Extents/limits/handseed are
+    // fixed-width placeholder slots patched by `write_footer`.
+    let header = dxf_skeleton::HEADER_SECTION
+        .replace("{{INSUNITS}}", &unit.insunits_code().to_string())
+        .replace("{{MEASUREMENT}}", if unit.is_metric() { "1" } else { "0" });
+    out.extend_from_slice(header.as_bytes());
 
     out.extend_from_slice(dxf_skeleton::CLASSES_SECTION.as_bytes());
 
@@ -755,6 +678,14 @@ pub fn write_footer<W: Write + Seek>(
 
     let inner = w.inner_mut();
     for (offset, patch) in &state.patches {
+        if matches!(patch, Patch::Handseed) {
+            // $HANDSEED is the actual next free handle (entity handles
+            // allocate from 0x100 up; skeleton/layer handles are below
+            // that), right-aligned hex in the fixed-width slot.
+            inner.seek(SeekFrom::Start(*offset))?;
+            inner.write_all(format!("{:>PATCH_WIDTH$X}", state.next_handle).as_bytes())?;
+            continue;
+        }
         let value = match patch {
             Patch::ExtMin(axis) => min[*axis],
             Patch::ExtMax(axis) => max[*axis],
@@ -763,6 +694,7 @@ pub fn write_footer<W: Write + Seek>(
             Patch::ViewportCenterX => center_x,
             Patch::ViewportCenterY => center_y,
             Patch::ViewportHeight => view_height,
+            Patch::Handseed => unreachable!("patched above"),
         };
         inner.seek(SeekFrom::Start(*offset))?;
         inner.write_all(format_patch(value).as_bytes())?;
