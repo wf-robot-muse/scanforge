@@ -32,9 +32,9 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use plyforge_core::{
-    convert_file, generate_views_file, help_text, parse_view_formats, thousands, ConvertOptions,
-    ErrorKind, Mode, PlyError, Progress, ProgressSink, Reduce, Summary, Units, ViewKind,
-    ViewsOptions, VERSION,
+    convert_file, generate_views_file, help_text, inspect_file, parse_view_formats, thousands,
+    ConvertOptions, ErrorKind, Mode, PlyError, Progress, ProgressSink, Reduce, Summary, Unit,
+    Units, ViewKind, ViewsOptions, VERSION,
 };
 
 /// Which face of the single dual-mode PlyForge file to run.
@@ -396,6 +396,41 @@ fn example_value(switch: &str) -> &'static str {
     }
 }
 
+/// Resolve the units for one input file.
+///
+/// An explicit `-u` always wins. Without one, units the file itself
+/// declares in its header comment (`units: meters`) are used as-is —
+/// label-only, output unchanged — and the returned `Unit` names that
+/// declaration so the caller can notify the user. With neither, the
+/// standard formatted missing-units error. Resolved per file, so a
+/// batch can mix declared, overridden, and undeclared inputs.
+fn resolve_units(
+    command: Command,
+    explicit: Option<Units>,
+    input: &Path,
+) -> Result<(Units, Option<Unit>), PlyError> {
+    if let Some(units) = explicit {
+        return Ok((units, None));
+    }
+    let info = inspect_file(input)?;
+    match info.declared_units {
+        Some(unit) => Ok((Units::label_only(unit), Some(unit))),
+        None => Err(option_error(
+            command,
+            plyforge_core::units::missing_units_error(),
+        )),
+    }
+}
+
+/// Notice printed when a file's declared units were used, exactly:
+/// `Units: meters (declared in file) — output unchanged.`
+fn declared_units_notice(unit: Unit) -> String {
+    format!(
+        "Units: {} (declared in file) — output unchanged.",
+        unit.name()
+    )
+}
+
 /// Run the conversion(s); returns the process exit code.
 fn run(args: &Args) -> i32 {
     // Format gate: v1 writes DXF only, and says so plainly.
@@ -414,16 +449,6 @@ fn run(args: &Args) -> i32 {
         return error.kind.exit_code();
     }
 
-    // Units gate: no declaration, no conversion.
-    let Some(units) = args.units else {
-        let error = option_error(
-            Command::Convert,
-            plyforge_core::units::missing_units_error(),
-        );
-        eprintln!("Error: {}", error.message);
-        return error.kind.exit_code();
-    };
-
     if args.inputs.is_empty() {
         let error = usage_error(
             Command::Convert,
@@ -441,6 +466,15 @@ fn run(args: &Args) -> i32 {
         }
     };
 
+    // Units gate, per file: explicit -u, else the file's declared
+    // units, else the missing-units error for that file. Resolved
+    // before output destinations so a refused conversion creates no
+    // output folder.
+    let units_per_file: Vec<Result<(Units, Option<Unit>), PlyError>> = inputs
+        .iter()
+        .map(|input| resolve_units(Command::Convert, args.units, input))
+        .collect();
+
     // Resolve output destinations.
     let outputs = match resolve_outputs(&inputs, args.output.as_deref()) {
         Ok(outputs) => outputs,
@@ -450,24 +484,39 @@ fn run(args: &Args) -> i32 {
         }
     };
 
-    let options = ConvertOptions {
-        mode: args.mode,
-        units,
-        reduce: args.reduce,
-        restart: args.restart,
-    };
-
     let total = inputs.len();
     let mut failures: Vec<(PathBuf, PlyError)> = Vec::new();
     let mut converted = 0usize;
 
-    for (index, (input, output)) in inputs.iter().zip(outputs.iter()).enumerate() {
+    for (index, ((input, output), units_result)) in inputs
+        .iter()
+        .zip(outputs.iter())
+        .zip(units_per_file.iter())
+        .enumerate()
+    {
+        let (units, declared) = match units_result {
+            Ok(pair) => *pair,
+            Err(error) => {
+                print_file_error(Command::Convert, error);
+                failures.push((input.clone(), error.clone()));
+                continue;
+            }
+        };
+        let options = ConvertOptions {
+            mode: args.mode,
+            units,
+            reduce: args.reduce,
+            restart: args.restart,
+        };
         let mut bar = ProgressBar::new(args.quiet, index + 1, total, input);
         match convert_file(input, output, &options, &mut bar) {
             Ok(summary) => {
                 bar.finish();
                 converted += 1;
                 if !args.quiet {
+                    if let Some(unit) = declared {
+                        println!("{}", declared_units_notice(unit));
+                    }
                     println!("{}", summary_line(input, output, &options, &summary));
                     for note in &summary.notes {
                         println!("  Note: {note}");
@@ -920,11 +969,6 @@ fn parse_views_args(argv: &[String]) -> Result<Parsed, PlyError> {
 /// Run the views subcommand; returns the process exit code. Batch
 /// continues past failures, like conversion.
 fn run_views(args: &ViewsArgs) -> i32 {
-    let Some(units) = args.units else {
-        let error = option_error(Command::Views, plyforge_core::units::missing_units_error());
-        eprintln!("Error: {}", error.message);
-        return error.kind.exit_code();
-    };
     if args.inputs.is_empty() {
         let error = usage_error(
             Command::Views,
@@ -941,22 +985,36 @@ fn run_views(args: &ViewsArgs) -> i32 {
         }
     };
 
-    let options = ViewsOptions {
-        units,
-        views: args.views.clone(),
-        png: args.png,
-        dxf: args.dxf,
-        section: args.section,
-        size: args.size,
-        dimensions: args.dimensions,
-        reduce: args.reduce,
-        previews: false,
-    };
+    // Units gate, per file: explicit -u, else the file's declared
+    // units, else the missing-units error for that file.
+    let units_per_file: Vec<Result<(Units, Option<Unit>), PlyError>> = inputs
+        .iter()
+        .map(|input| resolve_units(Command::Views, args.units, input))
+        .collect();
 
     let total = inputs.len();
     let mut failures: Vec<(PathBuf, PlyError)> = Vec::new();
     let mut done = 0usize;
-    for (index, input) in inputs.iter().enumerate() {
+    for (index, (input, units_result)) in inputs.iter().zip(units_per_file.iter()).enumerate() {
+        let (units, declared) = match units_result {
+            Ok(pair) => *pair,
+            Err(error) => {
+                print_file_error(Command::Views, error);
+                failures.push((input.clone(), error.clone()));
+                continue;
+            }
+        };
+        let options = ViewsOptions {
+            units,
+            views: args.views.clone(),
+            png: args.png,
+            dxf: args.dxf,
+            section: args.section,
+            size: args.size,
+            dimensions: args.dimensions,
+            reduce: args.reduce,
+            previews: false,
+        };
         let output_dir = match &args.output {
             Some(dir) => PathBuf::from(dir),
             None => input
@@ -971,6 +1029,9 @@ fn run_views(args: &ViewsArgs) -> i32 {
                 bar.finish();
                 done += 1;
                 if !args.quiet {
+                    if let Some(unit) = declared {
+                        println!("{}", declared_units_notice(unit));
+                    }
                     let kind = match summary.mode_used {
                         Mode::Mesh => format!("mesh, {} faces", thousands(summary.faces_in)),
                         _ => format!("point cloud, {} points", thousands(summary.vertices_in)),

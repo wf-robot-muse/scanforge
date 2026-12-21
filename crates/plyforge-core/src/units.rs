@@ -1,10 +1,14 @@
 //! Units: declaration, labelling, and scaling.
 //!
-//! PLY files carry **no unit information** — a coordinate of `1.0` might be
-//! a meter, a foot, or a millimeter, and nothing in the file says which.
-//! PlyForge therefore refuses to convert until the user declares the
-//! units. Two forms are accepted everywhere (CLI `-u/--units`, GUI
-//! dropdowns, web form):
+//! The PLY format itself carries **no unit information** — a coordinate
+//! of `1.0` might be a meter, a foot, or a millimeter. PlyForge
+//! therefore refuses to convert until the units are declared, either by
+//! the user or by the file itself: some exporters write a header comment
+//! such as `comment units: meters`, and
+//! [`declared_units_from_comments`] recognises that explicit declaration
+//! (never a guess from coordinate magnitude). An explicit user
+//! declaration always overrides the file's. Two forms are accepted
+//! everywhere (CLI `-u/--units`, GUI dropdowns, web form):
 //!
 //! * `m` — "the PLY coordinates are meters." Coordinates are copied
 //!   unchanged and the DXF header declares meters (AutoCAD `INSUNITS`).
@@ -223,17 +227,169 @@ impl Units {
     }
 }
 
-/// The error produced when conversion is attempted with no units declared.
-/// Shared by CLI, GUI, and web so the wording is identical everywhere.
+/// Units explicitly declared in PLY header comments, if any.
+///
+/// Recognises declarations of the form `units: meters`, `unit: ft`,
+/// `units = m` (case-insensitive; symbols and full names; the value may
+/// be quoted or bracketed) anywhere in a `comment` / `obj_info` line.
+/// This is the *only* way a file can declare its units to PlyForge:
+/// coordinate magnitude is never used to guess.
+///
+/// Returns `None` — safely, so the caller falls back to asking the
+/// user — when there is no declaration, when the declared value is not
+/// a supported unit (`units: furlongs`), or when declarations conflict
+/// or are ambiguous (`units: m` in one comment and `units: ft` in
+/// another, `units: m:ft`, `units: meters feet`). Repeating the same
+/// declaration is fine. A bare mention without `:` or `=` (e.g.
+/// "units are meters", "no units in file") is prose, not a declaration,
+/// and is ignored rather than misread.
+pub fn declared_units_from_comments(comments: &[String]) -> Option<Unit> {
+    let mut declared: Option<Unit> = None;
+    for comment in comments {
+        let lower = comment.to_ascii_lowercase();
+        let mut search_from = 0usize;
+        while let Some(found) = find_unit_keyword(&lower, search_from) {
+            let (keyword_end, value) = match parse_declaration(&lower, found) {
+                Some(parsed) => parsed,
+                None => {
+                    // "unit(s)" mentioned without a `:`/`=` declaration
+                    // after it: prose, keep scanning past the keyword.
+                    search_from = found + 4;
+                    continue;
+                }
+            };
+            search_from = keyword_end;
+            let unit = value?;
+            match declared {
+                None => declared = Some(unit),
+                Some(previous) if previous == unit => {}
+                // Conflicting declarations: trust neither.
+                Some(_) => return None,
+            }
+        }
+    }
+    declared
+}
+
+/// Byte index of the next whole-word `unit`/`units` at or after `from`
+/// in already-lowercased text, or `None`. Whole-word means the
+/// neighbouring characters are not alphanumeric or `_`, so `subunits:`
+/// and `unit_count:` do not count.
+fn find_unit_keyword(lower: &str, from: usize) -> Option<usize> {
+    let bytes = lower.as_bytes();
+    let mut i = from;
+    while i + 4 <= bytes.len() {
+        if &bytes[i..i + 4] == b"unit" {
+            let before_ok =
+                i == 0 || !(bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_');
+            let after = i + 4;
+            let after_ok = after >= bytes.len()
+                || bytes[after] == b's'
+                || !(bytes[after].is_ascii_alphanumeric() || bytes[after] == b'_');
+            // "units" must also end at a word boundary.
+            let plural_ok = after >= bytes.len()
+                || bytes[after] != b's'
+                || after + 1 >= bytes.len()
+                || !(bytes[after + 1].is_ascii_alphanumeric() || bytes[after + 1] == b'_');
+            if before_ok && after_ok && plural_ok {
+                return Some(i);
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Parse one declaration starting at the `unit(s)` keyword at `start`
+/// in lowercased text. Returns `(resume_index, value)` where `value`
+/// is `Some(unit)` for a clean declaration and `None` for a
+/// declaration-shaped but invalid/ambiguous one (`units: furlongs`,
+/// `units: m:ft`) — the caller treats that as "no trustworthy
+/// declaration". Returns `None` overall when the keyword is not
+/// followed by `:` or `=`, i.e. it is prose, not a declaration.
+fn parse_declaration(lower: &str, start: usize) -> Option<(usize, Option<Unit>)> {
+    let bytes = lower.as_bytes();
+    let mut i = start + 4;
+    if i < bytes.len() && bytes[i] == b's' {
+        i += 1;
+    }
+    while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+        i += 1;
+    }
+    if i >= bytes.len() || (bytes[i] != b':' && bytes[i] != b'=') {
+        return None;
+    }
+    i += 1;
+    while i < bytes.len()
+        && (bytes[i].is_ascii_whitespace() || matches!(bytes[i], b'"' | b'\'' | b'[' | b'('))
+    {
+        i += 1;
+    }
+    let token_start = i;
+    while i < bytes.len() && bytes[i].is_ascii_alphabetic() {
+        i += 1;
+    }
+    if token_start == i {
+        // `units:` with no value word after it.
+        return Some((i, None));
+    }
+    let token = &lower[token_start..i];
+    // Immediately attached punctuation that changes the meaning:
+    // `m:ft` (a pair, not a unit), `m/s`, `m2` (an area), `meter-seconds`.
+    if i < bytes.len() && matches!(bytes[i], b':' | b'/' | b'-') {
+        return Some((i, None));
+    }
+    if i < bytes.len() && bytes[i].is_ascii_digit() {
+        return Some((i, None));
+    }
+    let unit = match Unit::parse(token) {
+        Ok(unit) => unit,
+        Err(_) => return Some((i, None)),
+    };
+    // A second unit word right after the value (`units: meters feet`,
+    // `units: m, ft`) makes the declaration ambiguous. Full names and
+    // symbols both count, except the prose words that are also symbols
+    // when they follow a full name ("units: meters in the file").
+    let mut j = i;
+    while j < bytes.len()
+        && (bytes[j].is_ascii_whitespace()
+            || matches!(bytes[j], b',' | b';' | b'"' | b'\'' | b']' | b')'))
+    {
+        j += 1;
+    }
+    let next_start = j;
+    while j < bytes.len() && bytes[j].is_ascii_alphabetic() {
+        j += 1;
+    }
+    if next_start < j {
+        let next = &lower[next_start..j];
+        if let Ok(other) = Unit::parse(next) {
+            let prose = token.len() > 2 && matches!(next, "in" | "m");
+            if other != unit && !prose {
+                return Some((j, None));
+            }
+            if other == unit && next != token {
+                // "units: m meters" restates the same unit; harmless.
+            }
+        }
+    }
+    Some((i, Some(unit)))
+}
+
+/// The error produced when conversion is attempted with no units declared
+/// (neither by the user nor in the file header). Shared by CLI, GUI, and
+/// web so the wording is identical everywhere.
 pub fn missing_units_error() -> PlyError {
     PlyError::new(
         ErrorKind::MissingUnits,
-        "Units not declared, so PlyForge will not convert. PLY files carry no unit \
-         information — a coordinate of 1.0 could be a meter, a foot, or a millimeter, \
-         and guessing wrong would silently produce a drawing at the wrong size. Declare \
-         the units: -u m labels the output meters without changing coordinates; \
-         -u m:ft converts meters to feet. Supported units: mm, cm, m, km, in, ft, yd, \
-         mi.",
+        "Units not declared, so PlyForge will not convert. The PLY format carries no \
+         unit information and this file does not declare units in its header — a \
+         coordinate of 1.0 could be a meter, a foot, or a millimeter, and guessing \
+         wrong would silently produce a drawing at the wrong size. Declare the \
+         units: -u m labels the output meters without changing coordinates; \
+         -u m:ft converts meters to feet. (A file whose header comment declares \
+         units, e.g. \"units: meters\", is used as-is with output unchanged.) \
+         Supported units: mm, cm, m, km, in, ft, yd, mi.",
     )
 }
 
@@ -267,6 +423,69 @@ mod tests {
         assert_eq!(err.kind, ErrorKind::InvalidOption);
         assert!(err.message.contains("furlongs"));
         assert!(err.message.contains("mm, cm, m, km"));
+    }
+
+    fn declared(comments: &[&str]) -> Option<Unit> {
+        let owned: Vec<String> = comments.iter().map(|c| c.to_string()).collect();
+        declared_units_from_comments(&owned)
+    }
+
+    #[test]
+    fn declared_units_parse_variants() {
+        assert_eq!(declared(&["units: meters"]), Some(Unit::Meter));
+        assert_eq!(declared(&["unit: ft"]), Some(Unit::Foot));
+        assert_eq!(declared(&["units = m"]), Some(Unit::Meter));
+        assert_eq!(declared(&["Units: Feet"]), Some(Unit::Foot));
+        assert_eq!(declared(&["UNITS=MM"]), Some(Unit::Millimeter));
+        assert_eq!(
+            declared(&["PlyForge test house mesh, units: meters"]),
+            Some(Unit::Meter)
+        );
+        assert_eq!(
+            declared(&["PlyForge calibration cube, units: feet, 10 x 10 x 10"]),
+            Some(Unit::Foot)
+        );
+        assert_eq!(
+            declared(&["length units: centimetres"]),
+            Some(Unit::Centimeter)
+        );
+        assert_eq!(declared(&["units: \"inches\""]), Some(Unit::Inch));
+        assert_eq!(declared(&["units = [yd]"]), Some(Unit::Yard));
+        assert_eq!(declared(&["units:km"]), Some(Unit::Kilometer));
+        assert_eq!(declared(&["units : miles."]), Some(Unit::Mile));
+        // Same declaration repeated (symbol + name) agrees.
+        assert_eq!(declared(&["units: m", "unit: meters"]), Some(Unit::Meter));
+        assert_eq!(declared(&["units: meters (m)"]), Some(Unit::Meter));
+        // Prose after a full name is not a second declaration.
+        assert_eq!(declared(&["units: meters in the file"]), Some(Unit::Meter));
+    }
+
+    #[test]
+    fn declared_units_absent_invalid_or_conflicting_is_none() {
+        assert_eq!(declared(&[]), None);
+        assert_eq!(declared(&["test tetrahedron"]), None);
+        // Prose mentions without `:`/`=` are not declarations, and
+        // must not be misread ("in" is the inch symbol).
+        assert_eq!(declared(&["units are meters"]), None);
+        assert_eq!(declared(&["no units in file"]), None);
+        assert_eq!(declared(&["subunits: m"]), None);
+        assert_eq!(declared(&["unit_count: 3"]), None);
+        // Unsupported or missing values.
+        assert_eq!(declared(&["units: furlongs"]), None);
+        assert_eq!(declared(&["units:"]), None);
+        assert_eq!(declared(&["units: 1.0"]), None);
+        // Ambiguous forms.
+        assert_eq!(declared(&["units: m:ft"]), None);
+        assert_eq!(declared(&["units: meters feet"]), None);
+        assert_eq!(declared(&["units: m, ft"]), None);
+        assert_eq!(declared(&["units: m2"]), None);
+        // Conflicting declarations trust neither, in either order,
+        // within one comment or across comments.
+        assert_eq!(declared(&["units: m", "units: ft"]), None);
+        assert_eq!(declared(&["units: ft", "units: m"]), None);
+        assert_eq!(declared(&["units: m; units: ft"]), None);
+        // A valid declaration poisoned by an invalid one is unsafe.
+        assert_eq!(declared(&["units: m", "units: furlongs"]), None);
     }
 
     #[test]

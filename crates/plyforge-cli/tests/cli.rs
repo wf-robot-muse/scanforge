@@ -344,3 +344,194 @@ fn question_mark_help_and_formatted_errors() {
     assert_eq!(out.status.code(), Some(2));
     assert!(String::from_utf8_lossy(&out.stderr).contains("Did you mean --section?"));
 }
+
+/// Mesh PLY with a header comment (e.g. a units declaration).
+fn mesh_with_comment(comment: &str) -> String {
+    MESH.replacen(
+        "format ascii 1.0\n",
+        &format!("format ascii 1.0\ncomment {comment}\n"),
+        1,
+    )
+}
+
+#[test]
+fn declared_units_convert_without_u_and_notify() {
+    let dir = temp_dir("declared");
+    std::fs::write(dir.join("house.ply"), mesh_with_comment("units: meters")).unwrap();
+    let out = plyforge(&["house.ply"], &dir);
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        stdout.contains("Units: meters (declared in file) — output unchanged."),
+        "{stdout}"
+    );
+    let dxf = std::fs::read_to_string(dir.join("house.dxf")).unwrap();
+    // Label-only meters: INSUNITS 6, coordinates unchanged.
+    assert!(dxf.contains("$INSUNITS\n 70\n6\n"), "{dxf}");
+}
+
+#[test]
+fn explicit_units_override_declared() {
+    let dir = temp_dir("declared-override");
+    std::fs::write(dir.join("house.ply"), mesh_with_comment("units: meters")).unwrap();
+    let out = plyforge(&["house.ply", "-u", "m:ft"], &dir);
+    assert_eq!(out.status.code(), Some(0));
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(!stdout.contains("declared in file"), "{stdout}");
+    let dxf = std::fs::read_to_string(dir.join("house.dxf")).unwrap();
+    assert!(dxf.contains("$INSUNITS\n 70\n2\n"), "feet after override");
+}
+
+#[test]
+fn declared_units_batch_is_per_file() {
+    let dir = temp_dir("declared-batch");
+    std::fs::write(dir.join("a.ply"), mesh_with_comment("units: meters")).unwrap();
+    std::fs::write(dir.join("b.ply"), mesh_with_comment("unit: ft")).unwrap();
+    std::fs::write(dir.join("c.ply"), MESH).unwrap(); // declares nothing
+    let out = plyforge(&["a.ply", "b.ply", "c.ply", "-o", "converted/"], &dir);
+    // The undeclared file fails with the missing-units exit code;
+    // the declared ones still convert, each with its own unit.
+    assert_eq!(out.status.code(), Some(3));
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        stdout.contains("Units: meters (declared in file) — output unchanged."),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains("Units: feet (declared in file) — output unchanged."),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains("2 converted, 1 failed, 3 total"),
+        "{stdout}"
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("Units not declared"), "{stderr}");
+    assert!(stderr.contains("Example:"), "{stderr}");
+    let a = std::fs::read_to_string(dir.join("converted/a.dxf")).unwrap();
+    let b = std::fs::read_to_string(dir.join("converted/b.dxf")).unwrap();
+    assert!(a.contains("$INSUNITS\n 70\n6\n"), "a labelled meters");
+    assert!(b.contains("$INSUNITS\n 70\n2\n"), "b labelled feet");
+    assert!(!dir.join("converted/c.dxf").exists());
+}
+
+#[test]
+fn conflicting_declared_units_still_refuse() {
+    let dir = temp_dir("declared-conflict");
+    let ply = mesh_with_comment("units: m").replacen(
+        "comment units: m\n",
+        "comment units: m\ncomment units: ft\n",
+        1,
+    );
+    std::fs::write(dir.join("house.ply"), ply).unwrap();
+    let out = plyforge(&["house.ply"], &dir);
+    assert_eq!(out.status.code(), Some(3));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("Units not declared"));
+    assert!(!dir.join("house.dxf").exists());
+}
+
+#[test]
+fn declared_units_views_without_u() {
+    let dir = temp_dir("declared-views");
+    std::fs::write(dir.join("a.ply"), mesh_with_comment("units: meters")).unwrap();
+    std::fs::write(dir.join("b.ply"), mesh_with_comment("units = ft")).unwrap();
+    std::fs::write(dir.join("c.ply"), MESH).unwrap();
+    let out = plyforge(
+        &[
+            "views",
+            "a.ply",
+            "b.ply",
+            "c.ply",
+            "--views",
+            "front",
+            "-f",
+            "dxf",
+            "--size",
+            "128",
+            "-o",
+            "views-out",
+        ],
+        &dir,
+    );
+    assert_eq!(out.status.code(), Some(3), "undeclared c.ply refuses");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        stdout.contains("Units: meters (declared in file) — output unchanged."),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains("Units: feet (declared in file) — output unchanged."),
+        "{stdout}"
+    );
+    assert!(stdout.contains("2 done, 1 failed, 3 total"), "{stdout}");
+    let a = std::fs::read_to_string(dir.join("views-out/a_front.dxf")).unwrap();
+    let b = std::fs::read_to_string(dir.join("views-out/b_front.dxf")).unwrap();
+    assert!(a.contains("$INSUNITS\n 70\n6\n"), "a views in meters");
+    assert!(b.contains("$INSUNITS\n 70\n2\n"), "b views in feet");
+    assert!(!dir.join("views-out/c_front.dxf").exists());
+
+    // Explicit -u overrides the declaration in views too, no notice.
+    let out = plyforge(
+        &[
+            "views", "a.ply", "-u", "m:ft", "--views", "front", "-f", "dxf", "-o", "views-ft",
+        ],
+        &dir,
+    );
+    assert_eq!(out.status.code(), Some(0));
+    assert!(!String::from_utf8_lossy(&out.stdout).contains("declared in file"));
+    let a = std::fs::read_to_string(dir.join("views-ft/a_front.dxf")).unwrap();
+    assert!(a.contains("$INSUNITS\n 70\n2\n"), "override scales to feet");
+}
+
+#[test]
+fn house_test_file_views_measure_exactly_via_cli() {
+    // CI smoke over the shipped known-size file: exact dimensions
+    // (markers flush) and declared-units conversion without -u.
+    let dir = temp_dir("house-smoke");
+    let house = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../examples/test-files/test-house-mesh-meters.ply");
+    let house = house.to_str().unwrap().to_string();
+    let out = plyforge(
+        &[
+            "views",
+            &house,
+            "-u",
+            "m:ft",
+            "--views",
+            "front",
+            "--section",
+            "4",
+            "--size",
+            "256",
+            "-o",
+            "views-out",
+        ],
+        &dir,
+    );
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        stdout.contains("39.37 ft wide x 26.25 ft deep x 19.03 ft high"),
+        "{stdout}"
+    );
+    // Without -u the declared meters are used, output unchanged.
+    let out = plyforge(&[&house, "-o", "house.dxf"], &dir);
+    assert_eq!(out.status.code(), Some(0));
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        stdout.contains("Units: meters (declared in file) — output unchanged."),
+        "{stdout}"
+    );
+    let dxf = std::fs::read_to_string(dir.join("house.dxf")).unwrap();
+    assert!(dxf.contains("$INSUNITS\n 70\n6\n"));
+}

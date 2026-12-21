@@ -59,17 +59,31 @@ fn parse_options(units: &str, mode: &str, reduce: &str) -> Result<ConvertOptions
 }
 
 /// Inspect PLY bytes; returns a JSON description for the file list, or
-/// throws the descriptive error message as a string.
+/// throws the descriptive error message as a string. Includes
+/// `declared_units` (symbol, e.g. `"m"`) and `declared_units_name`
+/// (e.g. `"meters"`) when the file header declares units, else `null`;
+/// the frontend shows them in the file metadata and prepopulates
+/// "Units in file" (output stays "Same").
 #[wasm_bindgen]
 pub fn inspect_ply(bytes: &[u8], label: &str) -> Result<String, JsValue> {
     let info = inspect_bytes(bytes, label).map_err(|e| JsValue::from_str(&e.message))?;
+    let declared_units = match info.declared_units {
+        Some(unit) => format!("{:?}", unit.symbol()),
+        None => "null".to_string(),
+    };
+    let declared_units_name = match info.declared_units {
+        Some(unit) => format!("{:?}", unit.name()),
+        None => "null".to_string(),
+    };
     Ok(format!(
-        "{{\"format\":{:?},\"vertex_count\":{},\"face_count\":{},\"is_mesh\":{},\"has_vertex_color\":{},\"description\":{:?}}}",
+        "{{\"format\":{:?},\"vertex_count\":{},\"face_count\":{},\"is_mesh\":{},\"has_vertex_color\":{},\"declared_units\":{},\"declared_units_name\":{},\"description\":{:?}}}",
         info.format,
         info.vertex_count,
         info.face_count,
         info.is_mesh,
         info.has_vertex_color,
+        declared_units,
+        declared_units_name,
         info.describe()
     ))
 }

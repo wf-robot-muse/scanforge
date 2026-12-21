@@ -37,6 +37,12 @@ struct InspectDto {
     is_mesh: bool,
     vertex_count: u64,
     face_count: u64,
+    /// Units declared in the file header, as a symbol (`"m"`), or
+    /// `None` when the file declares none. The frontend shows it in
+    /// the file metadata and prepopulates "Units in file" with it.
+    declared_units: Option<String>,
+    /// Full name of `declared_units` (`"meters"`), for display.
+    declared_units_name: Option<String>,
 }
 
 /// One file's outcome in a batch (success summary or descriptive error).
@@ -134,6 +140,8 @@ fn inspect(path: String) -> Result<InspectDto, String> {
         is_mesh: info.is_mesh,
         vertex_count: info.vertex_count,
         face_count: info.face_count,
+        declared_units: info.declared_units.map(|unit| unit.symbol().to_string()),
+        declared_units_name: info.declared_units.map(|unit| unit.name().to_string()),
         path,
     })
 }

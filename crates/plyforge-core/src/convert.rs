@@ -331,6 +331,17 @@ pub struct HeaderInfo {
     pub has_vertex_color: bool,
     /// Header comments, if any.
     pub comments: Vec<String>,
+    /// Units explicitly declared in a header comment (`units: meters`,
+    /// `unit: ft`, `units = m`), or `None` when the file declares none
+    /// or its declarations conflict/are ambiguous (see
+    /// [`crate::units::declared_units_from_comments`]).
+    ///
+    /// This is the API front-ends use to surface declared units: show
+    /// `declared_units` in the file metadata and prepopulate "Units in
+    /// file" with it (output stays "Same" / unchanged), while still
+    /// letting an explicit user choice override it. Never derived from
+    /// coordinate magnitude.
+    pub declared_units: Option<crate::units::Unit>,
     /// Input data DXF cannot carry (see [`crate::ply::Header`]).
     pub data_dxf_cannot_carry: Vec<String>,
 }
@@ -344,6 +355,7 @@ impl HeaderInfo {
             is_mesh: header.is_mesh(),
             has_vertex_color: header.has_vertex_color(),
             comments: header.comments.clone(),
+            declared_units: header.declared_units(),
             data_dxf_cannot_carry: header.data_dxf_cannot_carry(),
         }
     }

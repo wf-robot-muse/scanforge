@@ -7,8 +7,8 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use plyforge_core::{
-    convert_bytes, convert_file, ConvertOptions, ErrorKind, Mode, NullSink, Progress, ProgressSink,
-    Reduce, Units,
+    convert_bytes, convert_file, inspect_bytes, ConvertOptions, ErrorKind, Mode, NullSink,
+    Progress, ProgressSink, Reduce, Unit, Units,
 };
 
 static COUNTER: AtomicUsize = AtomicUsize::new(0);
@@ -416,4 +416,37 @@ fn checkpoint_mismatch_and_restart() {
     let summary = convert_file(&input, &output, &opts, &mut NullSink).unwrap();
     assert!(!summary.resumed);
     assert_eq!(summary.points_out, 50_000);
+}
+
+/// PLY with the given header comments (one vertex, no faces).
+fn ply_with_comments(comments: &[&str]) -> Vec<u8> {
+    let mut text = String::from("ply\nformat ascii 1.0\n");
+    for comment in comments {
+        text += &format!("comment {comment}\n");
+    }
+    text += "element vertex 1\nproperty float x\nproperty float y\nproperty float z\n\
+             end_header\n0 0 0\n";
+    text.into_bytes()
+}
+
+#[test]
+fn inspect_reports_declared_units() {
+    // The API front-ends surface: HeaderInfo.declared_units.
+    let info = inspect_bytes(&ply_with_comments(&["scan export, units: meters"]), "a.ply").unwrap();
+    assert_eq!(info.declared_units, Some(Unit::Meter));
+
+    let info = inspect_bytes(&ply_with_comments(&["unit: ft"]), "b.ply").unwrap();
+    assert_eq!(info.declared_units, Some(Unit::Foot));
+
+    // No declaration, prose mention, unsupported value, and
+    // conflicting declarations all report None (never a guess).
+    for comments in [
+        &[][..],
+        &["no units in file"][..],
+        &["units: furlongs"][..],
+        &["units: m", "units: ft"][..],
+    ] {
+        let info = inspect_bytes(&ply_with_comments(comments), "c.ply").unwrap();
+        assert_eq!(info.declared_units, None, "{comments:?}");
+    }
 }

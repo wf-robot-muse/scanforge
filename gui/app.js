@@ -47,6 +47,16 @@ const els = {
   progressBar: document.getElementById("progress-bar"),
   progressText: document.getElementById("progress-text"),
   results: document.getElementById("results"),
+  outputButton: document.getElementById("output-button"),
+  outputOverlay: document.getElementById("output-overlay"),
+  outputScrim: document.getElementById("output-scrim"),
+  outputPanel: document.getElementById("output-panel"),
+  outputBody: document.getElementById("output-body"),
+  outputStatus: document.getElementById("output-status"),
+  outputClear: document.getElementById("output-clear"),
+  outputX: document.getElementById("output-x"),
+  outputClose: document.getElementById("output-close"),
+  outputLog: document.getElementById("output-log"),
   railHelp: document.getElementById("rail-help"),
   helpBtn: document.getElementById("help-btn"),
   helpModal: document.getElementById("help-modal"),
@@ -113,6 +123,155 @@ function refreshConvertEnabled() {
             ? "Generate Views"
             : "Convert to DXF";
 }
+
+
+// --- Declared units (from the file header, when present) -----------------
+// Core inspect reports `declared_units` (symbol, e.g. "m") and
+// `declared_units_name` (e.g. "meters"), or null when the file declares
+// no units. Accept symbol/name variants defensively so a naming change
+// in core cannot silently break prepopulation.
+const UNIT_NAMES = {
+  mm: "millimeters", cm: "centimeters", m: "meters", km: "kilometers",
+  in: "inches", ft: "feet", yd: "yards", mi: "miles",
+};
+const UNIT_ALIASES = {
+  mm: "mm", millimeter: "mm", millimeters: "mm", millimetre: "mm", millimetres: "mm",
+  cm: "cm", centimeter: "cm", centimeters: "cm", centimetre: "cm", centimetres: "cm",
+  m: "m", meter: "m", meters: "m", metre: "m", metres: "m",
+  km: "km", kilometer: "km", kilometers: "km", kilometre: "km", kilometres: "km",
+  in: "in", inch: "in", inches: "in",
+  ft: "ft", foot: "ft", feet: "ft",
+  yd: "yd", yard: "yd", yards: "yd",
+  mi: "mi", mile: "mi", miles: "mi",
+};
+
+function normalizeDeclaredUnit(value) {
+  if (value && typeof value === "object") {
+    value = value.symbol || value.name || value.code || null;
+  }
+  if (typeof value !== "string") return null;
+  return UNIT_ALIASES[value.trim().toLowerCase()] || null;
+}
+
+// Prepopulate "Units in file" from the file's declared units. Output
+// units are left untouched, so the default stays "Same". Returns the
+// normalized unit code, or null when the file declares none (the
+// dropdown is then left unselected, exactly as before).
+function applyDeclaredUnits(info) {
+  if (!info) return null;
+  const code = normalizeDeclaredUnit(
+    info.declared_units ?? info.declared_unit ?? info.declaredUnits ??
+      info.declared_units_name
+  );
+  if (!code) return null;
+  if ([...els.unitsSource.options].some((option) => option.value === code)) {
+    els.unitsSource.value = code;
+  }
+  return code;
+}
+
+function descriptionWithUnits(description, code) {
+  if (!code || /units:/i.test(description)) return description;
+  return `${description} · Units: ${UNIT_NAMES[code]} (from file)`;
+}
+
+// --- Progress/output overlay ----------------------------------------------
+// Convert/Generate opens this overlay over the app: progress bar, output
+// log, and results/thumbnails/errors all live inside it — nothing is
+// appended at the bottom of the main view. Closing the overlay does not
+// cancel the job; the persistent Output button (main view, side rail,
+// top bar) reopens it with state intact and shows a running/done/error
+// indicator. Clear wipes the output log (and results) and, when no job
+// is running, resets progress; during a run it clears the log only and
+// the progress bar keeps tracking.
+let outputState = "idle"; // "idle" | "running" | "done" | "error"
+let outputOpener = null;
+
+function setOutputState(state, label) {
+  outputState = state;
+  els.outputStatus.textContent = label || "";
+  for (const btn of document.querySelectorAll(".output-open-btn")) {
+    btn.dataset.state = state;
+    btn.setAttribute("aria-label", label ? `Output (${label})` : "Output");
+    const text = btn.querySelector(".output-state-text");
+    if (text) text.textContent = label || "";
+  }
+}
+
+function appendOutputLog(text, kind) {
+  const line = document.createElement("div");
+  line.className = kind ? `log-line ${kind}` : "log-line";
+  line.textContent = text;
+  els.outputLog.appendChild(line);
+  if (!els.outputOverlay.hidden) {
+    els.outputBody.scrollTop = els.outputBody.scrollHeight;
+  }
+}
+
+function openOutput(opener) {
+  if (opener) outputOpener = opener;
+  els.outputOverlay.hidden = false;
+  if (!els.outputPanel.contains(document.activeElement)) {
+    els.outputX.focus();
+  }
+}
+
+function closeOutput() {
+  if (els.outputOverlay.hidden) return;
+  els.outputOverlay.hidden = true;
+  const target =
+    outputOpener && outputOpener.getClientRects().length > 0
+      ? outputOpener
+      : els.outputButton;
+  if (els.outputPanel.contains(document.activeElement)) target.focus();
+  outputOpener = null;
+}
+
+function clearOutput() {
+  els.outputLog.replaceChildren();
+  els.results.replaceChildren();
+  els.results.hidden = true;
+  if (!converting) {
+    els.progressWrap.hidden = true;
+    els.progressBar.style.width = "0%";
+    els.progressText.textContent = "";
+    setOutputState("idle", "");
+  }
+  // During a run: log/results cleared only — progress bar, progress
+  // text, and the running indicator keep tracking the job.
+}
+
+function beginOutputRun() {
+  els.results.replaceChildren();
+  els.results.hidden = true;
+  els.progressWrap.hidden = false;
+  els.progressBar.style.width = "0%";
+  els.progressText.textContent = "Starting…";
+  setOutputState("running", "Running…");
+  appendOutputLog(
+    appMode === "views" ? "Generating views…" : "Converting…"
+  );
+  openOutput(els.outputButton);
+}
+
+function finishOutputRun(failed) {
+  els.progressBar.style.width = "100%";
+  els.progressText.textContent =
+    failed > 0 ? `Done — ${failed} failed.` : "Done.";
+  setOutputState(
+    failed > 0 ? "error" : "done",
+    failed > 0 ? `Done — ${failed} failed` : "Done"
+  );
+}
+
+for (const btn of document.querySelectorAll(".output-open-btn")) {
+  btn.addEventListener("click", () => openOutput(btn));
+}
+els.outputX.addEventListener("click", closeOutput);
+els.outputClose.addEventListener("click", closeOutput);
+els.outputScrim.addEventListener("click", closeOutput);
+els.outputClear.addEventListener("click", clearOutput);
+setOutputState("idle", "");
 
 // --- Mode (side rail + segmented switch stay in sync) --------------------
 function setAppMode(mode) {
@@ -190,7 +349,14 @@ async function addPaths(paths) {
     const name = path.split(/[\\/]/).pop();
     try {
       const info = await invoke("inspect", { path });
-      files.push({ path, name: info.name, description: info.description, ok: true });
+      const declared = applyDeclaredUnits(info);
+      files.push({
+        path,
+        name: info.name,
+        description: descriptionWithUnits(info.description, declared),
+        declared_units: declared,
+        ok: true,
+      });
     } catch (error) {
       files.push({ path, name, description: String(error), ok: false });
     }
@@ -297,6 +463,12 @@ function renderResults(batch) {
   els.results.appendChild(heading);
 
   for (const result of batch.results) {
+    appendOutputLog(
+      result.ok
+        ? `Converted: ${result.output} — ${result.message}`
+        : `Failed: ${result.input} — ${result.message}`,
+      result.ok ? "ok" : "fail"
+    );
     const div = document.createElement("div");
     div.className = "result";
     const status = document.createElement("span");
@@ -329,11 +501,9 @@ els.convert.addEventListener("click", async () => {
   refreshConvertEnabled();
   els.convert.hidden = true;
   els.cancel.hidden = false;
-  els.results.hidden = true;
-  els.progressWrap.hidden = false;
-  els.progressBar.style.width = "0%";
-  els.progressText.textContent = "Starting…";
   lastStageKey = "";
+  let runFailed = null;
+  beginOutputRun();
   try {
     if (appMode === "views") {
       const batch = await invoke("generate_views", {
@@ -355,6 +525,7 @@ els.convert.addEventListener("click", async () => {
         },
       });
       renderViewsResults(batch);
+      runFailed = batch.failed;
       return;
     }
     const batch = await invoke("convert_files", {
@@ -368,7 +539,9 @@ els.convert.addEventListener("click", async () => {
       },
     });
     renderResults(batch);
+    runFailed = batch.failed;
   } catch (error) {
+    runFailed = 1;
     renderResults({
       converted: 0,
       failed: 1,
@@ -378,6 +551,7 @@ els.convert.addEventListener("click", async () => {
     });
   } finally {
     converting = false;
+    if (runFailed !== null) finishOutputRun(runFailed);
     els.convert.hidden = false;
     els.cancel.hidden = true;
     refreshConvertEnabled();
@@ -386,6 +560,7 @@ els.convert.addEventListener("click", async () => {
 
 els.cancel.addEventListener("click", async () => {
   await invoke("cancel_conversion");
+  appendOutputLog("Cancelling…");
   els.progressText.textContent =
     appMode === "views"
       ? "Cancelling…"
@@ -407,6 +582,12 @@ function renderViewsResults(batch) {
   els.results.appendChild(heading);
 
   for (const result of batch.results) {
+    appendOutputLog(
+      result.ok
+        ? `Views: ${result.input} — ${result.message}`
+        : `Failed: ${result.input} — ${result.message}`,
+      result.ok ? "ok" : "fail"
+    );
     const div = document.createElement("div");
     div.className = "result";
     const status = document.createElement("span");
@@ -471,15 +652,12 @@ function renderViewsResults(batch) {
 // One shared content source: invoke("help_topics") returns a JSON string
 // [{id, group, title, body}] from the Rust core. The primary Help / ?
 // button opens all topics grouped; each section's ⓘ opens its one topic.
-// Hover (fine pointer only) opens unpinned — leaving the ⓘ and the panel
-// closes it after a short grace period so the pointer can travel between
-// them. Click/tap pins it; a pinned modal closes via Esc, ×, the bottom
+// Click/tap ONLY: section ⓘ modals (and Help / ?) open on click or
+// finger press — never on hover. They close via Esc, ×, the bottom
 // Close button, or clicking the dimmed scrim.
 let helpTopics = null;
 let helpTopicsPromise = null;
-const helpState = { open: false, pinned: false, topicId: null, opener: null };
-let helpCloseTimer = null;
-const fineHover = window.matchMedia("(hover: hover) and (pointer: fine)");
+const helpState = { open: false, topicId: null, opener: null };
 
 function fetchHelpTopicsRaw() {
   return invoke("help_topics");
@@ -580,87 +758,46 @@ function renderHelp() {
   }
 }
 
-function cancelHelpClose() {
-  if (helpCloseTimer) {
-    clearTimeout(helpCloseTimer);
-    helpCloseTimer = null;
-  }
-}
-
-function scheduleHelpClose() {
-  cancelHelpClose();
-  helpCloseTimer = setTimeout(() => {
-    if (helpState.open && !helpState.pinned) closeHelp();
-  }, 300);
-}
-
-function openHelp(topicId, pinned, opener) {
-  cancelHelpClose();
-  // Hover never replaces a pinned modal.
-  if (helpState.open && helpState.pinned && !pinned) return;
+function openHelp(topicId, opener) {
   helpState.open = true;
   helpState.topicId = topicId;
-  if (pinned) {
-    helpState.pinned = true;
-    if (opener) helpState.opener = opener;
-  }
+  if (opener) helpState.opener = opener;
   els.helpModal.hidden = false;
-  els.helpModal.classList.toggle("pinned", helpState.pinned);
-  els.helpPanel.setAttribute("aria-modal", String(helpState.pinned));
+  els.helpPanel.setAttribute("aria-modal", "true");
   renderHelp();
   ensureHelpTopics();
-  if (pinned && !els.helpPanel.contains(document.activeElement)) {
+  if (!els.helpPanel.contains(document.activeElement)) {
     els.helpX.focus();
   }
 }
 
 function closeHelp() {
   if (!helpState.open) return;
-  cancelHelpClose();
-  const { pinned, opener } = helpState;
+  const { opener } = helpState;
   helpState.open = false;
-  helpState.pinned = false;
   helpState.topicId = null;
   helpState.opener = null;
   els.helpModal.hidden = true;
-  els.helpModal.classList.remove("pinned");
-  if (pinned && opener && els.helpPanel.contains(document.activeElement)) {
+  if (opener && els.helpPanel.contains(document.activeElement)) {
     opener.focus();
   }
 }
 
+// Click/tap only — no hover handler opens a help modal.
 for (const btn of document.querySelectorAll("[data-help]")) {
-  const topicId = btn.dataset.help;
-  btn.addEventListener("mouseenter", () => {
-    if (fineHover.matches) openHelp(topicId, false, btn);
-  });
-  btn.addEventListener("mouseleave", () => {
-    if (helpState.open && !helpState.pinned && helpState.topicId === topicId) {
-      scheduleHelpClose();
-    }
-  });
-  btn.addEventListener("click", () => openHelp(topicId, true, btn));
+  btn.addEventListener("click", () => openHelp(btn.dataset.help, btn));
 }
-els.helpPanel.addEventListener("mouseenter", cancelHelpClose);
-els.helpPanel.addEventListener("mouseleave", () => {
-  if (helpState.open && !helpState.pinned) scheduleHelpClose();
-});
 els.helpScrim.addEventListener("click", closeHelp);
-document.addEventListener("click", (event) => {
-  // Unpinned (hover) modal: the scrim lets clicks through, so a click
-  // anywhere outside the panel and the ⓘ buttons closes it.
-  if (!helpState.open || helpState.pinned) return;
-  if (els.helpPanel.contains(event.target)) return;
-  if (event.target.closest && event.target.closest("[data-help]")) return;
-  closeHelp();
-});
 document.addEventListener("keydown", (event) => {
-  if (event.key === "Escape" && helpState.open) closeHelp();
+  if (event.key !== "Escape") return;
+  // Help sits above the output overlay, so it closes first.
+  if (helpState.open) closeHelp();
+  else closeOutput();
 });
 els.helpX.addEventListener("click", closeHelp);
 els.helpClose.addEventListener("click", closeHelp);
 for (const btn of [els.railHelp, els.helpBtn]) {
-  btn.addEventListener("click", () => openHelp(null, true, btn));
+  btn.addEventListener("click", () => openHelp(null, btn));
 }
 
 // --- Startup ---------------------------------------------------------------
@@ -668,5 +805,5 @@ for (const btn of [els.railHelp, els.helpBtn]) {
   const version = await invoke("version");
   els.about.textContent = `PlyForge ${version} · © Wade Feltman · Apache 2.0`;
   refreshConvertEnabled();
-  ensureHelpTopics(); // preload so hover-open is instant
+  ensureHelpTopics(); // preload so the first click-open is instant
 })();

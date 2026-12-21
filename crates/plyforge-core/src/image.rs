@@ -56,12 +56,18 @@ impl Canvas {
 
     /// Set one pixel if `depth` is nearer than what is already there.
     /// Returns true when the pixel was drawn.
+    ///
+    /// Ties (within a hair) go to the later draw: a marker panel flush
+    /// with a wall — coplanar, so neither is nearer — must stay visible
+    /// instead of z-fighting or losing to the wall drawn before it.
+    /// The tolerance is far below any real wall thickness, so genuinely
+    /// hidden geometry still loses.
     pub fn set_depth(&mut self, x: i32, y: i32, depth: f32, color: Rgb) -> bool {
         if x < 0 || y < 0 || x >= self.width as i32 || y >= self.height as i32 {
             return false;
         }
         let idx = y as usize * self.width as usize + x as usize;
-        if depth <= self.depth[idx] {
+        if depth < self.depth[idx] - 1e-4 {
             return false;
         }
         self.depth[idx] = depth;
@@ -605,6 +611,38 @@ mod tests {
         let canvas = Canvas::new(512, 512, [240, 240, 240]);
         let png = canvas.to_png();
         assert!(png.len() < 8192, "flat PNG was {} bytes", png.len());
+    }
+
+    #[test]
+    fn coplanar_marker_drawn_after_wall_wins_the_tie() {
+        // Wall first, flush marker panel second, same depth: the
+        // marker must be visible (house test-file markers sit exactly
+        // in the wall planes so overall dimensions stay exact).
+        let mut canvas = Canvas::new(16, 16, [255, 255, 255]);
+        let wall = [232, 220, 200];
+        let marker = [220, 40, 40];
+        canvas.triangle([
+            (0.0, 0.0, 1.0, wall),
+            (16.0, 0.0, 1.0, wall),
+            (0.0, 16.0, 1.0, wall),
+        ]);
+        canvas.triangle([
+            (2.0, 2.0, 1.0, marker),
+            (10.0, 2.0, 1.0, marker),
+            (2.0, 10.0, 1.0, marker),
+        ]);
+        assert_eq!(canvas.get(3, 3), marker, "flush marker visible");
+        // Genuinely behind geometry still loses, even drawn later.
+        canvas.triangle([
+            (2.0, 2.0, 0.5, [0, 0, 255]),
+            (10.0, 2.0, 0.5, [0, 0, 255]),
+            (2.0, 10.0, 0.5, [0, 0, 255]),
+        ]);
+        assert_eq!(canvas.get(3, 3), marker, "hidden geometry stays hidden");
+        // Point splats follow the same tie rule.
+        canvas.splat(12, 12, 0, 2.0, wall);
+        canvas.splat(12, 12, 0, 2.0, marker);
+        assert_eq!(canvas.get(12, 12), marker);
     }
 
     #[test]

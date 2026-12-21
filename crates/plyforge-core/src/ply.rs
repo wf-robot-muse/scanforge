@@ -213,6 +213,16 @@ pub struct Header {
 }
 
 impl Header {
+    /// Units explicitly declared in a header comment (`units: meters`,
+    /// `unit: ft`, `units = m`), or `None` when the file declares none
+    /// or its declarations conflict/are ambiguous. See
+    /// [`crate::units::declared_units_from_comments`]; magnitude is
+    /// never guessed. Front-ends surface this via
+    /// [`crate::HeaderInfo::declared_units`].
+    pub fn declared_units(&self) -> Option<crate::units::Unit> {
+        crate::units::declared_units_from_comments(&self.comments)
+    }
+
     /// Declared vertex count.
     pub fn vertex_count(&self) -> u64 {
         self.elements[self.vertex_element].count

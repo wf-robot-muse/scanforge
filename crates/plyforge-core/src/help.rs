@@ -95,11 +95,20 @@ pub const HELP_TOPICS: &[HelpTopic] = &[
         id: "units",
         group: "Options",
         title: "Units in file / output units",
-        body: "Required — PlyForge never guesses. PLY files carry no unit \
-               information, so a coordinate of 1.0 could be a meter, a foot, or \
-               a millimeter, and guessing wrong would silently produce a \
-               drawing at the wrong size. Conversion refuses to run until you \
-               declare the units.\n\n\
+        body: "Required — PlyForge never guesses. The PLY format carries no \
+               unit information, so a coordinate of 1.0 could be a meter, a \
+               foot, or a millimeter, and guessing wrong would silently \
+               produce a drawing at the wrong size. Conversion refuses to run \
+               until the units are declared.\n\n\
+               Declared in the file: some PLY files declare their units in a \
+               header comment (for example \"units: meters\"). When a file \
+               does, PlyForge uses that unit as-is — output unchanged — and \
+               says so: \"Units: meters (declared in file) — output \
+               unchanged.\" That applies per file in a batch. An explicit \
+               units choice always overrides the file's declaration, and \
+               conflicting declarations in a header are trusted neither way: \
+               PlyForge asks instead. Units are never guessed from the size \
+               of the coordinates.\n\n\
                Same unit (label only): coordinates are copied unchanged and \
                the DXF is labelled with that unit (AutoCAD INSUNITS). Insert \
                it into a drawing in another unit and AutoCAD rescales on \
@@ -209,7 +218,10 @@ pub const HELP_TOPICS: &[HelpTopic] = &[
         body: "On by default: each view carries a round-number scale bar and \
                the model's overall dimensions, labelled in the output unit. In \
                DXF they sit on DIMENSIONS / TEXT layers; in PNG they are drawn \
-               on the image. Turn off for clean linework/renders only.\n\n\
+               on the image. Title, dimensions, and scale bar sit in margin \
+               bands around the model — never over it — and the model is \
+               scaled to fit the remaining area. Turn off for clean \
+               linework/renders only.\n\n\
                    --no-dimensions",
     },
     HelpTopic {
@@ -252,7 +264,7 @@ pub const HELP_TOPICS: &[HelpTopic] = &[
                same thing, and accepts --name value or --name=value.\n\n\
                    PlyForge [OPTIONS] <input.ply> [more.ply ...]   convert\n\
                    PlyForge views [OPTIONS] <input.ply> [...]      views\n\n\
-                   -u, --units <unit|source:target>   declared units (required)\n\
+                   -u, --units <unit|source:target>   declared units (required unless the file declares them)\n\
                    -o, --output <file|folder>         output destination\n\
                    -f, --format <format>              dxf (convert) / png,dxf (views)\n\
                    -m, --mode <auto|mesh|point>       geometry kind (convert)\n\

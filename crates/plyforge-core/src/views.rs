@@ -1111,30 +1111,170 @@ fn section_geometry(model: &Model, height: f64) -> SectionGeometry {
 // PNG rendering.
 // ---------------------------------------------------------------------------
 
-/// Layout of one PNG view: image size, plot origin (bottom-left of the
-/// geometry in pixels), and pixels-per-unit scale. Annotation margins
-/// (title top, dimension lines left/bottom) are inside the image.
+/// Axis-aligned rectangle for annotation layout. PNG layout uses
+/// pixels with y growing downward; DXF layout uses drawing units with
+/// y growing upward. Either way `y + h` is the far edge, and the
+/// overlap test is the same.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Rect {
+    x: f64,
+    y: f64,
+    w: f64,
+    h: f64,
+}
+
+impl Rect {
+    fn right(&self) -> f64 {
+        self.x + self.w
+    }
+
+    /// Far edge in y: bottom in PNG pixels, top in DXF units.
+    fn far_y(&self) -> f64 {
+        self.y + self.h
+    }
+
+    /// True when the interiors intersect (touching edges is fine).
+    #[cfg(test)]
+    fn overlaps_interior(&self, other: &Rect) -> bool {
+        self.x < other.right()
+            && other.x < self.right()
+            && self.y < other.far_y()
+            && other.y < self.far_y()
+    }
+}
+
+/// The annotation text for one view, computed once so layout can
+/// reserve margin bands sized to the actual labels before the object
+/// is scaled to fit what remains. Annotations therefore never overlay
+/// the object, at any aspect ratio or image size.
+struct AnnotationLabels {
+    title: String,
+    width: String,
+    height: String,
+    scale_len: f64,
+    scale: String,
+}
+
+fn annotation_labels(
+    model: &Model,
+    kind: ViewKind,
+    options: &ViewsOptions,
+    uppercase_unit: bool,
+) -> AnnotationLabels {
+    let (view_w, view_h) = view_extents(model, kind);
+    let unit = options.units.target.symbol();
+    let unit = if uppercase_unit {
+        unit.to_uppercase()
+    } else {
+        unit.to_string()
+    };
+    let title = if kind == ViewKind::Section {
+        format!(
+            "SECTION AT {} {}",
+            format_dimension(options.section.unwrap_or(0.0)),
+            unit
+        )
+    } else {
+        kind.title().to_string()
+    };
+    let scale_len = nice_scale_length(view_w / 3.0);
+    AnnotationLabels {
+        title,
+        width: format!("{} {}", format_dimension(view_w), unit),
+        height: format!("{} {}", format_dimension(view_h), unit),
+        scale_len,
+        scale: format!("{} {}", format_dimension(scale_len), unit),
+    }
+}
+
+/// Layout of one PNG view. Margin bands are reserved first — title on
+/// top, height dimension on the left, width dimension below the
+/// object, scale bar in its own band under the width dimension — and
+/// the object is scaled to fit the remaining area. The band
+/// rectangles are kept so tests can assert no annotation geometry
+/// enters the object rectangle.
+#[allow(dead_code)] // band rectangles are asserted in tests
 struct Layout {
     width: u32,
     height: u32,
     origin_x: f64,
-    origin_y: f64, // pixel y of v = 0 (bottom), y grows downward
+    origin_y: f64, // pixel y of v = 0 (object bottom), y grows downward
     scale: f64,    // pixels per target unit
     font_scale: i32,
-    pad: f64,
+    tick: f64,
+    object: Rect,
+    title: Rect,
+    width_dim: Option<Rect>,
+    height_dim: Option<Rect>,
+    scale_band: Option<Rect>,
+    title_pos: (f64, f64),
+    dim_y: f64,
+    width_label_pos: (f64, f64),
+    dim_x: f64,
+    height_label_pos: (f64, f64),
+    scale_label_pos: (f64, f64),
+    /// Scale bar itself: `(x, y, w, h)` in pixels.
+    scale_bar_px: (f64, f64, f64, f64),
 }
 
-fn layout(view_w: f64, view_h: f64, size: u32, dimensions: bool) -> Layout {
+fn layout(
+    view_w: f64,
+    view_h: f64,
+    size: u32,
+    dimensions: bool,
+    labels: &AnnotationLabels,
+) -> Layout {
     let size = size as f64;
     let font_scale = ((size / 512.0).round() as i32).clamp(1, 6);
-    // Margins: title strip on top always; dimension strips left/bottom
-    // only when annotating.
-    let pad = size * 0.045;
-    let title_h = (7 * font_scale) as f64 + pad * 0.8;
-    let dim_left = if dimensions { size * 0.12 } else { pad };
-    let dim_bottom = if dimensions { size * 0.11 } else { pad };
-    let avail_w = (size - dim_left - pad).max(16.0);
-    let avail_h = (size - title_h - dim_bottom).max(16.0);
+    let fs = font_scale as f64;
+    let text_h = 7.0 * fs;
+    let pad = (size * 0.045).max(6.0);
+    let edge = pad * 0.7;
+    let gap = (3.0 * fs).max(pad * 0.35);
+    let tick = (6.0 * fs).max(4.0);
+
+    // Title band on top, always.
+    let title_w = Canvas::text_width(&labels.title, font_scale) as f64;
+    let title_y = pad * 0.55;
+    let title_band = title_y + text_h + gap * 0.8;
+
+    // Height-dimension band on the left, sized to the label so the
+    // label sits wholly beside the object instead of spilling onto it.
+    let (left_band, dim_x, height_label_x) = if dimensions {
+        let label_w = Canvas::text_width(&labels.height, font_scale) as f64;
+        let dim_x = edge + label_w + gap + tick / 2.0;
+        (dim_x + tick / 2.0 + gap, dim_x, edge)
+    } else {
+        (pad, edge, edge)
+    };
+    let right_pad = edge;
+
+    // Bottom bands: width dimension, then scale bar below it. Each
+    // gets its own row so they cannot overlap each other either.
+    let (bottom_band, dim_y_off, width_label_y_off, scale_label_y_off, bar_y_off, bar_h) =
+        if dimensions {
+            let dim_y_off = gap + tick / 2.0;
+            let width_label_y_off = dim_y_off + tick / 2.0 + 2.0 * fs;
+            let scale_label_y_off = width_label_y_off + text_h + gap * 0.8;
+            let bar_y_off = scale_label_y_off + text_h + 2.0 * fs;
+            let bar_h = (3.0 * fs).max(3.0);
+            (
+                bar_y_off + bar_h + edge,
+                dim_y_off,
+                width_label_y_off,
+                scale_label_y_off,
+                bar_y_off,
+                bar_h,
+            )
+        } else {
+            (pad, 0.0, 0.0, 0.0, 0.0, 0.0)
+        };
+
+    // The object fits what the bands leave. At very small sizes the
+    // bands alone can exceed the requested size; the canvas then grows
+    // rather than letting annotations overlay the object.
+    let avail_w = (size - left_band - right_pad).max(16.0);
+    let avail_h = (size - title_band - bottom_band).max(16.0);
     // Degenerate (flat) views still render: treat zero extent as a
     // sliver so the scale stays finite.
     let ew = view_w.max(1e-9);
@@ -1142,16 +1282,84 @@ fn layout(view_w: f64, view_h: f64, size: u32, dimensions: bool) -> Layout {
     let scale = (avail_w / ew).min(avail_h / eh);
     let plot_w = ew * scale;
     let plot_h = eh * scale;
-    let width = (dim_left + plot_w + pad).ceil().max(32.0) as u32;
-    let height = (title_h + plot_h + dim_bottom).ceil().max(32.0) as u32;
+    let object = Rect {
+        x: left_band,
+        y: title_band,
+        w: plot_w,
+        h: plot_h,
+    };
+    let origin_y = title_band + plot_h;
+
+    let width_label_w = Canvas::text_width(&labels.width, font_scale) as f64;
+    let width_label_x = if dimensions {
+        (left_band + plot_w / 2.0 - width_label_w / 2.0).max(edge)
+    } else {
+        edge
+    };
+    let scale_label_w = Canvas::text_width(&labels.scale, font_scale) as f64;
+    let bar_px = labels.scale_len * scale;
+
+    let mut canvas_w = left_band + plot_w + right_pad;
+    canvas_w = canvas_w.max(edge + title_w + right_pad);
+    if dimensions {
+        canvas_w = canvas_w.max(width_label_x + width_label_w + right_pad);
+        canvas_w = canvas_w.max(left_band + scale_label_w.max(bar_px) + right_pad);
+    }
+    let width = canvas_w.ceil().max(32.0) as u32;
+    let height = (title_band + plot_h + bottom_band).ceil().max(32.0) as u32;
+
+    let height_label_y = origin_y - plot_h / 2.0 - text_h / 2.0;
+    let (width_dim, height_dim, scale_band) = if dimensions {
+        let width_x = left_band.min(width_label_x);
+        let width_dim = Rect {
+            x: width_x,
+            y: origin_y + 2.0,
+            w: (left_band + plot_w).max(width_label_x + width_label_w) - width_x,
+            h: origin_y + width_label_y_off + text_h - (origin_y + 2.0),
+        };
+        let height_y = title_band.min(height_label_y);
+        let height_dim = Rect {
+            x: height_label_x,
+            y: height_y,
+            w: dim_x + tick / 2.0 - height_label_x,
+            h: origin_y.max(height_label_y + text_h) - height_y,
+        };
+        let scale_band = Rect {
+            x: left_band,
+            y: origin_y + scale_label_y_off,
+            w: scale_label_w.max(bar_px),
+            h: bar_y_off + bar_h - scale_label_y_off,
+        };
+        (Some(width_dim), Some(height_dim), Some(scale_band))
+    } else {
+        (None, None, None)
+    };
+
     Layout {
         width,
         height,
-        origin_x: dim_left,
-        origin_y: title_h + plot_h,
+        origin_x: left_band,
+        origin_y,
         scale,
         font_scale,
-        pad,
+        tick,
+        object,
+        title: Rect {
+            x: edge,
+            y: title_y,
+            w: title_w,
+            h: text_h,
+        },
+        width_dim,
+        height_dim,
+        scale_band,
+        title_pos: (edge, title_y),
+        dim_y: origin_y + dim_y_off,
+        width_label_pos: (width_label_x, origin_y + width_label_y_off),
+        dim_x,
+        height_label_pos: (height_label_x, height_label_y),
+        scale_label_pos: (left_band, origin_y + scale_label_y_off),
+        scale_bar_px: (left_band, origin_y + bar_y_off, bar_px, bar_h),
     }
 }
 
@@ -1197,7 +1405,8 @@ fn viewer_dir(kind: ViewKind) -> [f64; 3] {
 
 fn render_png(model: &Model, kind: ViewKind, options: &ViewsOptions, size: u32) -> Vec<u8> {
     let (view_w, view_h) = view_extents(model, kind);
-    let lay = layout(view_w, view_h, size, options.dimensions);
+    let labels = annotation_labels(model, kind, options, true);
+    let lay = layout(view_w, view_h, size, options.dimensions, &labels);
     let mut canvas = Canvas::new(lay.width, lay.height, BACKGROUND);
     let dir = viewer_dir(kind);
 
@@ -1266,151 +1475,86 @@ fn render_png(model: &Model, kind: ViewKind, options: &ViewsOptions, size: u32) 
         }
     }
 
-    annotate_png(&mut canvas, &lay, model, kind, options);
+    annotate_png(&mut canvas, &lay, &labels, options.dimensions);
     canvas.to_png()
 }
 
-/// Title, dimension lines, and scale bar drawn over the render.
-fn annotate_png(
-    canvas: &mut Canvas,
-    lay: &Layout,
-    model: &Model,
-    kind: ViewKind,
-    options: &ViewsOptions,
-) {
+/// Title, dimension lines, and scale bar, drawn only inside the
+/// margin bands [`layout`] reserved — never over the object.
+fn annotate_png(canvas: &mut Canvas, lay: &Layout, labels: &AnnotationLabels, dimensions: bool) {
     let fs = lay.font_scale;
-    let unit = options.units.target.symbol();
-    let (view_w, view_h) = view_extents(model, kind);
-    // Title top-left, with the cut height on section views.
-    let title = if kind == ViewKind::Section {
-        format!(
-            "SECTION AT {} {}",
-            format_dimension(options.section.unwrap_or(0.0)),
-            unit.to_uppercase()
-        )
-    } else {
-        kind.title().to_string()
-    };
-    canvas.text(lay.pad as i32, (lay.pad * 0.55) as i32, fs, INK, &title);
-    if !options.dimensions {
-        return;
-    }
-    let (x0, y_bottom) = lay.px(0.0, 0.0);
-    let (x1, y_top) = lay.px(view_w, view_h);
-    let tick = (6 * fs).max(4);
-    // Horizontal dimension below the geometry.
-    let dim_y = y_bottom as i32 + (lay.pad * 0.9) as i32;
-    canvas.line(x0 as i32, dim_y, x1 as i32, dim_y, 0, INK);
-    canvas.line(
-        x0 as i32,
-        dim_y - tick / 2,
-        x0 as i32,
-        dim_y + tick / 2,
-        0,
-        INK,
-    );
-    canvas.line(
-        x1 as i32,
-        dim_y - tick / 2,
-        x1 as i32,
-        dim_y + tick / 2,
-        0,
-        INK,
-    );
-    // Extension lines from geometry corners down to the dimension line.
-    canvas.line(
-        x0 as i32,
-        y_bottom as i32 + 2,
-        x0 as i32,
-        dim_y + tick / 2,
-        0,
-        INK,
-    );
-    canvas.line(
-        x1 as i32,
-        y_bottom as i32 + 2,
-        x1 as i32,
-        dim_y + tick / 2,
-        0,
-        INK,
-    );
-    let label = format!("{} {}", format_dimension(view_w), unit.to_uppercase());
-    canvas.text_centered(
-        (x0 + x1) as i32 / 2,
-        dim_y + tick / 2 + 3 * fs,
+    canvas.text(
+        lay.title_pos.0 as i32,
+        lay.title_pos.1 as i32,
         fs,
         INK,
-        &label,
+        &labels.title,
     );
-    // Vertical dimension left of the geometry; label rotated reading
-    // bottom-to-top is not in the bitmap font, so it sits above the
-    // dimension line's top end.
-    let dim_x = x0 as i32 - (lay.pad * 0.9) as i32;
-    canvas.line(dim_x, y_top as i32, dim_x, y_bottom as i32, 0, INK);
+    if !dimensions {
+        return;
+    }
+    let x0 = lay.object.x as i32;
+    let x1 = lay.object.right() as i32;
+    let y_bottom = lay.origin_y as i32;
+    let y_top = lay.object.y as i32;
+    let tick = lay.tick as i32;
+
+    // Horizontal dimension in the band below the object.
+    let dim_y = lay.dim_y as i32;
+    canvas.line(x0, dim_y, x1, dim_y, 0, INK);
+    canvas.line(x0, dim_y - tick / 2, x0, dim_y + tick / 2, 0, INK);
+    canvas.line(x1, dim_y - tick / 2, x1, dim_y + tick / 2, 0, INK);
+    // Extension lines from below the geometry corners to the
+    // dimension line; they start under the object, not on it.
+    canvas.line(x0, y_bottom + 2, x0, dim_y + tick / 2, 0, INK);
+    canvas.line(x1, y_bottom + 2, x1, dim_y + tick / 2, 0, INK);
+    canvas.text(
+        lay.width_label_pos.0 as i32,
+        lay.width_label_pos.1 as i32,
+        fs,
+        INK,
+        &labels.width,
+    );
+
+    // Vertical dimension in the band left of the object; the label
+    // sits wholly in that band, vertically centred on the object.
+    let dim_x = lay.dim_x as i32;
+    canvas.line(dim_x, y_top, dim_x, y_bottom, 0, INK);
+    canvas.line(dim_x - tick / 2, y_top, dim_x + tick / 2, y_top, 0, INK);
     canvas.line(
         dim_x - tick / 2,
-        y_top as i32,
+        y_bottom,
         dim_x + tick / 2,
-        y_top as i32,
+        y_bottom,
         0,
         INK,
     );
-    canvas.line(
-        dim_x - tick / 2,
-        y_bottom as i32,
-        dim_x + tick / 2,
-        y_bottom as i32,
-        0,
+    canvas.line(dim_x - tick / 2, y_top, x0 - 2, y_top, 0, INK);
+    canvas.line(dim_x - tick / 2, y_bottom, x0 - 2, y_bottom, 0, INK);
+    canvas.text(
+        lay.height_label_pos.0 as i32,
+        lay.height_label_pos.1 as i32,
+        fs,
         INK,
+        &labels.height,
     );
-    canvas.line(
-        dim_x - tick / 2,
-        y_top as i32,
-        x0 as i32 - 2,
-        y_top as i32,
-        0,
+
+    // Scale bar in its own bottom band, under the width dimension:
+    // round length, alternating ink/accent halves, label above it.
+    canvas.text(
+        lay.scale_label_pos.0 as i32,
+        lay.scale_label_pos.1 as i32,
+        fs,
         INK,
+        &labels.scale,
     );
-    canvas.line(
-        dim_x - tick / 2,
-        y_bottom as i32,
-        x0 as i32 - 2,
-        y_bottom as i32,
-        0,
-        INK,
-    );
-    let vlabel = format!("{} {}", format_dimension(view_h), unit.to_uppercase());
-    let vlabel_w = Canvas::text_width(&vlabel, fs);
-    // Centered on the dimension line at mid-height, with a white
-    // backing so the line does not strike through the text.
-    let vlabel_x = (dim_x - vlabel_w / 2).max(1);
-    let vlabel_y = ((y_top + y_bottom) as i32 / 2 - 4 * fs).max(1);
-    canvas.fill_rect(
-        vlabel_x - 2 * fs,
-        vlabel_y - fs,
-        vlabel_w + 4 * fs,
-        9 * fs,
-        BACKGROUND,
-    );
-    canvas.text(vlabel_x, vlabel_y, fs, INK, &vlabel);
-    // Scale bar: round length, alternating ink/accent halves, bottom
-    // left under the dimension label row when there is room.
-    let bar_len = nice_scale_length(view_w / 3.0);
-    let bar_px = (bar_len * lay.scale) as i32;
-    if bar_px >= 24 {
-        let bar_y = canvas.height as i32 - (lay.pad * 0.55) as i32 - 4 * fs;
-        let bar_x = lay.pad as i32;
-        let bar_h = (3 * fs).max(3);
-        canvas.fill_rect(bar_x, bar_y, bar_px / 2, bar_h, INK);
-        canvas.fill_rect(
-            bar_x + bar_px / 2,
-            bar_y,
-            bar_px - bar_px / 2,
-            bar_h,
-            ACCENT,
-        );
-        let blabel = format!("{} {}", format_dimension(bar_len), unit.to_uppercase());
-        canvas.text(bar_x, bar_y - 10 * fs, fs, INK, &blabel);
+    let (bar_x, bar_y, bar_w, bar_h) = lay.scale_bar_px;
+    let (bar_x, bar_y, bar_w, bar_h) = (bar_x as i32, bar_y as i32, bar_w as i32, bar_h as i32);
+    if bar_w >= 2 {
+        canvas.fill_rect(bar_x, bar_y, bar_w / 2, bar_h, INK);
+        canvas.fill_rect(bar_x + bar_w / 2, bar_y, bar_w - bar_w / 2, bar_h, ACCENT);
+    } else if bar_w == 1 {
+        canvas.fill_rect(bar_x, bar_y, 1, bar_h, INK);
     }
 }
 
@@ -1505,39 +1649,201 @@ fn visible_edges(model: &Model, kind: ViewKind) -> Vec<[(f64, f64); 2]> {
     segments
 }
 
-fn render_dxf(model: &Model, kind: ViewKind, options: &ViewsOptions) -> Result<Vec<u8>> {
-    let (view_w, view_h) = view_extents(model, kind);
-    let unit = options.units.target;
+/// Estimated rendered width of DXF text at `height`. The Standard
+/// font's advance is roughly 0.7×height per character; 0.75 leaves
+/// margin so placed labels clear the geometry even if a reader's
+/// font runs slightly wider.
+fn dxf_text_width(text: &str, height: f64) -> f64 {
+    text.chars().count() as f64 * 0.75 * height
+}
+
+/// DXF annotation layout in drawing units (y up, object occupying
+/// `[0, view_w] × [0, view_h]`). Like the PNG layout, margin bands
+/// are reserved around the object — title above, height dimension
+/// left, width dimension below, scale bar in its own band under the
+/// width dimension — sized to the actual label text, so no annotation
+/// geometry enters the object rectangle. Band rectangles are kept
+/// for tests.
+#[allow(dead_code)] // band rectangles are asserted in tests
+struct DxfLayout {
+    gap: f64,
+    text_h: f64,
+    tick: f64,
+    object: Rect,
+    title: Rect,
+    width_dim: Option<Rect>,
+    height_dim: Option<Rect>,
+    scale_band: Option<Rect>,
+    ext_min: [f64; 3],
+    ext_max: [f64; 3],
+    title_pos: (f64, f64),
+    dim_y: f64,
+    width_label_center: (f64, f64),
+    dim_x: f64,
+    height_label_center: (f64, f64),
+    bar_y: f64,
+    scale_label_center: (f64, f64),
+}
+
+fn dxf_layout(view_w: f64, view_h: f64, dimensions: bool, labels: &AnnotationLabels) -> DxfLayout {
     // Annotation offset: 6% of the larger extent, at least a hair, so
     // dimension lines sit clear of the geometry at any scale.
     let gap = (view_w.max(view_h) * 0.06).max(1e-9);
     let text_h = (view_w.max(view_h) * 0.028).max(1e-9);
-    let ext_min = [-gap * 2.2, -gap * 2.6, 0.0];
-    let ext_max = [view_w + gap, view_h + gap * 1.6, 0.0];
+    let tick = gap * 0.35;
+    let object = Rect {
+        x: 0.0,
+        y: 0.0,
+        w: view_w,
+        h: view_h,
+    };
+
+    // Title above the geometry (baseline anchor, text rises from it).
+    let title_h = text_h * 1.4;
+    let title_pos = (0.0, view_h + gap * 0.7);
+    let title = Rect {
+        x: title_pos.0,
+        y: title_pos.1,
+        w: dxf_text_width(&labels.title, title_h),
+        h: title_h,
+    };
+
+    let (
+        width_dim,
+        height_dim,
+        scale_band,
+        dim_y,
+        width_label_center,
+        dim_x,
+        height_label_center,
+        bar_y,
+        scale_label_center,
+    ) = if dimensions {
+        // Width dimension below; label centred under its line.
+        let dim_y = -gap;
+        let width_label_center = (view_w / 2.0, dim_y - gap * 0.75);
+        let width_label_w = dxf_text_width(&labels.width, text_h);
+        let width_x = 0.0f64.min(width_label_center.0 - width_label_w / 2.0);
+        let width_dim = Rect {
+            x: width_x,
+            y: width_label_center.1 - text_h / 2.0,
+            w: view_w.max(width_label_center.0 + width_label_w / 2.0) - width_x,
+            // Extension lines reach up to -gap*0.25, still below 0.
+            h: -gap * 0.25 - (width_label_center.1 - text_h / 2.0),
+        };
+
+        // Scale bar in its own band under the width dimension.
+        let bar_y = width_dim.y - gap * 0.55;
+        let scale_label_center = (labels.scale_len / 2.0, bar_y - gap * 0.7);
+        let scale_label_w = dxf_text_width(&labels.scale, text_h);
+        let scale_x = 0.0f64.min(scale_label_center.0 - scale_label_w / 2.0);
+        let scale_y = scale_label_center.1 - text_h / 2.0;
+        let scale_band = Rect {
+            x: scale_x,
+            y: scale_y,
+            w: labels
+                .scale_len
+                .max(scale_label_center.0 + scale_label_w / 2.0)
+                - scale_x,
+            h: bar_y + tick / 2.0 - scale_y,
+        };
+
+        // Height dimension left; label wholly left of its line,
+        // however long the label is.
+        let dim_x = -gap;
+        let height_label_w = dxf_text_width(&labels.height, text_h);
+        let height_label_center = (
+            dim_x - tick / 2.0 - gap * 0.35 - height_label_w / 2.0,
+            view_h / 2.0,
+        );
+        let height_x = height_label_center.0 - height_label_w / 2.0;
+        let height_y = 0.0f64.min(height_label_center.1 - text_h / 2.0);
+        let height_dim = Rect {
+            x: height_x,
+            y: height_y,
+            // Extension lines reach right to -gap*0.25, still < 0.
+            w: -gap * 0.25 - height_x,
+            h: view_h.max(height_label_center.1 + text_h / 2.0) - height_y,
+        };
+
+        (
+            Some(width_dim),
+            Some(height_dim),
+            Some(scale_band),
+            dim_y,
+            width_label_center,
+            dim_x,
+            height_label_center,
+            bar_y,
+            scale_label_center,
+        )
+    } else {
+        (
+            None,
+            None,
+            None,
+            0.0,
+            (0.0, 0.0),
+            0.0,
+            (0.0, 0.0),
+            0.0,
+            (0.0, 0.0),
+        )
+    };
+
+    // Drawing extents cover geometry plus every annotation band.
+    let mut min_x = 0.0f64.min(title.x);
+    let mut min_y = 0.0f64;
+    let mut max_x = view_w.max(title.right());
+    let mut max_y = title.far_y();
+    for band in [width_dim, height_dim, scale_band].into_iter().flatten() {
+        min_x = min_x.min(band.x);
+        min_y = min_y.min(band.y);
+        max_x = max_x.max(band.right());
+        max_y = max_y.max(band.far_y());
+    }
+
+    DxfLayout {
+        gap,
+        text_h,
+        tick,
+        object,
+        title,
+        width_dim,
+        height_dim,
+        scale_band,
+        ext_min: [min_x - gap * 0.3, min_y - gap * 0.3, 0.0],
+        ext_max: [max_x + gap * 0.3, max_y + gap * 0.3, 0.0],
+        title_pos,
+        dim_y,
+        width_label_center,
+        dim_x,
+        height_label_center,
+        bar_y,
+        scale_label_center,
+    }
+}
+
+fn render_dxf(model: &Model, kind: ViewKind, options: &ViewsOptions) -> Result<Vec<u8>> {
+    let (view_w, view_h) = view_extents(model, kind);
+    let unit = options.units.target;
+    let labels = annotation_labels(model, kind, options, false);
+    let plan = dxf_layout(view_w, view_h, options.dimensions, &labels);
 
     let mut out: Vec<u8> = Vec::new();
     let write = |out: &mut Vec<u8>| -> std::io::Result<()> {
         dxf::write_header_with_layers(
             out,
             unit,
-            Some((ext_min, ext_max)),
+            Some((plan.ext_min, plan.ext_max)),
             &[(LAYER_GEOMETRY, 7), (LAYER_DIMENSIONS, 1), (LAYER_TEXT, 7)],
         )?;
-        // Title above the geometry.
-        let title = if kind == ViewKind::Section {
-            format!(
-                "SECTION AT {} {}",
-                format_dimension(options.section.unwrap_or(0.0)),
-                unit.symbol()
-            )
-        } else {
-            kind.title().to_string()
-        };
+        // Title in the band above the geometry.
         dxf::write_text(
             out,
-            [0.0, view_h + gap * 0.7, 0.0],
-            text_h * 1.4,
-            &title,
+            [plan.title_pos.0, plan.title_pos.1, 0.0],
+            plan.text_h * 1.4,
+            &labels.title,
             TextAlign::Left,
             LAYER_TEXT,
         )?;
@@ -1579,7 +1885,7 @@ fn render_dxf(model: &Model, kind: ViewKind, options: &ViewsOptions) -> Result<V
         }
 
         if options.dimensions {
-            annotate_dxf(out, view_w, view_h, gap, text_h, unit.symbol())?;
+            annotate_dxf(out, view_w, view_h, &plan, &labels)?;
         }
         dxf::write_footer(out)
     };
@@ -1588,16 +1894,17 @@ fn render_dxf(model: &Model, kind: ViewKind, options: &ViewsOptions) -> Result<V
 }
 
 /// Dimension lines, labels, and scale bar as DXF geometry at true
-/// scale (so they measure correctly in AutoCAD too).
+/// scale (so they measure correctly in AutoCAD too), placed only in
+/// the margin bands [`dxf_layout`] reserved around the object.
 fn annotate_dxf<W: Write>(
     out: &mut W,
     view_w: f64,
     view_h: f64,
-    gap: f64,
-    text_h: f64,
-    unit_symbol: &str,
+    plan: &DxfLayout,
+    labels: &AnnotationLabels,
 ) -> std::io::Result<()> {
-    let tick = gap * 0.35;
+    let gap = plan.gap;
+    let tick = plan.tick;
     let line = |out: &mut W, a: (f64, f64), b: (f64, f64)| {
         dxf::write_line(
             out,
@@ -1607,8 +1914,8 @@ fn annotate_dxf<W: Write>(
             LAYER_DIMENSIONS,
         )
     };
-    // Horizontal dimension below.
-    let dim_y = -gap;
+    // Horizontal dimension in the band below the object.
+    let dim_y = plan.dim_y;
     line(out, (0.0, dim_y), (view_w, dim_y))?;
     line(out, (0.0, dim_y - tick / 2.0), (0.0, dim_y + tick / 2.0))?;
     line(
@@ -1620,14 +1927,14 @@ fn annotate_dxf<W: Write>(
     line(out, (view_w, -gap * 0.25), (view_w, dim_y - tick / 2.0))?;
     dxf::write_text(
         out,
-        [view_w / 2.0, dim_y - gap * 0.75, 0.0],
-        text_h,
-        &format!("{} {}", format_dimension(view_w), unit_symbol),
+        [plan.width_label_center.0, plan.width_label_center.1, 0.0],
+        plan.text_h,
+        &labels.width,
         TextAlign::Center,
         LAYER_TEXT,
     )?;
-    // Vertical dimension left; label centered on the line, offset out.
-    let dim_x = -gap;
+    // Vertical dimension in the band left of the object.
+    let dim_x = plan.dim_x;
     line(out, (dim_x, 0.0), (dim_x, view_h))?;
     line(out, (dim_x - tick / 2.0, 0.0), (dim_x + tick / 2.0, 0.0))?;
     line(
@@ -1639,15 +1946,15 @@ fn annotate_dxf<W: Write>(
     line(out, (-gap * 0.25, view_h), (dim_x - tick / 2.0, view_h))?;
     dxf::write_text(
         out,
-        [dim_x - gap * 0.55, view_h / 2.0, 0.0],
-        text_h,
-        &format!("{} {}", format_dimension(view_h), unit_symbol),
+        [plan.height_label_center.0, plan.height_label_center.1, 0.0],
+        plan.text_h,
+        &labels.height,
         TextAlign::Center,
         LAYER_TEXT,
     )?;
-    // Scale bar under the horizontal dimension label.
-    let bar_len = nice_scale_length(view_w / 3.0);
-    let bar_y = -gap * 2.1;
+    // Scale bar in its own band under the width dimension.
+    let bar_len = labels.scale_len;
+    let bar_y = plan.bar_y;
     line(out, (0.0, bar_y), (bar_len, bar_y))?;
     line(out, (0.0, bar_y - tick / 2.0), (0.0, bar_y + tick / 2.0))?;
     line(
@@ -1662,9 +1969,9 @@ fn annotate_dxf<W: Write>(
     )?;
     dxf::write_text(
         out,
-        [bar_len / 2.0, bar_y - gap * 0.7, 0.0],
-        text_h,
-        &format!("{} {}", format_dimension(bar_len), unit_symbol),
+        [plan.scale_label_center.0, plan.scale_label_center.1, 0.0],
+        plan.text_h,
+        &labels.scale,
         TextAlign::Center,
         LAYER_TEXT,
     )?;
@@ -1978,6 +2285,143 @@ mod tests {
         assert_eq!(nice_scale_length(6.0), 5.0);
         assert_eq!(nice_scale_length(0.23), 0.2);
         assert_eq!(nice_scale_length(0.09), 0.05);
+    }
+
+    fn test_labels(view_w: f64, view_h: f64, title: &str) -> AnnotationLabels {
+        let scale_len = nice_scale_length(view_w / 3.0);
+        AnnotationLabels {
+            title: title.to_string(),
+            width: format!("{} FT", format_dimension(view_w)),
+            height: format!("{} FT", format_dimension(view_h)),
+            scale_len,
+            scale: format!("{} FT", format_dimension(scale_len)),
+        }
+    }
+
+    #[test]
+    fn png_annotation_bands_never_overlay_object() {
+        // House views, extreme aspects, flat/tall slivers, long labels.
+        let aspects = [
+            (39.37, 19.03),
+            (26.25, 19.03),
+            (39.37, 26.25),
+            (1.0, 20.0),
+            (20.0, 1.0),
+            (0.01, 10.0),
+            (10.0, 0.01),
+            (1234.56, 789.01),
+            (5.0, 5.0),
+        ];
+        for size in [64u32, 256, 512, 2048, 4096] {
+            for (view_w, view_h) in aspects {
+                for dimensions in [true, false] {
+                    let labels = test_labels(view_w, view_h, "SECTION AT 4 FT");
+                    let lay = layout(view_w, view_h, size, dimensions, &labels);
+                    let ctx = format!("size {size} {view_w}x{view_h} dims {dimensions}");
+                    assert!(
+                        !lay.title.overlaps_interior(&lay.object),
+                        "title overlays object: {ctx}"
+                    );
+                    assert!(
+                        lay.title.far_y() <= lay.object.y,
+                        "title band above object: {ctx}"
+                    );
+                    // Object and title stay on the canvas.
+                    for rect in [lay.object, lay.title] {
+                        assert!(rect.x >= 0.0 && rect.y >= 0.0, "{ctx}");
+                        assert!(rect.right() <= lay.width as f64 + 0.5, "{ctx}");
+                        assert!(rect.far_y() <= lay.height as f64 + 0.5, "{ctx}");
+                    }
+                    if dimensions {
+                        let width = lay.width_dim.unwrap();
+                        let height = lay.height_dim.unwrap();
+                        let scale = lay.scale_band.unwrap();
+                        for (name, band) in [("width", width), ("height", height), ("scale", scale)]
+                        {
+                            assert!(
+                                !band.overlaps_interior(&lay.object),
+                                "{name} band overlays object: {ctx}"
+                            );
+                            assert!(band.x >= 0.0 && band.y >= 0.0, "{name} off canvas: {ctx}");
+                            assert!(
+                                band.right() <= lay.width as f64 + 0.5,
+                                "{name} off canvas right: {ctx}"
+                            );
+                            assert!(
+                                band.far_y() <= lay.height as f64 + 0.5,
+                                "{name} off canvas bottom: {ctx}"
+                            );
+                        }
+                        // Bands are where the drawing convention puts
+                        // them: height beside, width below, scale
+                        // under the width dimension.
+                        assert!(height.right() < lay.object.x, "height beside: {ctx}");
+                        assert!(width.y > lay.object.far_y(), "width below: {ctx}");
+                        assert!(scale.y >= width.far_y(), "scale under width: {ctx}");
+                    } else {
+                        assert!(lay.width_dim.is_none());
+                        assert!(lay.height_dim.is_none());
+                        assert!(lay.scale_band.is_none());
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn dxf_annotation_bands_never_overlay_object() {
+        // All six views + section of the house extents, plus extreme
+        // aspects and long dimension labels.
+        let extents = [39.37, 26.25, 19.03];
+        let mut cases: Vec<(f64, f64, &str)> = ViewKind::SIX
+            .iter()
+            .chain([ViewKind::Section].iter())
+            .map(|kind| {
+                let (ua, _, va, _, _, _) = kind.axes();
+                (extents[ua], extents[va], kind.title())
+            })
+            .collect();
+        cases.extend([
+            (1.0, 20.0, "LEFT"),
+            (20.0, 1.0, "FRONT"),
+            (0.01, 10.0, "LEFT"),
+            (10.0, 0.01, "FRONT"),
+            (1234.56, 789.01, "SECTION AT 400 FT"),
+        ]);
+        for (view_w, view_h, title) in cases {
+            for dimensions in [true, false] {
+                let mut labels = test_labels(view_w, view_h, title);
+                labels.width = labels.width.to_lowercase();
+                labels.height = labels.height.to_lowercase();
+                labels.scale = labels.scale.to_lowercase();
+                let plan = dxf_layout(view_w, view_h, dimensions, &labels);
+                let ctx = format!("{title} {view_w}x{view_h} dims {dimensions}");
+                assert!(
+                    !plan.title.overlaps_interior(&plan.object),
+                    "title overlays object: {ctx}"
+                );
+                assert!(plan.title.y > plan.object.far_y(), "title above: {ctx}");
+                if dimensions {
+                    let width = plan.width_dim.unwrap();
+                    let height = plan.height_dim.unwrap();
+                    let scale = plan.scale_band.unwrap();
+                    for (name, band) in [("width", width), ("height", height), ("scale", scale)] {
+                        assert!(
+                            !band.overlaps_interior(&plan.object),
+                            "{name} band overlays object: {ctx}"
+                        );
+                        // Drawing extents contain every band.
+                        assert!(band.x >= plan.ext_min[0], "{name} extents: {ctx}");
+                        assert!(band.y >= plan.ext_min[1], "{name} extents: {ctx}");
+                        assert!(band.right() <= plan.ext_max[0], "{name} extents: {ctx}");
+                        assert!(band.far_y() <= plan.ext_max[1], "{name} extents: {ctx}");
+                    }
+                    assert!(height.right() < plan.object.x, "height beside: {ctx}");
+                    assert!(width.far_y() < plan.object.y, "width below: {ctx}");
+                    assert!(scale.far_y() <= width.y, "scale under width: {ctx}");
+                }
+            }
+        }
     }
 
     #[test]

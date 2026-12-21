@@ -19,7 +19,14 @@ Keep scale (label only) — DXF measures 12 × 8 × 5.8, units = meters:
 
     PlyForge test-house-mesh-meters.ply -u m
 
-Convert scale — DXF measures 39.37 × 26.25 × 19.03 ft, units = feet:
+Declared units — the house files declare `units: meters` in their
+headers, so no `-u` is needed; output is unchanged (meters) and
+PlyForge prints `Units: meters (declared in file) — output unchanged.`:
+
+    PlyForge test-house-mesh-meters.ply
+
+Convert scale — DXF measures 39.37 × 26.25 × 19.03 ft, units = feet
+(an explicit `-u` overrides the file's declaration):
 
     PlyForge test-house-mesh-meters.ply -u m:ft
 
@@ -37,10 +44,11 @@ Reduce test — roughly half the points/faces kept:
 
 ## Views tests
 
-Six views + section, dimensions in feet. Expect overall about
-39.5 ft wide × 26.4 ft deep × 19.1 ft high (the colored marker
-panels protrude 0.02 m past the walls, so the aligned bounding box
-is slightly larger than the 12.0 × 8.0 × 5.8 m structure). The section at 4 ft
+Six views + section, dimensions in feet. Expect overall exactly
+39.37 ft wide × 26.25 ft deep × 19.03 ft high (12.0 × 8.0 × 5.8 m;
+the colored marker panels sit flush in the wall planes, so they do
+not enlarge the bounding box). Title, dimension lines, and scale
+bar sit in margin bands around the house, never over it. The section at 4 ft
 should show the interior partitions and door gaps as a floor plan;
 the top view should show the roof and chimney (roof plan):
 
@@ -61,11 +69,12 @@ page, one color per face so front/back/left/right are identifiable:
 
     PlyForge views test-rotated-box-meters.ply -u m
 
-## Help / error tests (v0.3.0)
+## Help / error tests
 
     PlyForge -?
     PlyForge views -?
-    PlyForge test-house-mesh-meters.ply            (missing --units error)
+    PlyForge test-house-mesh-meters.ply            (declared units: meters, output unchanged)
+    PlyForge some-undeclared.ply                   (missing --units error; every file here declares units)
     PlyForge test-house-mesh-meters.ply --unit m   (did-you-mean --units)
     PlyForge test-house-mesh-meters.ply -u furlongs (invalid unit error)
 

@@ -67,6 +67,27 @@ jobs:
             grep -n '@media' "$css"
           done
 
+      # v0.4.0 frontend contracts: section help is click/tap only
+      # (no hover-open handlers), and progress/output lives in an
+      # overlay with a persistent Output button + Clear control.
+      - name: Check click-only help + output overlay markers
+        run: |
+          for js in gui/app.js web/app.js; do
+            if grep -q 'mouseenter' "$js"; then
+              echo "FAIL: $js still has a mouseenter (hover) handler"
+              exit 1
+            fi
+          done
+          for html in gui/index.html web/index.html; do
+            for marker in output-overlay output-button output-clear; do
+              if ! grep -q "$marker" "$html"; then
+                echo "FAIL: $html missing $marker"
+                exit 1
+              fi
+            done
+          done
+          echo "click-only help + output overlay markers present"
+
       - name: CLI smoke test (help, exit codes, units gate, convert, views)
         run: |
           cargo build --release -p plyforge-cli
@@ -137,7 +158,13 @@ jobs:
           # Known-size test files: rotated box must auto-align to
           # exactly 10 x 6 x 4 m; house mesh views + section in feet.
           ./target/release/plyforge views examples/test-files/test-rotated-box-meters.ply -u m --size 256 -o /tmp/smoke/box | grep -q "10 m wide x 6 m deep x 4 m high"
-          ./target/release/plyforge views examples/test-files/test-house-mesh-meters.ply -u m:ft --section 4 --size 256 -o /tmp/smoke/house | grep -q "39.5 ft wide"
+          ./target/release/plyforge views examples/test-files/test-house-mesh-meters.ply -u m:ft --section 4 --size 256 -o /tmp/smoke/house | grep -q "39.37 ft wide x 26.25 ft deep x 19.03 ft high"
           test -f /tmp/smoke/house/test-house-mesh-meters_section.dxf
           ./target/release/plyforge examples/test-files/test-cube-10ft.ply -u ft:m -o /tmp/smoke/cube.dxf
           grep -q "POINT\|POLYLINE" /tmp/smoke/cube.dxf
+          # Declared units (v0.4.0): test files declare units in PLY
+          # header comments, so no -u is needed; output stays same
+          # and the CLI says so. Explicit -u still overrides (above).
+          expect 0 'declared in file.*output unchanged' $PF examples/test-files/test-house-mesh-meters.ply -o /tmp/smoke/house-declared.dxf
+          test -f /tmp/smoke/house-declared.dxf
+          expect 0 'declared in file' $PF views examples/test-files/test-rotated-box-meters.ply --size 256 -o /tmp/smoke/box-declared

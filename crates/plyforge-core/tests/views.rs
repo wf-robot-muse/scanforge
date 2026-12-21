@@ -240,3 +240,150 @@ fn output_is_deterministic() {
     assert!(text.contains("box_front.png"));
     assert!(text.contains("box_section.dxf"));
 }
+
+/// Parse DXF entities as `(type, layer, group-code map)` for
+/// structural assertions on annotation placement.
+type DxfEntity = (String, String, Vec<(i32, String)>);
+
+fn dxf_entities(dxf: &str) -> Vec<DxfEntity> {
+    let lines: Vec<&str> = dxf.lines().collect();
+    let mut entities = Vec::new();
+    let mut current: Option<(String, Vec<(i32, String)>)> = None;
+    let mut i = 0;
+    while i + 1 < lines.len() {
+        let code: i32 = lines[i].trim().parse().unwrap_or(-1);
+        let value = lines[i + 1].trim().to_string();
+        if code == 0 {
+            if let Some((kind, pairs)) = current.take() {
+                let layer = pairs
+                    .iter()
+                    .find(|(c, _)| *c == 8)
+                    .map(|(_, v)| v.clone())
+                    .unwrap_or_default();
+                entities.push((kind, layer, pairs));
+            }
+            current = Some((value, Vec::new()));
+        } else if let Some((_, pairs)) = &mut current {
+            pairs.push((code, value));
+        }
+        i += 2;
+    }
+    entities
+}
+
+fn group(pairs: &[(i32, String)], code: i32) -> Option<&str> {
+    pairs
+        .iter()
+        .find(|(c, _)| *c == code)
+        .map(|(_, v)| v.as_str())
+}
+
+#[test]
+fn dxf_annotations_never_overlay_object_all_views() {
+    // Six views + section of a 10x6x4 box; every DIMENSIONS/TEXT
+    // entity's geometry must lie outside the object rectangle
+    // [0, view_w] x [0, view_h] for that view.
+    let ply = box_ply(10.0, 6.0, 4.0, 0.0);
+    let mut opts = options("m");
+    opts.size = 512;
+    opts.section = Some(2.0);
+    let (outputs, _) = generate_views_bytes(&ply, "box.ply", "box", &opts, &mut NullSink).unwrap();
+    assert_eq!(outputs.len(), 7);
+    let object_size = |kind: ViewKind| match kind {
+        ViewKind::Front | ViewKind::Back => (10.0, 4.0),
+        ViewKind::Left | ViewKind::Right => (6.0, 4.0),
+        ViewKind::Top | ViewKind::Bottom | ViewKind::Section => (10.0, 6.0),
+    };
+    for output in &outputs {
+        let (view_w, view_h) = object_size(output.kind);
+        let dxf = String::from_utf8(output.dxf.clone().unwrap()).unwrap();
+        let mut annotation_entities = 0;
+        for (kind, layer, pairs) in dxf_entities(&dxf) {
+            if layer != "DIMENSIONS" && layer != "TEXT" {
+                continue;
+            }
+            annotation_entities += 1;
+            // Entity bounding box. TEXT width is estimated at
+            // 0.75 x height per character (the layout's own margin
+            // estimate); alignment group 72: 0 left, 1 center.
+            let (x, y) = (
+                group(&pairs, 10).unwrap().parse::<f64>().unwrap(),
+                group(&pairs, 20).unwrap().parse::<f64>().unwrap(),
+            );
+            let (min_x, min_y, max_x, max_y) = if kind == "LINE" {
+                let (x2, y2) = (
+                    group(&pairs, 11).unwrap().parse::<f64>().unwrap(),
+                    group(&pairs, 21).unwrap().parse::<f64>().unwrap(),
+                );
+                (x.min(x2), y.min(y2), x.max(x2), y.max(y2))
+            } else if kind == "TEXT" {
+                let height = group(&pairs, 40).unwrap().parse::<f64>().unwrap();
+                let text = group(&pairs, 1).unwrap();
+                let width = text.chars().count() as f64 * 0.75 * height;
+                if group(&pairs, 72) == Some("1") {
+                    (
+                        x - width / 2.0,
+                        y - height / 2.0,
+                        x + width / 2.0,
+                        y + height / 2.0,
+                    )
+                } else {
+                    (x, y, x + width, y + height)
+                }
+            } else {
+                panic!("unexpected annotation entity {kind} on {layer}");
+            };
+            let overlaps = min_x < view_w && max_x > 0.0 && min_y < view_h && max_y > 0.0;
+            assert!(
+                !overlaps,
+                "{} {kind} on {layer} at ({min_x},{min_y})-({max_x},{max_y}) \
+                 overlays object [0,{view_w}]x[0,{view_h}]",
+                output.stem
+            );
+        }
+        assert!(
+            annotation_entities >= 14,
+            "{} has title + dimensions + scale bar, got {annotation_entities}",
+            output.stem
+        );
+    }
+}
+
+#[test]
+fn house_test_files_measure_exactly() {
+    // The shipped known-size house files: markers flush in the wall
+    // planes, so aligned dimensions are exactly 12.0 x 8.0 x 5.8 m
+    // = 39.37 x 26.25 x 19.03 ft.
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/test-files");
+    for (file, views) in [
+        ("test-house-mesh-meters.ply", ViewKind::SIX.to_vec()),
+        ("test-house-points-meters.ply", vec![ViewKind::Front]),
+    ] {
+        let bytes = std::fs::read(dir.join(file)).unwrap();
+        let info = plyforge_core::inspect_bytes(&bytes, file).unwrap();
+        assert_eq!(
+            info.declared_units,
+            Some(plyforge_core::Unit::Meter),
+            "{file} declares meters"
+        );
+        let mut opts = options("m:ft");
+        opts.size = 256;
+        opts.views = views;
+        opts.section = Some(4.0);
+        let (outputs, summary) =
+            generate_views_bytes(&bytes, file, "house", &opts, &mut NullSink).unwrap();
+        let expected = [39.37007874015748, 26.246719160104987, 19.028871391076115];
+        for (got, want) in summary.dimensions.iter().zip(expected) {
+            assert!((got - want).abs() < 0.01, "{file}: {got} != {want}");
+        }
+        assert_eq!(
+            summary.dimensions_line(opts.units),
+            "39.37 ft wide x 26.25 ft deep x 19.03 ft high",
+            "{file}"
+        );
+        // Dimension labels carry the exact values too.
+        let front_dxf = String::from_utf8(outputs[0].dxf.clone().unwrap()).unwrap();
+        assert!(front_dxf.contains("39.37 ft"), "{file} front width label");
+        assert!(front_dxf.contains("19.03 ft"), "{file} front height label");
+    }
+}

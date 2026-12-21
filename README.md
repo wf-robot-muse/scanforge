@@ -1,14 +1,17 @@
+<img src="assets/logo-1024.png" alt="PlyForge logo" width="72" align="left">
+
 # PlyForge
 
 **Convert PLY files — mesh or point cloud — to AutoCAD-compatible DXF,
 and generate the six principal orthogonal views (front / back / left /
 right / top / bottom) as PNG renders + DXF linework.**
+
+<br clear="left">
+
 One dual-mode file per platform — open it for the GUI, run it with
 arguments for the CLI — plus a web version, all sharing one Rust engine. Large-file conversion streams with bounded
 memory, interrupted conversions resume automatically, and every failure
 explains why it happened and what to do about it.
-
-![PlyForge logo](assets/logo-1024.png)
 
 - **Web version:** https://wf-robot-muse.github.io/plyforge/ — files convert
   locally in your browser; nothing is uploaded.
@@ -75,7 +78,7 @@ the window, run it with arguments for the command line.
   logo icon; it needs FUSE, or run it with
   `--appimage-extract-and-run`. It requires a glibc at least as new
   as the build machine's (Ubuntu 22.04-era or newer is fine).
-- **macOS:** `PlyForge_0.3.0_aarch64.dmg` (Apple Silicon) containing
+- **macOS:** `PlyForge_0.4.0_aarch64.dmg` (Apple Silicon) containing
   `PlyForge.app` — drag to Applications, double-click for the GUI.
   macOS GUI apps must be `.app` bundles, so there is no single-file
   executable; the CLI is the executable inside the bundle:
@@ -105,20 +108,25 @@ honors the same adaptive layout.
 1. **Drop `.ply` files** onto the window (or click to choose). Each
    file shows what was detected: mesh or point cloud, counts, format,
    colors. A file that cannot be read says why, right in the list.
-2. **Declare the units** (required — see [Units](#units-the-part-ply-leaves-out)).
-   The action button stays disabled until you do.
+2. **Declare the units** (see [Units](#units-the-part-ply-leaves-out)).
+   If the file declares its units in PLY header comments, they are
+   shown in the file metadata and pre-filled, with output staying
+   "Same". Otherwise the action button stays disabled until you
+   declare them.
 3. Everything else lives under **More options**: mode, reduce, output
    folder, restart (desktop), and in Views mode the view chips,
    section-cut height, image size, and PNG / DXF / scale+dimensions
    toggles.
-4. **Convert / Generate Views.** The progress bar shows file *n* of
-   total, stage, percent, records processed, throughput, ETA, and
-   output size. Cancel keeps the checkpoint; converting again resumes.
-5. Results list each file's outcome, with a thumbnail grid after
-   views generation so alignment can be eyeballed immediately.
+4. **Convert / Generate Views.** Progress and output open in an
+   overlay over the app: progress bar (file *n* of total, stage,
+   percent, records, throughput, ETA, output size), output log, and
+   results with a thumbnail grid after views generation. Closing the
+   overlay does not cancel the job — the **Output** button reopens it
+   anytime — and **Clear** wipes the log and resets progress. Cancel
+   keeps the checkpoint; converting again resumes.
 
 No explanatory paragraphs clutter the main screen: every section label
-has an **ⓘ** — hover or click/tap it for that section's explanation
+has an **ⓘ** — click or tap it (never hover) for that section's explanation
 modal — and the **?** / Help button opens one closable modal with
 *all* help topics (tasks, every option, the complete CLI switch list
 with examples, version/license). That help content is a single source
@@ -140,7 +148,7 @@ accepts `--name value` or `--name=value`.
 | `-f, --format <format>` | Output format. Conversion writes `dxf` (default and currently only choice); the switch exists so future formats don't break scripts. |
 | `-m, --mode <auto\|mesh\|point>` | Geometry kind. `auto` (default) detects from the file. Forcing the wrong mode is an error, not a silent conversion. |
 | `-r, --reduce <percent%\|count>` | Reduce detail: `-r 25%` keeps a quarter; `-r 500000` targets ~500k faces/points. |
-| `-u, --units <unit\|source:target>` | Declared units. **Required.** See below. |
+| `-u, --units <unit\|source:target>` | Declared units. Required unless the file declares units in its PLY header comments (then output stays the same and the CLI says so). See below. |
 | `--restart` | Discard any checkpoint and convert from scratch. |
 | `-q, --quiet` | Suppress progress bar and summaries. Errors still print. |
 | `-h, -?, --help` | Full help with examples (same content as the GUI help modal). |
@@ -198,7 +206,7 @@ automatically.
 
 | Switch | Meaning |
 |---|---|
-| `-u, --units <unit\|source:target>` | Declared units. **Required**, same rules as conversion: `-u m` labels dimensions meters; `-u m:ft` scales to feet first. |
+| `-u, --units <unit\|source:target>` | Declared units, same rules as conversion: `-u m` labels dimensions meters; `-u m:ft` scales to feet first. May be omitted when the file declares its units. |
 | `-o, --output <folder>` | Output folder (created if missing). Default: beside each input. |
 | `--views <front,back,left,right,top,bottom>` | Which views to generate. Default: all six. |
 | `-f, --format <png,dxf>` | `png`, `dxf`, or `png,dxf` (default both). |
@@ -243,8 +251,10 @@ What each output is:
 
 - **PNG** — orthographic shaded render (z-buffered; vertex/face colors
   when the PLY carries them, slate/orange flat shading by face angle
-  otherwise; point clouds as depth-shaded splats), with title, dimension
-  lines, and a round-number scale bar drawn on.
+  otherwise; point clouds as depth-shaded splats). Title, dimension
+  lines, and the round-number scale bar sit in reserved margin bands
+  around the drawing — annotations never overlay the object. The DXF
+  annotations follow the same rule.
 - **DXF** — true-scale vector linework in target units (`INSUNITS` set),
   on `GEOMETRY` / `DIMENSIONS` / `TEXT` layers so annotations toggle in
   AutoCAD. Meshes draw *visible edges* (boundary, silhouette, and crease
@@ -266,11 +276,19 @@ checkpoint/resume for views; re-running regenerates the set.
 
 ## Units: the part PLY leaves out
 
-**PLY files carry no unit information.** A coordinate of `1.0` might be a
-meter, a foot, or a millimeter, and nothing in the file says which. Guessing
-wrong produces a drawing at the wrong size with no warning — the worst kind
-of error in CAD work. So PlyForge refuses to convert until you declare the
-units, in every front-end. Two forms:
+**PLY has no standard unit field.** A coordinate of `1.0` might be a
+meter, a foot, or a millimeter. Guessing wrong produces a drawing at
+the wrong size with no warning — the worst kind of error in CAD work.
+So PlyForge never guesses from coordinate magnitude. One exception:
+some exporters declare units in PLY header comments (e.g.
+`comment units: meters`). PlyForge reads that declaration — the GUI
+shows it in the file metadata and pre-fills the source dropdown with
+output staying "Same", and the CLI accepts a missing `-u`, keeps the
+output unit unchanged, and prints
+`Units: meters (declared in file) — output unchanged`. An explicit
+`-u` always overrides the declaration; ambiguous or conflicting
+declarations are ignored. With no declaration, you must declare the
+units yourself. Two forms:
 
 - **`-u m`** — "the PLY coordinates are meters." Coordinates are copied
   **unchanged** and the DXF header declares meters (AutoCAD `INSUNITS`).
@@ -288,8 +306,9 @@ Supported units: `mm`, `cm`, `m`, `km`, `in`, `ft`, `yd`, `mi` — full names
 work too (`-u meters`, `-u feet`, `-u meters:feet`). Feet and miles use the
 exact international definitions (1 ft = 0.3048 m, 1 mi = 1609.344 m).
 
-In the GUI/web version the same choice is two dropdowns: source (required)
-→ target (default "same" = label only).
+In the GUI/web version the same choice is two dropdowns: source
+(pre-filled when the file declares units) → target (default "same" =
+label only).
 
 ## Reduction (`--reduce`)
 

@@ -465,10 +465,8 @@ footer {
   inset: 0;
   background: rgba(17, 24, 39, 0.55);
 }
-/* Hover-opened (unpinned): dim only, clicks pass through; moving the
-   pointer away from the info button and panel closes it. Pinned: the
-   scrim takes clicks, and clicking it closes. */
-.help-modal:not(.pinned) .help-scrim { pointer-events: none; }
+/* Click/tap-opened only: the scrim takes clicks, and clicking it
+   closes the modal (as do Esc, the x, and the bottom Close button). */
 .help-panel {
   position: absolute;
   left: 50%;
@@ -561,3 +559,161 @@ footer {
   cursor: pointer;
 }
 #help-close:hover { background: var(--orange-dark); }
+
+/* --- Output button + progress/output overlay --------------------------- */
+/* Persistent Output button (main view, side rail, and top bar share the
+   .output-open-btn class; #output-button is the always-visible main one).
+   The indicator dot + state text show idle / running / done / error. */
+#output-button {
+  width: 100%;
+  padding: 0.7rem 1rem;
+  font-weight: 700;
+  overflow-wrap: anywhere;
+}
+.output-open-btn {
+  border-radius: 0.625rem;
+  border: 1px solid var(--border);
+  background: var(--surface-2);
+  color: var(--text);
+  cursor: pointer;
+}
+.output-open-btn:hover { border-color: var(--orange); }
+.rail-item.output-open-btn {
+  background: none;
+  border-color: transparent;
+  color: #d1d5db;
+}
+.rail-item.output-open-btn:hover { border-color: var(--orange); color: #fff; }
+.top-output { padding: 0.45rem 0.8rem; font-weight: 700; }
+.output-indicator {
+  display: inline-block;
+  width: 0.55rem;
+  height: 0.55rem;
+  margin-left: 0.35rem;
+  border-radius: 50%;
+  border: 1px solid var(--muted);
+  vertical-align: baseline;
+}
+.output-open-btn[data-state="running"] .output-indicator {
+  background: var(--orange);
+  border-color: var(--orange);
+  animation: output-pulse 1s ease-in-out infinite alternate;
+}
+.output-open-btn[data-state="done"] .output-indicator {
+  background: var(--ok);
+  border-color: var(--ok);
+}
+.output-open-btn[data-state="error"] .output-indicator {
+  background: var(--err);
+  border-color: var(--err);
+}
+.output-state-text { color: var(--muted); font-weight: 600; }
+.output-state-text:not(:empty) { margin-left: 0.45rem; }
+@keyframes output-pulse { from { opacity: 0.35; } to { opacity: 1; } }
+@media (prefers-reduced-motion: reduce) {
+  .output-open-btn[data-state="running"] .output-indicator { animation: none; }
+}
+/* Overlay over the app: progress bar + output log + results/thumbnails/
+   errors live here, never appended at the bottom of the main view.
+   Closing it does not cancel the job; state stays intact for reopening. */
+.output-overlay { position: fixed; inset: 0; z-index: 40; }
+.output-scrim {
+  position: absolute;
+  inset: 0;
+  background: rgba(17, 24, 39, 0.55);
+}
+.output-panel {
+  position: absolute;
+  left: 50%;
+  top: 50%;
+  transform: translate(-50%, -50%);
+  width: min(48rem, calc(100vw - 2rem));
+  max-height: calc(100dvh - 2rem);
+  display: flex;
+  flex-direction: column;
+  background: var(--surface);
+  color: var(--text);
+  border: 1px solid var(--border);
+  border-radius: 1rem;
+  box-shadow: 0 1.25rem 3rem rgba(0, 0, 0, 0.35);
+  min-width: 0;
+}
+.output-head {
+  flex: none;
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 0.6rem;
+  padding: 0.9rem 1.25rem;
+  border-bottom: 1px solid var(--border);
+}
+.output-head h2 {
+  flex: 1 1 auto;
+  min-width: 0;
+  margin: 0;
+  font-size: 1.2rem;
+  overflow-wrap: anywhere;
+}
+#output-status { color: var(--muted); font-size: 0.9rem; font-weight: 600; }
+#output-clear {
+  border-radius: 0.625rem;
+  border: 1px solid var(--border);
+  background: var(--surface-2);
+  color: var(--text);
+  padding: 0.45rem 0.9rem;
+  font-weight: 600;
+  cursor: pointer;
+}
+#output-clear:hover { border-color: var(--orange); }
+#output-x {
+  flex: none;
+  width: 2.25rem;
+  height: 2.25rem;
+  border-radius: 50%;
+  border: 1px solid var(--border);
+  background: var(--surface-2);
+  color: var(--text);
+  font-size: 1.2rem;
+  line-height: 1;
+  cursor: pointer;
+}
+#output-x:hover { border-color: var(--orange); color: var(--orange); }
+.output-body {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  overflow-x: hidden;
+  padding: 1rem 1.25rem;
+  min-width: 0;
+}
+.output-log { margin-top: 0.9rem; font-size: 0.9rem; }
+.output-log:empty::before {
+  content: "No output yet.";
+  color: var(--muted);
+}
+.output-log .log-line {
+  padding: 0.3rem 0;
+  border-top: 1px solid var(--border);
+  overflow-wrap: anywhere;
+  min-width: 0;
+}
+.output-log .log-line:first-child { border-top: none; }
+.output-log .log-line.fail { color: var(--err); }
+.output-log .log-line.ok { color: var(--ok); }
+.output-body #results { margin-top: 0.9rem; }
+.output-foot {
+  flex: none;
+  padding: 0.75rem 1.25rem;
+  border-top: 1px solid var(--border);
+  text-align: right;
+}
+#output-close {
+  border-radius: 0.625rem;
+  border: 1px solid var(--orange);
+  background: var(--orange);
+  color: #fff;
+  padding: 0.55rem 1.4rem;
+  font-weight: 700;
+  cursor: pointer;
+}
+#output-close:hover { background: var(--orange-dark); }
