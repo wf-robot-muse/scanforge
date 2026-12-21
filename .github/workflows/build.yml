@@ -60,8 +60,11 @@ jobs:
       - name: Install Linux system dependencies
         if: runner.os == 'Linux'
         run: |
-          sudo apt-get update
-          sudo apt-get install -y \
+          # apt mirrors occasionally fail transiently (v0.4.0 tag run
+          # died here while the identical main run passed); retry the
+          # update+install pair instead of failing the release.
+          for attempt in 1 2 3; do
+            if sudo apt-get update && sudo apt-get install -y \
             libwebkit2gtk-4.1-dev \
             build-essential \
             curl \
@@ -70,7 +73,16 @@ jobs:
             libxdo-dev \
             libssl-dev \
             libayatana-appindicator3-dev \
-            librsvg2-dev
+            librsvg2-dev; then
+              break
+            fi
+            if [ "$attempt" = 3 ]; then
+              echo "apt-get failed after 3 attempts"
+              exit 1
+            fi
+            echo "apt attempt $attempt failed; retrying in 15s"
+            sleep 15
+          done
 
       - name: Set up Node
         uses: actions/setup-node@v4
@@ -432,5 +444,15 @@ jobs:
               view markers are in `examples/test-files/` in the repo;
               see its README for check commands.
 
-            Units must be declared (PLY carries none): `-u m` labels,
-            `-u m:ft` scales. See the README for the full guide.
+            New in v0.4.0: units declared in a PLY header comment
+            (e.g. `units: meters`) are detected — the GUI pre-fills
+            them and the CLI no longer needs `-u` for such files
+            (output unit unchanged, and it says so). View
+            annotations (title, dimensions, scale bar) now sit in
+            margin bands and never overlay the object. Progress and
+            output open in an overlay you can close and reopen, with
+            a Clear button. Section help opens on click/tap only.
+
+            Units: `-u m` labels, `-u m:ft` scales; files that
+            declare units in header comments need no `-u`. See the
+            README for the full guide.
