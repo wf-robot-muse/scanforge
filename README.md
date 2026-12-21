@@ -65,10 +65,16 @@ filling the view. (History, plainly: early versions wrote a minimal
 skeleton that AutoCAD 2027 opened as a black screen; 0.4.1 completed
 the skeleton but its 34-variable header still opened black for mesh and
 view DXFs, while identical entities in a reference library's skeleton
-opened. 0.4.2 aligns the skeleton with that reference template
-comprehensively, and CI audits generated DXFs with the ezdxf reference
-library — zero errors, zero repairs — on every push. Final proof is
-opening the retest files in AutoCAD itself; that retest is pending.)
+opened. 0.4.2 aligned the skeleton with that reference template
+comprehensively, but mesh/view DXFs still opened black; diffing
+against the working reference files isolated three entity-level
+defects — polyface vertices owned by model space instead of their
+polyline, an extra subclass marker on face records, and the views
+LAYER table missing layer 0 (plus a missing second TEXT subclass
+marker) — all fixed in 0.4.3. CI audits generated DXFs with the
+ezdxf reference library — zero errors, zero repairs — on every
+push. Final proof is opening the retest files in AutoCAD itself;
+that retest is pending.)
 
 ## Install
 
@@ -92,7 +98,7 @@ the window, run it with arguments for the command line.
   logo icon; it needs FUSE, or run it with
   `--appimage-extract-and-run`. It requires a glibc at least as new
   as the build machine's (Ubuntu 22.04-era or newer is fine).
-- **macOS:** `PlyForge_0.4.2_aarch64.dmg` (Apple Silicon) containing
+- **macOS:** `PlyForge_0.4.3_aarch64.dmg` (Apple Silicon) containing
   `PlyForge.app` — drag to Applications, double-click for the GUI.
   macOS GUI apps must be `.app` bundles, so there is no single-file
   executable; the CLI is the executable inside the bundle:

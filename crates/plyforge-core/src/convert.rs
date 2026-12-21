@@ -845,11 +845,13 @@ fn json_get_f64(text: &str, key: &str) -> Option<f64> {
 /// exact match so two different conversions never mix.
 fn options_fingerprint(options: &ConvertOptions) -> String {
     format!(
-        // dxf=3: reference-aligned AC1024 skeleton writer (v0.4.2). A
-        // partial file from an older skeleton writer must never be
-        // resumed onto (placeholder offsets differ), so the
-        // fingerprint change forces a clean restart instead.
-        "mode={};units={}:{};reduce={};dxf=3",
+        // dxf=4: entity-level writer fixes (v0.4.3) — polyface VERTEX
+        // records owned by their POLYLINE, face-record subclass
+        // corrected, layer 0 always declared. A partial file from an
+        // older writer must never be resumed onto (its entities carry
+        // the defects AutoCAD 2027 rejected), so the fingerprint
+        // change forces a clean restart instead.
+        "mode={};units={}:{};reduce={};dxf=4",
         options.mode.name(),
         options.units.source.symbol(),
         options.units.target.symbol(),

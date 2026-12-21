@@ -14,9 +14,12 @@
 //!   standard skeleton records in [`crate::dxf_skeleton`].
 //! * `ENTITIES`: `POINT` entities for point clouds; `POLYLINE` polyface
 //!   meshes for meshes; `LINE`/`TEXT`/`POINT` for views. Every entity
-//!   carries a unique handle (group 5), its owner (330, the
-//!   `*Model_Space` block record), subclass markers (100), layer, and
-//!   true color (420) where the source had color.
+//!   carries a unique handle (group 5), its owner (330: the
+//!   `*Model_Space` block record, except polyface `VERTEX`/`SEQEND`
+//!   records, which AutoCAD requires to be owned by their `POLYLINE`),
+//!   subclass markers (100), layer, and true color (420) where the
+//!   source had color. Layer `0` is always declared in the LAYER
+//!   table, even when entities use named layers — AutoCAD requires it.
 //! * `OBJECTS`: root dictionary, layouts, materials, and the other
 //!   standard objects, then `EOF`.
 //!
@@ -64,7 +67,8 @@ pub const MAX_POLYFACE_VERTICES: usize = 30_000;
 pub const LAYER: &str = "0";
 
 /// Handle of the `*Model_Space` BLOCK_RECORD: the owner (330) of every
-/// entity in ENTITIES. Fixed by the skeleton records.
+/// top-level entity in ENTITIES (polyface `VERTEX`/`SEQEND` records are
+/// owned by their `POLYLINE` instead). Fixed by the skeleton records.
 const MODEL_SPACE_HANDLE: &str = "17";
 
 /// First handle allocated to entities. Skeleton records use the low
@@ -289,6 +293,20 @@ fn render_skeleton(unit: Unit, layers: &[(&str, i32)]) -> Vec<u8> {
     // skeleton's low range and of entity handles at 0x100+), owner is
     // the LAYER table itself (handle 1), and each references the
     // standard plot-style (390) and material (347) objects.
+    //
+    // Layer "0" is always declared, first, even when the caller only
+    // asked for named layers (views: GEOMETRY/DIMENSIONS/TEXT):
+    // AutoCAD requires layer 0 in every drawing, and a LAYER table
+    // without it opened as a black screen in AutoCAD 2027 (Wade's
+    // diagnostics, 2026-12-21). The reference template declares it
+    // first, then Defpoints, then any named layers — but handle
+    // numbering here simply follows declaration order.
+    let mut effective_layers: Vec<(&str, i32)> = Vec::with_capacity(layers.len() + 1);
+    if !layers.iter().any(|(name, _)| *name == LAYER) {
+        effective_layers.push((LAYER, 7));
+    }
+    effective_layers.extend_from_slice(layers);
+    let layers = &effective_layers[..];
     let tables_before = dxf_skeleton::TABLES_BEFORE_LAYERS
         .replace("{{LAYER_COUNT}}", &(layers.len() + 1).to_string());
     out.extend_from_slice(tables_before.as_bytes());
@@ -419,7 +437,8 @@ fn true_color(rgb: [u8; 3]) -> u32 {
 }
 
 /// Common entity preamble: type, handle, owner, AcDbEntity subclass,
-/// layer, and true color when present.
+/// layer, and true color when present. Top-level entities are owned by
+/// the `*Model_Space` block record.
 fn entity_head<W: Write>(
     w: &mut W,
     state: &mut DxfState,
@@ -427,10 +446,26 @@ fn entity_head<W: Write>(
     layer: &str,
     color: Option<[u8; 3]>,
 ) -> std::io::Result<String> {
+    entity_head_owned(w, state, entity, layer, color, MODEL_SPACE_HANDLE)
+}
+
+/// Like [`entity_head`], with an explicit owner (330). Polyface
+/// `VERTEX` records must be owned by their `POLYLINE`'s handle, not by
+/// `*Model_Space` — AutoCAD 2027 opened meshes whose vertices were
+/// model-space-owned as a black screen (Wade's diagnostics,
+/// 2026-12-21; the reference writer owns them by the polyline).
+fn entity_head_owned<W: Write>(
+    w: &mut W,
+    state: &mut DxfState,
+    entity: &str,
+    layer: &str,
+    color: Option<[u8; 3]>,
+    owner: &str,
+) -> std::io::Result<String> {
     let handle = state.handle();
     pair(w, 0, entity)?;
     pair(w, 5, &handle)?;
-    pair(w, 330, MODEL_SPACE_HANDLE)?;
+    pair(w, 330, owner)?;
     pair(w, 100, "AcDbEntity")?;
     pair(w, 8, layer)?;
     if let Some(rgb) = color {
@@ -529,7 +564,6 @@ pub fn write_text<W: Write>(
         .map(|c| if c == '\n' || c == '\r' { ' ' } else { c })
         .collect();
     pair(w, 1, &clean)?;
-    pair(w, 7, "Standard")?;
     if align != TextAlign::Left {
         pair(
             w,
@@ -543,9 +577,14 @@ pub fn write_text<W: Write>(
         pair(w, 11, &format_coord(anchor[0]))?;
         pair(w, 21, &format_coord(anchor[1]))?;
         pair(w, 31, &format_coord(anchor[2]))?;
-        // DXF splits TEXT across two AcDbText subclass records; the
-        // vertical justification lives in the second one.
-        pair(w, 100, "AcDbText")?;
+    }
+    // DXF splits TEXT across two AcDbText subclass records; the second
+    // marker is always written (the reference writer emits it even for
+    // plain left-aligned text, with no group 7 style name — the
+    // Standard style is the default), and the vertical justification
+    // lives in the second record when the anchor is aligned.
+    pair(w, 100, "AcDbText")?;
+    if align != TextAlign::Left {
         pair(w, 73, "2")?; // vertical: middle
     }
     Ok(())
@@ -588,7 +627,7 @@ pub fn write_polyface<W: Write>(
     pair(w, 71, &vertices.len().to_string())?;
     pair(w, 72, &faces.len().to_string())?;
     for (xyz, color) in vertices {
-        entity_head(w, state, "VERTEX", LAYER, *color)?;
+        entity_head_owned(w, state, "VERTEX", LAYER, *color, &polyline_handle)?;
         pair(w, 100, "AcDbVertex")?;
         pair(w, 100, "AcDbPolyFaceMeshVertex")?;
         pair(w, 10, &format_coord(xyz[0]))?;
@@ -597,8 +636,11 @@ pub fn write_polyface<W: Write>(
         pair(w, 70, "192")?; // 128 (polyface) + 64 (mesh vertex)
     }
     for face in faces {
-        entity_head(w, state, "VERTEX", LAYER, face.color)?;
-        pair(w, 100, "AcDbVertex")?;
+        entity_head_owned(w, state, "VERTEX", LAYER, face.color, &polyline_handle)?;
+        // Face records carry AcDbFaceRecord only — no AcDbVertex marker
+        // (that extra marker was one of the entity-level defects
+        // AutoCAD 2027 rejected; coordinate vertices above keep
+        // AcDbVertex + AcDbPolyFaceMeshVertex).
         pair(w, 100, "AcDbFaceRecord")?;
         pair(w, 10, "0")?;
         pair(w, 20, "0")?;

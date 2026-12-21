@@ -704,3 +704,117 @@ fn point_dxf_has_complete_skeleton_and_framing() {
     let (dxf, _) = convert_bytes(ply.as_bytes(), "c.ply", &options("m"), &mut NullSink).unwrap();
     assert_complete_dxf_skeleton(&dxf_pairs(&dxf), [0.5, 0.0, 0.0], [99.5, 198.0, 297.0]);
 }
+
+/// Entity-level contract (v0.4.3): Wade's AutoCAD 2027 retest of the
+/// reference-aligned v0.4.2 skeleton still opened mesh/view DXFs
+/// black while points opened. Diffing against the working reference
+/// files isolated three entity defects, each asserted here so they
+/// cannot regress: polyface VERTEX/SEQEND records owned by their
+/// POLYLINE (not *Model_Space), face records carrying exactly
+/// [AcDbEntity, AcDbFaceRecord] (no extra AcDbVertex), coordinate
+/// vertices exactly [AcDbEntity, AcDbVertex, AcDbPolyFaceMeshVertex],
+/// and layer "0" declared in the LAYER table.
+#[test]
+fn mesh_dxf_vertex_ownership_and_subclasses_match_reference() {
+    let (dxf, _) = convert_bytes(
+        TETRA_ASCII.as_bytes(),
+        "tetra.ply",
+        &options("m"),
+        &mut NullSink,
+    )
+    .unwrap();
+    let pairs = dxf_pairs(&dxf);
+    // Records: (type, [(code, value), ...]).
+    let mut records: Vec<(String, Vec<(i32, String)>)> = Vec::new();
+    for (code, value) in &pairs {
+        if *code == 0 {
+            records.push((value.clone(), Vec::new()));
+        } else if let Some((_, fields)) = records.last_mut() {
+            fields.push((*code, value.clone()));
+        }
+    }
+    fn field(fields: &[(i32, String)], code: i32) -> Option<&str> {
+        fields
+            .iter()
+            .find(|(c, _)| *c == code)
+            .map(|(_, v)| v.as_str())
+    }
+    fn subclasses(fields: &[(i32, String)]) -> Vec<&str> {
+        fields
+            .iter()
+            .filter(|(c, _)| *c == 100)
+            .map(|(_, v)| v.as_str())
+            .collect()
+    }
+    // Layer "0" declared.
+    assert!(
+        records
+            .iter()
+            .any(|(kind, f)| kind == "LAYER" && field(f, 2) == Some("0")),
+        "layer 0 declared in LAYER table"
+    );
+    let polyline = records
+        .iter()
+        .find(|(kind, _)| kind == "POLYLINE")
+        .expect("POLYLINE present");
+    let polyline_handle = field(&polyline.1, 5).expect("POLYLINE handle");
+    let mut coord_vertices = 0;
+    let mut face_records = 0;
+    for (kind, fields) in &records {
+        match kind.as_str() {
+            "VERTEX" => {
+                assert_eq!(
+                    field(fields, 330),
+                    Some(polyline_handle),
+                    "VERTEX owner is the POLYLINE handle"
+                );
+                match field(fields, 70) {
+                    Some("192") => {
+                        coord_vertices += 1;
+                        assert_eq!(
+                            subclasses(fields),
+                            ["AcDbEntity", "AcDbVertex", "AcDbPolyFaceMeshVertex"],
+                            "coordinate vertex subclasses"
+                        );
+                    }
+                    Some("128") => {
+                        face_records += 1;
+                        assert_eq!(
+                            subclasses(fields),
+                            ["AcDbEntity", "AcDbFaceRecord"],
+                            "face record subclasses (no AcDbVertex)"
+                        );
+                    }
+                    other => panic!("unexpected VERTEX flags {other:?}"),
+                }
+            }
+            "SEQEND" => {
+                assert_eq!(
+                    field(fields, 330),
+                    Some(polyline_handle),
+                    "SEQEND owner is the POLYLINE handle"
+                );
+            }
+            _ => {}
+        }
+    }
+    assert!(
+        coord_vertices > 0 && face_records > 0,
+        "both vertex kinds present"
+    );
+}
+
+#[test]
+fn point_dxf_declares_layer_zero() {
+    let ply = points_ascii(10);
+    let (dxf, _) = convert_bytes(ply.as_bytes(), "c.ply", &options("m"), &mut NullSink).unwrap();
+    let pairs = dxf_pairs(&dxf);
+    assert!(
+        pairs.windows(2).any(|w| w[0] == (0, "LAYER".to_string()))
+            && pairs
+                .windows(6)
+                .any(|w| w[0] == (0, "LAYER".to_string())
+                    && w.iter().any(|(c, v)| *c == 2 && v == "0")),
+        "layer 0 declared in LAYER table"
+    );
+}

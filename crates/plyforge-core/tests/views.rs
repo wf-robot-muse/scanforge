@@ -499,3 +499,51 @@ fn view_dxf_has_complete_skeleton_and_framing() {
         }
     }
 }
+
+/// Entity-level contract (v0.4.3): the views DXF opened black in
+/// AutoCAD 2027 even with the reference-aligned skeleton because the
+/// LAYER table omitted layer "0" (only GEOMETRY/DIMENSIONS/TEXT were
+/// declared) and left-aligned TEXT lacked the second AcDbText
+/// subclass marker. Both are asserted here against the working
+/// reference file's structure.
+#[test]
+fn view_dxf_declares_layer_zero_and_text_subclasses() {
+    let ply = box_ply(10.0, 6.0, 4.0, 0.0);
+    let mut opts = options("m");
+    opts.size = 512;
+    let (outputs, _) = generate_views_bytes(&ply, "box.ply", "box", &opts, &mut NullSink).unwrap();
+    let dxf = String::from_utf8(outputs[0].dxf.clone().unwrap()).unwrap();
+    let entities = dxf_entities(&dxf);
+    // Layer "0" declared alongside the named view layers.
+    for layer in ["0", "GEOMETRY", "DIMENSIONS", "TEXT", "Defpoints"] {
+        assert!(
+            entities
+                .iter()
+                .any(|(kind, _, pairs)| kind == "LAYER" && group(pairs, 2) == Some(layer)),
+            "layer {layer} declared"
+        );
+    }
+    // Every TEXT (title is left-aligned, labels centered) carries
+    // exactly [AcDbEntity, AcDbText, AcDbText] and no group 7.
+    let texts: Vec<_> = entities
+        .iter()
+        .filter(|(kind, _, _)| kind == "TEXT")
+        .collect();
+    assert!(!texts.is_empty(), "TEXT entities present");
+    for (_, _, pairs) in texts {
+        let subclasses: Vec<&str> = pairs
+            .iter()
+            .filter(|(c, _)| *c == 100)
+            .map(|(_, v)| v.as_str())
+            .collect();
+        assert_eq!(
+            subclasses,
+            ["AcDbEntity", "AcDbText", "AcDbText"],
+            "TEXT subclass markers"
+        );
+        assert!(
+            group(pairs, 7).is_none(),
+            "TEXT carries no group 7 style name (reference form)"
+        );
+    }
+}

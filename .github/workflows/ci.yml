@@ -169,11 +169,15 @@ jobs:
           test -f /tmp/smoke/house-declared.dxf
           expect 0 'declared in file' $PF views examples/test-files/test-rotated-box-meters.ply --size 256 -o /tmp/smoke/box-declared
 
-      # DXF structure audit (v0.4.2): earlier skeletons opened as a
-      # black screen in AutoCAD 2027 while tolerant readers accepted
-      # them; identical entities in a reference skeleton opened.
-      # Audit generated DXFs with ezdxf; any error OR repair fix
-      # fails CI. Also assert $HANDSEED is the actual next handle.
+      # DXF structure audit (v0.4.2 skeleton, v0.4.3 entities):
+      # earlier writers opened as a black screen in AutoCAD 2027
+      # while tolerant readers accepted them; identical entities in
+      # a reference skeleton opened. Audit generated DXFs with
+      # ezdxf; any error OR repair fix fails CI. Also assert
+      # $HANDSEED is the actual next handle, layer 0 is declared,
+      # polyface vertices are owned by their POLYLINE with exact
+      # reference subclass markers, and TEXT carries both AcDbText
+      # markers (the v0.4.3 entity-level defects).
       - name: Audit DXF structure with ezdxf
         run: |
           pip install --quiet ezdxf
@@ -218,5 +222,36 @@ jobs:
               if height < ext_max[1] - ext_min[1] or height > 1000:
                   print("  FRAMING FAIL height", height, "extents", ext_min, ext_max)
                   failed = True
+              # Entity-level contract (v0.4.3).
+              if "0" not in doc.layers:
+                  print("  LAYER 0 MISSING")
+                  failed = True
+              for entity in doc.modelspace():
+                  if entity.dxftype() == "POLYLINE":
+                      for vertex in entity.vertices:
+                          if vertex.dxf.owner != entity.dxf.handle:
+                              print("  VERTEX OWNER FAIL", vertex.dxf.owner, entity.dxf.handle)
+                              failed = True
+              lines = text.splitlines()
+              pairs = [(lines[i].strip(), lines[i + 1].strip()) for i in range(0, len(lines) - 1, 2)]
+              record = None
+              for code, value in pairs + [("0", "EOF")]:
+                  if code == "0":
+                      if record and record[0] == "TEXT":
+                          subs = [v for c, v in record[1] if c == "100"]
+                          if subs != ["AcDbEntity", "AcDbText", "AcDbText"]:
+                              print("  TEXT SUBCLASS FAIL", subs)
+                              failed = True
+                      if record and record[0] == "VERTEX":
+                          subs = [v for c, v in record[1] if c == "100"]
+                          flags = dict(record[1]).get("70")
+                          want = (["AcDbEntity", "AcDbVertex", "AcDbPolyFaceMeshVertex"]
+                                  if flags == "192" else ["AcDbEntity", "AcDbFaceRecord"])
+                          if subs != want:
+                              print("  VERTEX SUBCLASS FAIL", flags, subs)
+                              failed = True
+                      record = (value, [])
+                  elif record is not None:
+                      record[1].append((code, value))
           sys.exit(1 if failed else 0)
           PYEOF
