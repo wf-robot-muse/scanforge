@@ -34,7 +34,7 @@ use std::io::{BufWriter, Cursor, Read, Seek, Write};
 use std::path::{Path, PathBuf};
 
 use crate::convert::{thousands, Mode, Progress, ProgressSink, Reduce, Stage};
-use crate::dxf::{self, TextAlign};
+use crate::dxf::{self, CountingWriter, TextAlign};
 use crate::error::{input_io_error, output_io_error, ErrorKind, PlyError, Result};
 use crate::image::{Canvas, Rgb};
 use crate::ply::{PlyReader, Source};
@@ -1830,9 +1830,12 @@ fn render_dxf(model: &Model, kind: ViewKind, options: &ViewsOptions) -> Result<V
     let labels = annotation_labels(model, kind, options, false);
     let plan = dxf_layout(view_w, view_h, options.dimensions, &labels);
 
-    let mut out: Vec<u8> = Vec::new();
-    let write = |out: &mut Vec<u8>| -> std::io::Result<()> {
-        dxf::write_header_with_layers(
+    // Complete DXF skeleton (same writer as conversion), framed on the
+    // layout extents — geometry plus annotation bands — so the view
+    // opens filling the AutoCAD viewport.
+    let mut out = CountingWriter::new(Cursor::new(Vec::new()), 0);
+    let write = |out: &mut CountingWriter<Cursor<Vec<u8>>>| -> std::io::Result<()> {
+        let mut state = dxf::write_header_with_layers(
             out,
             unit,
             Some((plan.ext_min, plan.ext_max)),
@@ -1841,6 +1844,7 @@ fn render_dxf(model: &Model, kind: ViewKind, options: &ViewsOptions) -> Result<V
         // Title in the band above the geometry.
         dxf::write_text(
             out,
+            &mut state,
             [plan.title_pos.0, plan.title_pos.1, 0.0],
             plan.text_h * 1.4,
             &labels.title,
@@ -1853,6 +1857,7 @@ fn render_dxf(model: &Model, kind: ViewKind, options: &ViewsOptions) -> Result<V
             for seg in &segments {
                 dxf::write_line(
                     out,
+                    &mut state,
                     [seg[0].0, seg[0].1, 0.0],
                     [seg[1].0, seg[1].1, 0.0],
                     Some(ACCENT),
@@ -1860,12 +1865,13 @@ fn render_dxf(model: &Model, kind: ViewKind, options: &ViewsOptions) -> Result<V
                 )?;
             }
             for &(x, y) in &points {
-                dxf::write_point_on_layer(out, [x, y, 0.0], None, LAYER_GEOMETRY)?;
+                dxf::write_point_on_layer(out, &mut state, [x, y, 0.0], None, LAYER_GEOMETRY)?;
             }
         } else if model.is_mesh {
             for seg in visible_edges(model, kind) {
                 dxf::write_line(
                     out,
+                    &mut state,
                     [seg[0].0, seg[0].1, 0.0],
                     [seg[1].0, seg[1].1, 0.0],
                     None,
@@ -1877,6 +1883,7 @@ fn render_dxf(model: &Model, kind: ViewKind, options: &ViewsOptions) -> Result<V
                 let (u, v, _) = project(model, kind, *p);
                 dxf::write_point_on_layer(
                     out,
+                    &mut state,
                     [u, v, 0.0],
                     unpack_color(model.colors[i]),
                     LAYER_GEOMETRY,
@@ -1885,12 +1892,12 @@ fn render_dxf(model: &Model, kind: ViewKind, options: &ViewsOptions) -> Result<V
         }
 
         if options.dimensions {
-            annotate_dxf(out, view_w, view_h, &plan, &labels)?;
+            annotate_dxf(out, &mut state, view_w, view_h, &plan, &labels)?;
         }
-        dxf::write_footer(out)
+        dxf::write_footer(out, &state)
     };
     write(&mut out).map_err(|e| output_io_error("view DXF in memory", &e))?;
-    Ok(out)
+    Ok(out.into_inner().into_inner())
 }
 
 /// Dimension lines, labels, and scale bar as DXF geometry at true
@@ -1898,6 +1905,7 @@ fn render_dxf(model: &Model, kind: ViewKind, options: &ViewsOptions) -> Result<V
 /// the margin bands [`dxf_layout`] reserved around the object.
 fn annotate_dxf<W: Write>(
     out: &mut W,
+    state: &mut dxf::DxfState,
     view_w: f64,
     view_h: f64,
     plan: &DxfLayout,
@@ -1905,28 +1913,28 @@ fn annotate_dxf<W: Write>(
 ) -> std::io::Result<()> {
     let gap = plan.gap;
     let tick = plan.tick;
-    let line = |out: &mut W, a: (f64, f64), b: (f64, f64)| {
-        dxf::write_line(
-            out,
-            [a.0, a.1, 0.0],
-            [b.0, b.1, 0.0],
-            None,
-            LAYER_DIMENSIONS,
-        )
-    };
+    macro_rules! line {
+        ($a:expr, $b:expr) => {
+            dxf::write_line(
+                out,
+                state,
+                [$a.0, $a.1, 0.0],
+                [$b.0, $b.1, 0.0],
+                None,
+                LAYER_DIMENSIONS,
+            )
+        };
+    }
     // Horizontal dimension in the band below the object.
     let dim_y = plan.dim_y;
-    line(out, (0.0, dim_y), (view_w, dim_y))?;
-    line(out, (0.0, dim_y - tick / 2.0), (0.0, dim_y + tick / 2.0))?;
-    line(
-        out,
-        (view_w, dim_y - tick / 2.0),
-        (view_w, dim_y + tick / 2.0),
-    )?;
-    line(out, (0.0, -gap * 0.25), (0.0, dim_y - tick / 2.0))?;
-    line(out, (view_w, -gap * 0.25), (view_w, dim_y - tick / 2.0))?;
+    line!((0.0, dim_y), (view_w, dim_y))?;
+    line!((0.0, dim_y - tick / 2.0), (0.0, dim_y + tick / 2.0))?;
+    line!((view_w, dim_y - tick / 2.0), (view_w, dim_y + tick / 2.0))?;
+    line!((0.0, -gap * 0.25), (0.0, dim_y - tick / 2.0))?;
+    line!((view_w, -gap * 0.25), (view_w, dim_y - tick / 2.0))?;
     dxf::write_text(
         out,
+        state,
         [plan.width_label_center.0, plan.width_label_center.1, 0.0],
         plan.text_h,
         &labels.width,
@@ -1935,17 +1943,14 @@ fn annotate_dxf<W: Write>(
     )?;
     // Vertical dimension in the band left of the object.
     let dim_x = plan.dim_x;
-    line(out, (dim_x, 0.0), (dim_x, view_h))?;
-    line(out, (dim_x - tick / 2.0, 0.0), (dim_x + tick / 2.0, 0.0))?;
-    line(
-        out,
-        (dim_x - tick / 2.0, view_h),
-        (dim_x + tick / 2.0, view_h),
-    )?;
-    line(out, (-gap * 0.25, 0.0), (dim_x - tick / 2.0, 0.0))?;
-    line(out, (-gap * 0.25, view_h), (dim_x - tick / 2.0, view_h))?;
+    line!((dim_x, 0.0), (dim_x, view_h))?;
+    line!((dim_x - tick / 2.0, 0.0), (dim_x + tick / 2.0, 0.0))?;
+    line!((dim_x - tick / 2.0, view_h), (dim_x + tick / 2.0, view_h))?;
+    line!((-gap * 0.25, 0.0), (dim_x - tick / 2.0, 0.0))?;
+    line!((-gap * 0.25, view_h), (dim_x - tick / 2.0, view_h))?;
     dxf::write_text(
         out,
+        state,
         [plan.height_label_center.0, plan.height_label_center.1, 0.0],
         plan.text_h,
         &labels.height,
@@ -1955,20 +1960,16 @@ fn annotate_dxf<W: Write>(
     // Scale bar in its own band under the width dimension.
     let bar_len = labels.scale_len;
     let bar_y = plan.bar_y;
-    line(out, (0.0, bar_y), (bar_len, bar_y))?;
-    line(out, (0.0, bar_y - tick / 2.0), (0.0, bar_y + tick / 2.0))?;
-    line(
-        out,
+    line!((0.0, bar_y), (bar_len, bar_y))?;
+    line!((0.0, bar_y - tick / 2.0), (0.0, bar_y + tick / 2.0))?;
+    line!(
         (bar_len / 2.0, bar_y - tick / 2.0),
-        (bar_len / 2.0, bar_y + tick / 2.0),
+        (bar_len / 2.0, bar_y + tick / 2.0)
     )?;
-    line(
-        out,
-        (bar_len, bar_y - tick / 2.0),
-        (bar_len, bar_y + tick / 2.0),
-    )?;
+    line!((bar_len, bar_y - tick / 2.0), (bar_len, bar_y + tick / 2.0))?;
     dxf::write_text(
         out,
+        state,
         [plan.scale_label_center.0, plan.scale_label_center.1, 0.0],
         plan.text_h,
         &labels.scale,

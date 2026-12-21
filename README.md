@@ -56,6 +56,17 @@ DXF is the output because it is AutoCAD's open interchange format: AutoCAD
 opens it natively and can save-as DWG from there. DWG itself is proprietary
 and would require a commercial or GPL SDK, so PlyForge does not write it.
 
+PlyForge writes a **complete AC1021 (AutoCAD 2007) DXF drawing** — header,
+classes, all symbol tables, model/paper-space blocks, entities with
+handles/owners/subclass markers, and the objects dictionary — with the
+drawing extents, limits, and active viewport framed on the model, so the
+file opens in AutoCAD with the geometry filling the view. (Versions before
+0.4.1 wrote a minimal skeleton that tolerant readers accepted but AutoCAD
+2027 opened as a black screen; 0.4.1 fixed the writer, and CI now audits
+generated DXFs with the ezdxf reference library — zero errors, zero
+repairs — on every push. Final proof is opening the retest files in
+AutoCAD itself.)
+
 ## Install
 
 There is **no installer**. Each release is one file per platform, and
@@ -78,7 +89,7 @@ the window, run it with arguments for the command line.
   logo icon; it needs FUSE, or run it with
   `--appimage-extract-and-run`. It requires a glibc at least as new
   as the build machine's (Ubuntu 22.04-era or newer is fine).
-- **macOS:** `PlyForge_0.4.0_aarch64.dmg` (Apple Silicon) containing
+- **macOS:** `PlyForge_0.4.1_aarch64.dmg` (Apple Silicon) containing
   `PlyForge.app` — drag to Applications, double-click for the GUI.
   macOS GUI apps must be `.app` bundles, so there is no single-file
   executable; the CLI is the executable inside the bundle:

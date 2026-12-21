@@ -387,3 +387,102 @@ fn house_test_files_measure_exactly() {
         assert!(front_dxf.contains("19.03 ft"), "{file} front height label");
     }
 }
+
+#[test]
+fn view_dxf_has_complete_skeleton_and_framing() {
+    // Same complete-skeleton contract as conversion DXF (v0.4.1):
+    // all sections/tables, unique handles, owner+subclass on entities,
+    // extents covering geometry + annotation bands, *Active viewport
+    // framed on the drawing. CI also audits with ezdxf (0/0).
+    let ply = box_ply(10.0, 6.0, 4.0, 0.0);
+    let mut opts = options("m");
+    opts.size = 512;
+    let (outputs, _) = generate_views_bytes(&ply, "box.ply", "box", &opts, &mut NullSink).unwrap();
+    let dxf = String::from_utf8(outputs[0].dxf.clone().unwrap()).unwrap();
+    let lines: Vec<&str> = dxf.lines().collect();
+    let pairs: Vec<(i32, String)> = lines
+        .chunks(2)
+        .filter(|c| c.len() == 2)
+        .map(|c| (c[0].trim().parse().unwrap(), c[1].trim().to_string()))
+        .collect();
+    let sections: Vec<&str> = pairs
+        .windows(2)
+        .filter(|w| w[0] == (0, "SECTION".to_string()))
+        .map(|w| w[1].1.as_str())
+        .collect();
+    assert_eq!(
+        sections,
+        ["HEADER", "CLASSES", "TABLES", "BLOCKS", "ENTITIES", "OBJECTS"]
+    );
+    for layer in ["GEOMETRY", "DIMENSIONS", "TEXT"] {
+        assert!(
+            pairs.windows(2).any(|w| w[0] == (0, "LAYER".to_string()))
+                && pairs.iter().any(|(c, v)| *c == 2 && v == layer),
+            "layer {layer} declared"
+        );
+    }
+    let mut handles = std::collections::HashSet::new();
+    for (code, value) in &pairs {
+        if *code == 5 && value != "3FFFFFFF" {
+            let handle = u64::from_str_radix(value, 16).unwrap();
+            assert!(handles.insert(handle), "handle {value} unique");
+        }
+    }
+    // Extents include the annotation bands around the 10x4 front view.
+    let header_point = |name: &str| -> [f64; 3] {
+        let at = pairs.iter().position(|(_, v)| v == name).unwrap();
+        [
+            pairs[at + 1].1.parse().unwrap(),
+            pairs[at + 2].1.parse().unwrap(),
+            pairs[at + 3].1.parse().unwrap(),
+        ]
+    };
+    let ext_min = header_point("$EXTMIN");
+    let ext_max = header_point("$EXTMAX");
+    assert!(
+        ext_min[0] < 0.0 && ext_min[1] < 0.0,
+        "extents cover annotations: {ext_min:?}"
+    );
+    assert!(
+        ext_max[0] >= 10.0 && ext_max[1] > 4.0,
+        "extents cover title: {ext_max:?}"
+    );
+    // Viewport framed on the extents, not the 1000-unit default.
+    let vport_at = pairs
+        .iter()
+        .position(|(c, v)| *c == 2 && v == "*Active")
+        .unwrap();
+    let view_height: f64 = pairs[vport_at..]
+        .iter()
+        .find(|(c, _)| *c == 40)
+        .unwrap()
+        .1
+        .parse()
+        .unwrap();
+    assert!(
+        view_height >= ext_max[1] - ext_min[1] && view_height < 100.0,
+        "viewport height {view_height} frames the view"
+    );
+    // Every entity carries owner + subclass markers.
+    let mut in_entities = false;
+    for (kind, _layer, entity_pairs) in dxf_entities(&dxf) {
+        if kind == "SECTION" {
+            in_entities = entity_pairs.iter().any(|(c, v)| *c == 2 && v == "ENTITIES");
+            continue;
+        }
+        if kind == "ENDSEC" {
+            in_entities = false;
+            continue;
+        }
+        if in_entities {
+            assert!(entity_pairs.iter().any(|(c, _)| *c == 5), "{kind} handle");
+            assert!(entity_pairs.iter().any(|(c, _)| *c == 330), "{kind} owner");
+            assert!(
+                entity_pairs
+                    .iter()
+                    .any(|(c, v)| *c == 100 && v == "AcDbEntity"),
+                "{kind} subclass"
+            );
+        }
+    }
+}

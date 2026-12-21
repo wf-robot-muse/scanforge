@@ -701,12 +701,15 @@ struct Checkpoint {
     faces_out: u64,
     points_out: u64,
     vertices_out: u64,
+    /// Geometry bounds written so far (for DXF extents/viewport
+    /// framing after resume); `None` before any entity is written.
+    bounds: Option<([f64; 3], [f64; 3])>,
 }
 
 impl Checkpoint {
     fn to_json(&self) -> String {
         format!(
-            "{{\n  \"plyforge_checkpoint\": 1,\n  \"input_path\": {},\n  \"input_size\": {},\n  \"input_mtime_secs\": {},\n  \"header_hash\": {},\n  \"options\": {},\n  \"stage\": {},\n  \"next_index\": {},\n  \"input_offset\": {},\n  \"output_bytes\": {},\n  \"entities_out\": {},\n  \"faces_out\": {},\n  \"points_out\": {},\n  \"vertices_out\": {}\n}}\n",
+            "{{\n  \"plyforge_checkpoint\": 2,\n  \"input_path\": {},\n  \"input_size\": {},\n  \"input_mtime_secs\": {},\n  \"header_hash\": {},\n  \"options\": {},\n  \"stage\": {},\n  \"next_index\": {},\n  \"input_offset\": {},\n  \"output_bytes\": {},\n  \"entities_out\": {},\n  \"faces_out\": {},\n  \"points_out\": {},\n  \"vertices_out\": {},\n  \"bounds_valid\": {},\n  \"bounds_min_x\": {},\n  \"bounds_min_y\": {},\n  \"bounds_min_z\": {},\n  \"bounds_max_x\": {},\n  \"bounds_max_y\": {},\n  \"bounds_max_z\": {}\n}}\n",
             json_string(&self.input_path),
             self.input_size,
             self.input_mtime_secs,
@@ -720,6 +723,13 @@ impl Checkpoint {
             self.faces_out,
             self.points_out,
             self.vertices_out,
+            if self.bounds.is_some() { 1 } else { 0 },
+            crate::dxf::format_coord(self.bounds.map(|b| b.0[0]).unwrap_or(0.0)),
+            crate::dxf::format_coord(self.bounds.map(|b| b.0[1]).unwrap_or(0.0)),
+            crate::dxf::format_coord(self.bounds.map(|b| b.0[2]).unwrap_or(0.0)),
+            crate::dxf::format_coord(self.bounds.map(|b| b.1[0]).unwrap_or(0.0)),
+            crate::dxf::format_coord(self.bounds.map(|b| b.1[1]).unwrap_or(0.0)),
+            crate::dxf::format_coord(self.bounds.map(|b| b.1[2]).unwrap_or(0.0)),
         )
     }
 
@@ -738,6 +748,21 @@ impl Checkpoint {
             faces_out: json_get_u64(text, "faces_out")?,
             points_out: json_get_u64(text, "points_out")?,
             vertices_out: json_get_u64(text, "vertices_out")?,
+            bounds: match json_get_u64(text, "bounds_valid")? {
+                0 => None,
+                _ => Some((
+                    [
+                        json_get_f64(text, "bounds_min_x")?,
+                        json_get_f64(text, "bounds_min_y")?,
+                        json_get_f64(text, "bounds_min_z")?,
+                    ],
+                    [
+                        json_get_f64(text, "bounds_max_x")?,
+                        json_get_f64(text, "bounds_max_y")?,
+                        json_get_f64(text, "bounds_max_z")?,
+                    ],
+                )),
+            },
         })
     }
 }
@@ -806,11 +831,24 @@ fn json_get_i64(text: &str, key: &str) -> Option<i64> {
     digits.parse().ok()
 }
 
+fn json_get_f64(text: &str, key: &str) -> Option<f64> {
+    let needle = format!("\"{key}\": ");
+    let start = text.find(&needle)? + needle.len();
+    let digits: String = text[start..]
+        .chars()
+        .take_while(|c| c.is_ascii_digit() || matches!(c, '-' | '.' | 'e' | 'E' | '+'))
+        .collect();
+    digits.parse().ok()
+}
+
 /// Canonical options string stored in checkpoints; resume requires an
 /// exact match so two different conversions never mix.
 fn options_fingerprint(options: &ConvertOptions) -> String {
     format!(
-        "mode={};units={}:{};reduce={}",
+        // dxf=2: complete-skeleton writer (v0.4.1). A partial file from
+        // the old minimal-skeleton writer must never be resumed onto,
+        // so the fingerprint change forces a clean restart instead.
+        "mode={};units={}:{};reduce={};dxf=2",
         options.mode.name(),
         options.units.source.symbol(),
         options.units.target.symbol(),
@@ -858,6 +896,7 @@ struct CheckpointState {
     faces_out: u64,
     points_out: u64,
     vertices_out: u64,
+    bounds: Option<([f64; 3], [f64; 3])>,
 }
 
 /// Resume state recovered from a checkpoint (file conversions only).
@@ -869,6 +908,7 @@ struct ResumeState {
     faces_out: u64,
     points_out: u64,
     vertices_out: u64,
+    bounds: Option<([f64; 3], [f64; 3])>,
 }
 
 /// Validate mode/reduce against the header; returns the concrete mode and
@@ -992,7 +1032,7 @@ fn cancelled_error() -> PlyError {
 /// The shared engine. `save_checkpoint` is `None` for in-memory (web)
 /// conversions. `spill`/`remap` storage is chosen by the caller.
 #[allow(clippy::too_many_arguments)]
-fn run_engine<R: Read + Seek, W: Write>(
+fn run_engine<R: Read + Seek, W: Write + Seek>(
     reader: &mut PlyReader<R>,
     writer: &mut CountingWriter<W>,
     options: &ConvertOptions,
@@ -1034,12 +1074,30 @@ fn run_engine<R: Read + Seek, W: Write>(
             .push("Resumed from checkpoint; earlier progress was reused.".to_string());
     }
 
-    // Fresh run: write the DXF header now. Resumed run: the partial file
-    // already contains it (the caller truncated to the checkpoint).
-    if !resumed {
+    // Fresh run: write the complete DXF skeleton now (header, classes,
+    // tables, blocks; extents/viewport placeholders patched at the
+    // end). Resumed run: the partial file already contains it (the
+    // caller truncated to the checkpoint), so reconstruct the writer
+    // state instead — handle allocator resumed after the entities
+    // already written (points: one handle each; mesh: polyline +
+    // vertices + face records + SEQEND per entity), bounds restored
+    // from the checkpoint.
+    let mut dxf_state = if resumed {
+        let state = resume.as_ref().expect("resumed implies resume state");
+        let written_handles = match mode_used {
+            Mode::Point => state.points_out,
+            _ => state.vertices_out + state.faces_out + 2 * state.entities_out,
+        };
+        dxf::resumed_state(
+            options.units.target,
+            &[(dxf::LAYER, 7)],
+            dxf::FIRST_ENTITY_HANDLE + written_handles,
+            state.bounds,
+        )
+    } else {
         dxf::write_header(writer, options.units.target, None)
-            .map_err(|e| output_io_error("the output file", &e))?;
-    }
+            .map_err(|e| output_io_error("the output file", &e))?
+    };
 
     // Fresh run: checkpoint immediately after the header, so even a
     // cancellation during the first pass leaves resumable state (the
@@ -1060,6 +1118,7 @@ fn run_engine<R: Read + Seek, W: Write>(
                 faces_out: 0,
                 points_out: 0,
                 vertices_out: 0,
+                bounds: None,
             })?;
         }
     }
@@ -1076,6 +1135,7 @@ fn run_engine<R: Read + Seek, W: Write>(
             run_points(
                 reader,
                 writer,
+                &mut dxf_state,
                 options,
                 sink,
                 resume,
@@ -1092,6 +1152,7 @@ fn run_engine<R: Read + Seek, W: Write>(
             run_mesh(
                 reader,
                 writer,
+                &mut dxf_state,
                 options,
                 sink,
                 resume,
@@ -1114,7 +1175,7 @@ fn run_engine<R: Read + Seek, W: Write>(
         output_bytes: writer.bytes_written,
         resumed,
     });
-    dxf::write_footer(writer).map_err(|e| output_io_error("the output file", &e))?;
+    dxf::write_footer(writer, &dxf_state).map_err(|e| output_io_error("the output file", &e))?;
     writer
         .flush()
         .map_err(|e| output_io_error("the output file", &e))?;
@@ -1129,9 +1190,10 @@ type CheckpointFn = dyn FnMut(&CheckpointState, &mut CheckpointSaver) -> Result<
 
 /// Point-cloud pipeline: single streaming pass, stride reduction.
 #[allow(clippy::too_many_arguments)]
-fn run_points<R: Read + Seek, W: Write>(
+fn run_points<R: Read + Seek, W: Write + Seek>(
     reader: &mut PlyReader<R>,
     writer: &mut CountingWriter<W>,
+    dxf_state: &mut dxf::DxfState,
     _options: &ConvertOptions,
     sink: &mut dyn ProgressSink,
     resume: Option<ResumeState>,
@@ -1180,6 +1242,7 @@ fn run_points<R: Read + Seek, W: Write>(
             if keep_this {
                 dxf::write_point(
                     writer,
+                    dxf_state,
                     [vertex.x * scale, vertex.y * scale, vertex.z * scale],
                     vertex.color,
                 )
@@ -1202,6 +1265,7 @@ fn run_points<R: Read + Seek, W: Write>(
                 faces_out: 0,
                 points_out,
                 vertices_out: points_out,
+                bounds: dxf_state.bounds(),
             },
             save_checkpoint,
         )?;
@@ -1238,9 +1302,10 @@ struct PendingFace {
 /// Mesh pipeline: spill vertices, optionally cluster-simplify, stream
 /// faces out as polyface entities.
 #[allow(clippy::too_many_arguments)]
-fn run_mesh<R: Read + Seek, W: Write>(
+fn run_mesh<R: Read + Seek, W: Write + Seek>(
     reader: &mut PlyReader<R>,
     writer: &mut CountingWriter<W>,
+    dxf_state: &mut dxf::DxfState,
     _options: &ConvertOptions,
     sink: &mut dyn ProgressSink,
     resume: Option<ResumeState>,
@@ -1399,8 +1464,15 @@ fn run_mesh<R: Read + Seek, W: Write>(
         }
 
         if pending.len() >= FACE_CHUNK_TARGET {
-            let (e, f, v) =
-                emit_pending(writer, &mut pending, &mut spill, &clusters, reducing, scale)?;
+            let (e, f, v) = emit_pending(
+                writer,
+                dxf_state,
+                &mut pending,
+                &mut spill,
+                &clusters,
+                reducing,
+                scale,
+            )?;
             entities_out += e;
             faces_out += f;
             vertices_out += v;
@@ -1417,6 +1489,7 @@ fn run_mesh<R: Read + Seek, W: Write>(
                     faces_out,
                     points_out: 0,
                     vertices_out,
+                    bounds: dxf_state.bounds(),
                 },
                 save_checkpoint,
             )?;
@@ -1431,7 +1504,15 @@ fn run_mesh<R: Read + Seek, W: Write>(
     }
 
     if !pending.is_empty() {
-        let (e, f, v) = emit_pending(writer, &mut pending, &mut spill, &clusters, reducing, scale)?;
+        let (e, f, v) = emit_pending(
+            writer,
+            dxf_state,
+            &mut pending,
+            &mut spill,
+            &clusters,
+            reducing,
+            scale,
+        )?;
         entities_out += e;
         faces_out += f;
         vertices_out += v;
@@ -1478,6 +1559,7 @@ fn run_mesh<R: Read + Seek, W: Write>(
 /// (entities, faces, vertices) written.
 fn emit_pending<W: Write>(
     writer: &mut CountingWriter<W>,
+    dxf_state: &mut dxf::DxfState,
     pending: &mut Vec<PendingFace>,
     spill: &mut Spill,
     clusters: &[Cluster],
@@ -1562,7 +1644,7 @@ fn emit_pending<W: Write>(
             });
         }
 
-        dxf::write_polyface(writer, &vertices, &faces)
+        dxf::write_polyface(writer, dxf_state, &vertices, &faces)
             .map_err(|e| output_io_error("the output file", &e))?;
         entities += 1;
         faces_written += faces.len() as u64;
@@ -1884,6 +1966,7 @@ pub fn convert_file(
             faces_out: saved.faces_out,
             points_out: saved.points_out,
             vertices_out: saved.vertices_out,
+            bounds: saved.bounds,
         });
         already_written = saved.output_bytes;
     } else if checkpoint_file.exists() != partial.exists() {
@@ -1895,10 +1978,16 @@ pub fn convert_file(
     }
 
     let output_file = if resume.is_some() {
-        std::fs::OpenOptions::new()
-            .append(true)
+        // Write (not append) mode, positioned at the checkpointed byte:
+        // the DXF footer patches header placeholders by seeking, which
+        // append mode would silently redirect to end-of-file.
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
             .open(&partial)
-            .map_err(|e| output_io_error(&format!("\"{}\"", partial.display()), &e))?
+            .map_err(|e| output_io_error(&format!("\"{}\"", partial.display()), &e))?;
+        file.seek(SeekFrom::Start(already_written))
+            .map_err(|e| output_io_error(&format!("\"{}\"", partial.display()), &e))?;
+        file
     } else {
         File::create(&partial)
             .map_err(|e| output_io_error(&format!("\"{}\"", partial.display()), &e))?
@@ -1928,6 +2017,7 @@ pub fn convert_file(
             faces_out: state.faces_out,
             points_out: state.points_out,
             vertices_out: state.vertices_out,
+            bounds: state.bounds,
         };
         let temp = sibling_with_suffix(&checkpoint_for_save, ".tmp");
         std::fs::write(&temp, checkpoint.to_json())
@@ -2006,7 +2096,7 @@ pub fn convert_bytes(
 ) -> Result<(Vec<u8>, Summary)> {
     let mut reader = PlyReader::open(Source::new(Cursor::new(bytes), format!("\"{label}\"")))?;
     plan(&reader.header, options, &format!("\"{label}\""))?;
-    let mut writer = CountingWriter::new(Vec::new(), 0);
+    let mut writer = CountingWriter::new(Cursor::new(Vec::new()), 0);
     let summary = run_engine(
         &mut reader,
         &mut writer,
@@ -2017,5 +2107,5 @@ pub fn convert_bytes(
         Spill::Memory(Vec::new()),
         Remap::Memory(Vec::new()),
     )?;
-    Ok((writer.inner_mut().clone(), summary))
+    Ok((writer.into_inner().into_inner(), summary))
 }

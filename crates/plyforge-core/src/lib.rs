@@ -25,6 +25,7 @@
 
 pub mod convert;
 pub mod dxf;
+pub mod dxf_skeleton;
 pub mod error;
 pub mod help;
 pub mod image;

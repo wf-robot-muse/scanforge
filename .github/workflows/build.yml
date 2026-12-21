@@ -444,14 +444,12 @@ jobs:
               view markers are in `examples/test-files/` in the repo;
               see its README for check commands.
 
-            New in v0.4.0: units declared in a PLY header comment
-            (e.g. `units: meters`) are detected — the GUI pre-fills
-            them and the CLI no longer needs `-u` for such files
-            (output unit unchanged, and it says so). View
-            annotations (title, dimensions, scale bar) now sit in
-            margin bands and never overlay the object. Progress and
-            output open in an overlay you can close and reopen, with
-            a Clear button. Section help opens on click/tap only.
+            New in v0.4.1: DXF output is now a complete AC1021
+            drawing (all sections, tables, blocks, objects, entity
+            handles/owners) with extents and viewport framed on the
+            model. Earlier versions wrote a minimal skeleton that
+            AutoCAD 2027 opened as a black screen; that is fixed.
+            CI audits generated DXFs with ezdxf (0 errors, 0 fixes).
 
             Units: `-u m` labels, `-u m:ft` scales; files that
             declare units in header comments need no `-u`. See the

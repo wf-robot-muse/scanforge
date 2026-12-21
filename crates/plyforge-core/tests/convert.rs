@@ -228,20 +228,50 @@ fn reduce_mesh_binary_grid() {
     assert_polyface_indices_valid(&pairs);
 }
 
+/// Byte-identity assertion that reports the first differing offset
+/// instead of dumping both files.
+fn assert_bytes_identical(a: &[u8], b: &[u8]) {
+    if a != b {
+        let first_diff = a.iter().zip(b.iter()).position(|(x, y)| x != y);
+        panic!(
+            "outputs differ: len {} vs {}, first diff at {:?}: {:?} vs {:?}",
+            a.len(),
+            b.len(),
+            first_diff,
+            first_diff.map(|i| String::from_utf8_lossy(
+                &a[i.saturating_sub(40)..(i + 40).min(a.len())]
+            )
+            .into_owned()),
+            first_diff.map(|i| String::from_utf8_lossy(
+                &b[i.saturating_sub(40)..(i + 40).min(b.len())]
+            )
+            .into_owned()),
+        );
+    }
+}
+
 fn assert_polyface_indices_valid(pairs: &[(i32, String)]) {
+    // Scope to the ENTITIES section: skeleton tables (DIMSTYLE, VPORT)
+    // legitimately contain 70/71 codes that are not face records.
+    let mut in_entities = false;
     let mut vertex_count: Option<i64> = None;
     let mut in_faces = false;
     for (code, value) in pairs {
         match (*code, value.as_str()) {
-            (0, "POLYLINE") => {
+            (2, "ENTITIES") => in_entities = true,
+            (0, "ENDSEC") if in_entities => in_entities = false,
+            (0, "POLYLINE") if in_entities => {
                 vertex_count = None;
                 in_faces = false;
             }
-            (71, _) if vertex_count.is_none() && !in_faces => {
+            (0, "SEQEND") if in_entities => {
+                in_faces = false;
+            }
+            (71, _) if in_entities && vertex_count.is_none() && !in_faces => {
                 vertex_count = value.parse().ok();
             }
-            (70, "128") => in_faces = true,
-            (71..=74, _) if in_faces => {
+            (70, "128") if in_entities => in_faces = true,
+            (71..=74, _) if in_entities && in_faces => {
                 let index: i64 = value.parse().unwrap();
                 let count = vertex_count.expect("polyline declares vertex count");
                 assert!(
@@ -366,7 +396,7 @@ fn resume_after_interruption_matches_uninterrupted() {
     // Byte-identical to an uninterrupted conversion.
     let output2 = dir.join("grid2.dxf");
     let summary2 = convert_file(&input, &output2, &options("m"), &mut NullSink).unwrap();
-    assert_eq!(resumed_bytes, std::fs::read(&output2).unwrap());
+    assert_bytes_identical(&resumed_bytes, &std::fs::read(&output2).unwrap());
     assert_eq!(summary.faces_out, summary2.faces_out);
 }
 
@@ -388,10 +418,9 @@ fn resume_points_after_interruption() {
 
     let output2 = dir.join("cloud2.dxf");
     convert_file(&input, &output2, &options("m"), &mut NullSink).unwrap();
-    assert_eq!(
-        std::fs::read(&output).unwrap(),
-        std::fs::read(&output2).unwrap(),
-        "resumed output byte-identical to uninterrupted"
+    assert_bytes_identical(
+        &std::fs::read(&output).unwrap(),
+        &std::fs::read(&output2).unwrap(),
     );
 }
 
@@ -449,4 +478,174 @@ fn inspect_reports_declared_units() {
         let info = inspect_bytes(&ply_with_comments(comments), "c.ply").unwrap();
         assert_eq!(info.declared_units, None, "{comments:?}");
     }
+}
+
+/// Structural contract for the complete AC1021 skeleton (v0.4.1 fix:
+/// the old minimal HEADER/TABLES/ENTITIES file opened as a black,
+/// unresponsive screen in AutoCAD 2027). Every DXF PlyForge writes —
+/// mesh, point cloud, views — must carry all sections/tables, unique
+/// handles below $HANDSEED, owner + subclass markers on entities,
+/// extents matching the geometry, and a *Active viewport framed on
+/// the model. CI additionally audits generated files with ezdxf
+/// (0 errors, 0 fixes required).
+fn assert_complete_dxf_skeleton(pairs: &[(i32, String)], ext_min: [f64; 3], ext_max: [f64; 3]) {
+    // Sections present, in order.
+    let sections: Vec<&str> = pairs
+        .windows(2)
+        .filter(|w| w[0] == (0, "SECTION".to_string()))
+        .map(|w| w[1].1.as_str())
+        .collect();
+    assert_eq!(
+        sections,
+        ["HEADER", "CLASSES", "TABLES", "BLOCKS", "ENTITIES", "OBJECTS"],
+        "complete DXF sections in order"
+    );
+    // Required tables.
+    for table in [
+        "VPORT",
+        "LTYPE",
+        "LAYER",
+        "STYLE",
+        "VIEW",
+        "UCS",
+        "APPID",
+        "DIMSTYLE",
+        "BLOCK_RECORD",
+    ] {
+        assert!(
+            pairs
+                .windows(2)
+                .any(|w| w[0] == (0, "TABLE".to_string()) && w[1].1 == table),
+            "TABLE {table} present"
+        );
+    }
+    // Handles: every 5/105 handle unique and below $HANDSEED.
+    let handseed = pairs
+        .windows(2)
+        .find(|w| w[0].1 == "$HANDSEED")
+        .map(|w| u64::from_str_radix(w[1].1.trim(), 16).unwrap())
+        .expect("$HANDSEED present");
+    let mut handles = std::collections::HashSet::new();
+    for (code, value) in pairs {
+        if *code == 5 || *code == 105 {
+            // The $HANDSEED value itself rides in a 5 pair after its 9.
+            if value == &format!("{handseed:X}") {
+                continue;
+            }
+            let handle = u64::from_str_radix(value.trim(), 16)
+                .unwrap_or_else(|_| panic!("handle {value} is hex"));
+            assert!(handle < handseed, "handle {value} below HANDSEED");
+            assert!(handles.insert(handle), "handle {value} unique");
+        }
+    }
+    assert!(handles.len() > 40, "skeleton + entity handles present");
+    // Entities: owner + AcDbEntity subclass on every ENTITIES record.
+    let mut in_entities = false;
+    let mut record: Vec<&(i32, String)> = Vec::new();
+    let check_record = |record: &Vec<&(i32, String)>| {
+        if record.is_empty() || record[0].1 == "ENDSEC" {
+            return;
+        }
+        assert!(
+            record.iter().any(|(c, _)| *c == 5),
+            "{} has a handle",
+            record[0].1
+        );
+        assert!(
+            record.iter().any(|(c, _)| *c == 330),
+            "{} has an owner",
+            record[0].1
+        );
+        assert!(
+            record.iter().any(|(c, v)| *c == 100 && v == "AcDbEntity"),
+            "{} has AcDbEntity subclass",
+            record[0].1
+        );
+    };
+    for pair in pairs {
+        if pair.0 == 2 && pair.1 == "ENTITIES" {
+            in_entities = true;
+            continue;
+        }
+        if in_entities && pair.0 == 0 {
+            check_record(&record);
+            record.clear();
+            if pair.1 == "ENDSEC" {
+                in_entities = false;
+                continue;
+            }
+        }
+        if in_entities {
+            record.push(pair);
+        }
+    }
+    // Extents match the geometry.
+    let header_point = |name: &str| -> [f64; 3] {
+        let at = pairs.iter().position(|(_, v)| v == name).unwrap();
+        [
+            pairs[at + 1].1.trim().parse().unwrap(),
+            pairs[at + 2].1.trim().parse().unwrap(),
+            pairs[at + 3].1.trim().parse().unwrap(),
+        ]
+    };
+    assert_eq!(header_point("$EXTMIN"), ext_min, "$EXTMIN matches geometry");
+    assert_eq!(header_point("$EXTMAX"), ext_max, "$EXTMAX matches geometry");
+    // *Active viewport framed on the model: center at bounds center,
+    // height covering the model (not the 1000-unit template default
+    // that made geometry open really really small).
+    let vport_at = pairs
+        .iter()
+        .position(|(c, v)| *c == 2 && v == "*Active")
+        .expect("*Active VPORT present");
+    let vport = &pairs[vport_at..];
+    let get = |code: i32| -> f64 {
+        vport
+            .iter()
+            .find(|(c, _)| *c == code)
+            .unwrap()
+            .1
+            .trim()
+            .parse()
+            .unwrap()
+    };
+    let center = [get(12), get(22)];
+    assert!(
+        (center[0] - (ext_min[0] + ext_max[0]) / 2.0).abs() < 1e-6,
+        "viewport centered x: {center:?}"
+    );
+    assert!(
+        (center[1] - (ext_min[1] + ext_max[1]) / 2.0).abs() < 1e-6,
+        "viewport centered y: {center:?}"
+    );
+    let view_height = get(40);
+    let model_height = ext_max[1] - ext_min[1];
+    let model_width = ext_max[0] - ext_min[0];
+    assert!(
+        view_height >= model_height && view_height * 1.34 >= model_width,
+        "viewport height {view_height} covers model {model_width}x{model_height}"
+    );
+    assert!(
+        view_height <= model_height.max(model_width) * 2.0 + 1.0,
+        "viewport height {view_height} is framed, not a speck view"
+    );
+}
+
+#[test]
+fn mesh_dxf_has_complete_skeleton_and_framing() {
+    let (dxf, _) = convert_bytes(
+        TETRA_ASCII.as_bytes(),
+        "tetra.ply",
+        &options("m"),
+        &mut NullSink,
+    )
+    .unwrap();
+    assert_complete_dxf_skeleton(&dxf_pairs(&dxf), [0.0, 0.0, 0.0], [1.0, 1.0, 1.0]);
+}
+
+#[test]
+fn point_dxf_has_complete_skeleton_and_framing() {
+    // points_ascii: x=i+0.5, y=2i, z=3i for i in 0..100.
+    let ply = points_ascii(100);
+    let (dxf, _) = convert_bytes(ply.as_bytes(), "c.ply", &options("m"), &mut NullSink).unwrap();
+    assert_complete_dxf_skeleton(&dxf_pairs(&dxf), [0.5, 0.0, 0.0], [99.5, 198.0, 297.0]);
 }

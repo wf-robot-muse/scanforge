@@ -168,3 +168,42 @@ jobs:
           expect 0 'declared in file.*output unchanged' $PF examples/test-files/test-house-mesh-meters.ply -o /tmp/smoke/house-declared.dxf
           test -f /tmp/smoke/house-declared.dxf
           expect 0 'declared in file' $PF views examples/test-files/test-rotated-box-meters.ply --size 256 -o /tmp/smoke/box-declared
+
+      # DXF structure audit (v0.4.1): the pre-0.4.1 minimal skeleton
+      # opened as a black screen in AutoCAD 2027 while tolerant
+      # readers accepted it. Audit generated DXFs with ezdxf, a
+      # reference DXF library; any error OR repair fix fails CI.
+      - name: Audit DXF structure with ezdxf
+        run: |
+          pip install --quiet ezdxf
+          ./target/release/plyforge examples/test-files/test-house-mesh-meters.ply -o /tmp/smoke/audit-house.dxf
+          ./target/release/plyforge examples/test-files/test-cube-10ft.ply -u ft:m -o /tmp/smoke/audit-cube.dxf
+          ./target/release/plyforge views examples/test-files/test-house-mesh-meters.ply --views front --size 256 -o /tmp/smoke/audit-views
+          python3 - <<'PYEOF'
+          import ezdxf, sys
+          files = [
+              "/tmp/smoke/audit-house.dxf",
+              "/tmp/smoke/audit-cube.dxf",
+              "/tmp/smoke/audit-views/test-house-mesh-meters_front.dxf",
+          ]
+          failed = False
+          for path in files:
+              doc = ezdxf.readfile(path)
+              auditor = doc.audit()
+              print(path, doc.dxfversion, "errors", len(auditor.errors), "fixes", len(auditor.fixes))
+              for e in auditor.errors:
+                  print("  ERROR", e.code, e.message)
+              for f in auditor.fixes:
+                  print("  FIX", f.code, f.message)
+              if auditor.errors or auditor.fixes:
+                  failed = True
+              # Framing: viewport must cover the extents, not the
+              # 1000-unit template default.
+              ext_min, ext_max = doc.header["$EXTMIN"], doc.header["$EXTMAX"]
+              vport = list(doc.viewports)[0]
+              height = vport.dxf.height
+              if height < ext_max[1] - ext_min[1] or height > 1000:
+                  print("  FRAMING FAIL height", height, "extents", ext_min, ext_max)
+                  failed = True
+          sys.exit(1 if failed else 0)
+          PYEOF

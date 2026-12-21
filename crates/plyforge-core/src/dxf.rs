@@ -1,43 +1,85 @@
-//! Minimal, streaming DXF writer.
+//! Streaming DXF writer emitting a complete AC1021 (AutoCAD 2007)
+//! drawing.
 //!
-//! DXF is a text format of group-code/value pairs, one per line. PlyForge
-//! writes the smallest structure AutoCAD (and every other DXF reader)
-//! accepts happily:
+//! DXF is a text format of group-code/value pairs, one per line. A file
+//! that declares a modern version must carry that version's full
+//! structure, and PlyForge writes all of it:
 //!
-//! * `HEADER` with `$ACADVER` (AC1021 / AutoCAD 2007, old enough for any
-//!   reader, new enough for true color), `$INSUNITS` (the declared unit),
-//!   `$MEASUREMENT`, and `$EXTMIN`/`$EXTMAX` when known.
-//! * `TABLES` with a single layer `0` (plus the required `LTYPE` and
-//!   `STYLE` entries some strict readers insist on).
+//! * `HEADER`: `$ACADVER` (AC1021), `$INSUNITS` (the declared unit),
+//!   `$MEASUREMENT`, `$HANDSEED`, `$EXTMIN`/`$EXTMAX`,
+//!   `$LIMMIN`/`$LIMMAX`, and the drawing variables AutoCAD expects.
+//! * `CLASSES`, `TABLES` (VPORT with a `*Active` viewport framed on the
+//!   geometry, LTYPE, LAYER, STYLE, VIEW, UCS, APPID, DIMSTYLE,
+//!   BLOCK_RECORD), and `BLOCKS` (`*Model_Space`, `*Paper_Space`) — the
+//!   standard skeleton records in [`crate::dxf_skeleton`].
 //! * `ENTITIES`: `POINT` entities for point clouds; `POLYLINE` polyface
-//!   meshes (vertex `VERTEX` records followed by face `VERTEX` records,
-//!   closed by `SEQEND`) for meshes. True color rides in group code 420.
-//! * `EOF`.
+//!   meshes for meshes; `LINE`/`TEXT`/`POINT` for views. Every entity
+//!   carries a unique handle (group 5), its owner (330, the
+//!   `*Model_Space` block record), subclass markers (100), layer, and
+//!   true color (420) where the source had color.
+//! * `OBJECTS`: root dictionary, layouts, materials, and the other
+//!   standard objects, then `EOF`.
 //!
-//! Honest limits, documented for users in the README and repeated in the
-//! conversion summary: DXF mesh/point entities cannot store vertex
-//! normals, UV texture coordinates, or alpha. Geometry and true color
-//! are preserved exactly.
+//! Why so complete: PlyForge's first writer emitted only
+//! HEADER/TABLES/ENTITIES under an AC1021 declaration. Tolerant readers
+//! accepted it, but AutoCAD 2027 opened it as a black, unresponsive
+//! screen (Wade's diagnostic set, 2026-12-21: the minimal file failed,
+//! the same geometry with a complete skeleton opened). The skeleton is
+//! ~10 KB of fixed records — cheap insurance, paid once per file.
 //!
-//! Polyface note: face records reference vertices by 1-based index within
-//! their own `POLYLINE`, and several readers treat those indices as
-//! 16-bit. PlyForge therefore splits large meshes into multiple polyface
-//! entities of at most [`MAX_POLYFACE_VERTICES`] vertices each, so output
-//! opens correctly everywhere instead of only in tolerant readers.
+//! Framing: extents, limits, and the `*Active` viewport are derived
+//! from the actual geometry bounds, so the drawing opens with the model
+//! filling the view instead of a speck in a 1000-unit viewport. Bounds
+//! are only known after the last entity streams past, so the header and
+//! viewport carry fixed-width placeholder values that
+//! [`write_footer`] patches in place (seek back, overwrite same-length
+//! text) once bounds are final. That keeps the writer single-pass and
+//! bounded-memory, and resume-safe: a checkpointed partial file still
+//! contains the placeholders, and the resumed run patches them at the
+//! end. Bounds themselves are checkpointed by the converter.
+//!
+//! Honest limits, documented for users in the README: DXF mesh/point
+//! entities cannot store vertex normals, UV texture coordinates, or
+//! alpha. Geometry and true color are preserved exactly.
+//!
+//! Polyface note: face records reference vertices by 1-based index
+//! within their own `POLYLINE`, and several readers treat those indices
+//! as 16-bit. PlyForge therefore splits large meshes into multiple
+//! polyface entities of at most [`MAX_POLYFACE_VERTICES`] vertices
+//! each.
 
-use std::io::Write;
+use std::io::{Seek, SeekFrom, Write};
 
+use crate::dxf_skeleton;
 use crate::units::Unit;
 
-/// Maximum vertices in one polyface entity (safely under the 16-bit index
-/// ceiling some DXF readers enforce).
+/// Maximum vertices in one polyface entity (safely under the 16-bit
+/// index ceiling some DXF readers enforce).
 pub const MAX_POLYFACE_VERTICES: usize = 30_000;
 
-/// Layer every PlyForge entity is written to.
+/// Layer every PlyForge conversion entity is written to.
 pub const LAYER: &str = "0";
 
-/// Counting writer wrapper: the converter checkpoints `bytes_written` so
-/// a resumed run can truncate the partial output to exactly the last
+/// Handle of the `*Model_Space` BLOCK_RECORD: the owner (330) of every
+/// entity in ENTITIES. Fixed by the skeleton records.
+const MODEL_SPACE_HANDLE: &str = "17";
+
+/// First handle allocated to entities. Skeleton records use the low
+/// range (below 0x40); entities start well clear of them.
+pub const FIRST_ENTITY_HANDLE: u64 = 0x100;
+
+/// `$HANDSEED` value: far above any handle a conversion can allocate
+/// (that would take over a billion entities), so AutoCAD's own handle
+/// allocation after opening can never collide with ours.
+const HANDSEED: &str = "3FFFFFFF";
+
+/// Width of the fixed-width placeholder values patched by
+/// [`write_footer`]. Formatted values are padded to exactly this many
+/// characters so patching never shifts a byte.
+const PATCH_WIDTH: usize = 24;
+
+/// Counting writer wrapper: the converter checkpoints `bytes_written`
+/// so a resumed run can truncate the partial output to exactly the last
 /// durable byte.
 pub struct CountingWriter<W: Write> {
     inner: W,
@@ -61,9 +103,14 @@ impl<W: Write> CountingWriter<W> {
     }
 
     /// Borrow the underlying writer (e.g. to sync a file before
-    /// checkpointing).
+    /// checkpointing, or to patch header placeholders at the end).
     pub fn inner_mut(&mut self) -> &mut W {
         &mut self.inner
+    }
+
+    /// Consume the wrapper, returning the underlying writer.
+    pub fn into_inner(self) -> W {
+        self.inner
     }
 }
 
@@ -81,13 +128,115 @@ impl<W: Write> Write for CountingWriter<W> {
 
 /// Format a coordinate for DXF. Rust's `Display` for `f64` prints the
 /// shortest decimal that round-trips and never uses exponent notation,
-/// which is exactly what DXF wants. Negative zero is normalized so output
-/// does not contain the confusing `-0`.
+/// which is exactly what DXF wants. Negative zero is normalized so
+/// output does not contain the confusing `-0`.
 pub fn format_coord(value: f64) -> String {
     if value == 0.0 {
         "0".to_string()
     } else {
         format!("{value}")
+    }
+}
+
+/// Format a value for a fixed-width patch slot: scientific notation
+/// padded to [`PATCH_WIDTH`] characters. DXF readers accept exponent
+/// form for real group codes, and the fixed width is what makes
+/// in-place patching possible.
+fn format_patch(value: f64) -> String {
+    let text = format!("{value:.12e}");
+    debug_assert!(text.len() <= PATCH_WIDTH);
+    format!("{text:>PATCH_WIDTH$}")
+}
+
+/// Which header/viewport value a placeholder slot receives at patch
+/// time.
+#[derive(Debug, Clone, Copy)]
+enum Patch {
+    ExtMin(usize),
+    ExtMax(usize),
+    LimMin(usize),
+    LimMax(usize),
+    ViewportCenterX,
+    ViewportCenterY,
+    ViewportHeight,
+}
+
+/// Mutable DXF writing state: the entity handle allocator, the running
+/// geometry bounds (for extents/limits/viewport framing), and the byte
+/// offsets of the fixed-width placeholder values in the header and
+/// VPORT table that [`write_footer`] patches once bounds are final.
+#[derive(Debug, Clone)]
+pub struct DxfState {
+    next_handle: u64,
+    bounds_min: [f64; 3],
+    bounds_max: [f64; 3],
+    has_bounds: bool,
+    bounds_locked: bool,
+    patches: Vec<(u64, Patch)>,
+}
+
+impl DxfState {
+    /// Allocate the next entity handle, formatted as DXF hex.
+    fn handle(&mut self) -> String {
+        let handle = self.next_handle;
+        self.next_handle += 1;
+        format!("{handle:X}")
+    }
+
+    /// The next handle that will be allocated (for tests/diagnostics).
+    pub fn next_handle(&self) -> u64 {
+        self.next_handle
+    }
+
+    /// Expand the running bounds to include a written point. No-op once
+    /// bounds are locked with [`DxfState::set_bounds`].
+    pub fn observe(&mut self, xyz: [f64; 3]) {
+        if self.bounds_locked {
+            return;
+        }
+        if !self.has_bounds {
+            self.bounds_min = xyz;
+            self.bounds_max = xyz;
+            self.has_bounds = true;
+            return;
+        }
+        for axis in 0..3 {
+            self.bounds_min[axis] = self.bounds_min[axis].min(xyz[axis]);
+            self.bounds_max[axis] = self.bounds_max[axis].max(xyz[axis]);
+        }
+    }
+
+    /// Set the exact drawing bounds and lock them (views DXF, whose
+    /// layout — geometry plus annotation bands — is known up front).
+    pub fn set_bounds(&mut self, min: [f64; 3], max: [f64; 3]) {
+        self.bounds_min = min;
+        self.bounds_max = max;
+        self.has_bounds = true;
+        self.bounds_locked = true;
+    }
+
+    /// Current bounds as `(min, max)`, if any geometry was observed or
+    /// set. The converter checkpoints these so a resumed run frames the
+    /// whole drawing, not just the part it wrote itself.
+    pub fn bounds(&self) -> Option<([f64; 3], [f64; 3])> {
+        self.has_bounds
+            .then_some((self.bounds_min, self.bounds_max))
+    }
+
+    /// Restore bounds recovered from a checkpoint.
+    pub fn restore_bounds(&mut self, bounds: Option<([f64; 3], [f64; 3])>) {
+        if let Some((min, max)) = bounds {
+            self.bounds_min = min;
+            self.bounds_max = max;
+            self.has_bounds = true;
+        }
+    }
+
+    /// Effective bounds for framing: observed bounds, or a unit box at
+    /// the origin for an empty drawing (defensive; conversions always
+    /// have geometry).
+    fn framing_bounds(&self) -> ([f64; 3], [f64; 3]) {
+        self.bounds().unwrap_or(([0.0; 3], [1.0, 1.0, 1.0]))
     }
 }
 
@@ -98,19 +247,195 @@ fn pair<W: Write>(w: &mut W, code: i32, value: &str) -> std::io::Result<()> {
     writeln!(w, "{value}")
 }
 
-/// Write the DXF header + tables and open the ENTITIES section.
-///
-/// `extents` is `(min, max)` in output units when known up front (point
-/// clouds and meshes both learn extents during the vertex pass, but the
-/// header must be written before entities stream; the converter passes
-/// extents only when resuming is not a concern... in practice it passes
-/// `None` and AutoCAD recomputes extents on open — the variables are a
-/// hint, not a requirement).
+/// Placeholder tokens embedded in the rendered header/tables. Each is
+/// exactly [`PATCH_WIDTH`] characters and unique, so its byte offset
+/// can be found in the rendered buffer and the slot overwritten with a
+/// same-width formatted value at patch time.
+const TOKENS: &[(&str, Patch)] = &[
+    ("@PF_EXTMIN_X@...........", Patch::ExtMin(0)),
+    ("@PF_EXTMIN_Y@...........", Patch::ExtMin(1)),
+    ("@PF_EXTMIN_Z@...........", Patch::ExtMin(2)),
+    ("@PF_EXTMAX_X@...........", Patch::ExtMax(0)),
+    ("@PF_EXTMAX_Y@...........", Patch::ExtMax(1)),
+    ("@PF_EXTMAX_Z@...........", Patch::ExtMax(2)),
+    ("@PF_LIMMIN_X@...........", Patch::LimMin(0)),
+    ("@PF_LIMMIN_Y@...........", Patch::LimMin(1)),
+    ("@PF_LIMMAX_X@...........", Patch::LimMax(0)),
+    ("@PF_LIMMAX_Y@...........", Patch::LimMax(1)),
+    ("@PF_VPCX@...............", Patch::ViewportCenterX),
+    ("@PF_VPCY@...............", Patch::ViewportCenterY),
+    ("@PF_VPH@................", Patch::ViewportHeight),
+];
+
+/// Render the HEADER + CLASSES + TABLES + BLOCKS skeleton and open the
+/// ENTITIES section, as one buffer. Rendering first (rather than
+/// streaming pair by pair) is what lets us record the placeholder
+/// offsets for later patching; the skeleton is ~10 KB, so the buffer
+/// is bounded and tiny next to the entity stream.
+fn render_skeleton(unit: Unit, layers: &[(&str, i32)]) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::with_capacity(12 * 1024);
+    let mut p = |code: i32, value: &str| {
+        // Writing to a Vec cannot fail.
+        let _ = pair(&mut out, code, value);
+    };
+    p(0, "SECTION");
+    p(2, "HEADER");
+    p(9, "$ACADVER");
+    p(1, "AC1021");
+    p(9, "$ACADMAINTVER");
+    p(70, "25");
+    p(9, "$DWGCODEPAGE");
+    p(3, "ANSI_1252");
+    p(9, "$LASTSAVEDBY");
+    p(1, "PlyForge");
+    p(9, "$INSBASE");
+    p(10, "0");
+    p(20, "0");
+    p(30, "0");
+    p(9, "$EXTMIN");
+    p(10, "@PF_EXTMIN_X@...........");
+    p(20, "@PF_EXTMIN_Y@...........");
+    p(30, "@PF_EXTMIN_Z@...........");
+    p(9, "$EXTMAX");
+    p(10, "@PF_EXTMAX_X@...........");
+    p(20, "@PF_EXTMAX_Y@...........");
+    p(30, "@PF_EXTMAX_Z@...........");
+    p(9, "$LIMMIN");
+    p(10, "@PF_LIMMIN_X@...........");
+    p(20, "@PF_LIMMIN_Y@...........");
+    p(9, "$LIMMAX");
+    p(10, "@PF_LIMMAX_X@...........");
+    p(20, "@PF_LIMMAX_Y@...........");
+    p(9, "$ORTHOMODE");
+    p(70, "0");
+    p(9, "$REGENMODE");
+    p(70, "1");
+    p(9, "$FILLMODE");
+    p(70, "1");
+    p(9, "$QTEXTMODE");
+    p(70, "0");
+    p(9, "$MIRRTEXT");
+    p(70, "1");
+    p(9, "$LTSCALE");
+    p(40, "1");
+    p(9, "$ATTMODE");
+    p(70, "1");
+    p(9, "$TEXTSIZE");
+    p(40, "2.5");
+    p(9, "$TRACEWID");
+    p(40, "1");
+    p(9, "$TEXTSTYLE");
+    p(7, "Standard");
+    p(9, "$CLAYER");
+    p(8, "0");
+    p(9, "$CELTYPE");
+    p(6, "ByLayer");
+    p(9, "$CECOLOR");
+    p(62, "256");
+    p(9, "$CELTSCALE");
+    p(40, "1");
+    p(9, "$DIMSTYLE");
+    p(2, "Standard");
+    p(9, "$LUNITS");
+    p(70, "2");
+    p(9, "$LUPREC");
+    p(70, "4");
+    p(9, "$HANDSEED");
+    p(5, HANDSEED);
+    p(9, "$TILEMODE");
+    p(70, "1");
+    p(9, "$MAXACTVP");
+    p(70, "64");
+    p(9, "$MEASUREMENT");
+    p(70, if unit.is_metric() { "1" } else { "0" });
+    p(9, "$INSUNITS");
+    p(70, &unit.insunits_code().to_string());
+    p(9, "$EXTNAMES");
+    p(290, "1");
+    p(9, "$PSTYLEMODE");
+    p(290, "1");
+    p(9, "$CMATERIAL");
+    p(347, "20");
+    p(0, "ENDSEC");
+    drop(p);
+
+    out.extend_from_slice(dxf_skeleton::CLASSES_SECTION.as_bytes());
+
+    // TABLES, with the caller's layers spliced into the LAYER table.
+    // Layer entries take fixed handles from 0x40 up (clear of the
+    // skeleton's low range and of entity handles at 0x100+), owner is
+    // the LAYER table itself (handle 1), and each references the
+    // standard plot-style (390) and material (347) objects.
+    let tables_before = dxf_skeleton::TABLES_BEFORE_LAYERS
+        .replace("{{LAYER_COUNT}}", &(layers.len() + 1).to_string());
+    out.extend_from_slice(tables_before.as_bytes());
+    let mut layer_records: Vec<u8> = Vec::new();
+    for (i, (name, color)) in layers.iter().enumerate() {
+        let handle = format!("{:X}", 0x40 + i);
+        let _ = pair(&mut layer_records, 0, "LAYER");
+        let _ = pair(&mut layer_records, 5, &handle);
+        let _ = pair(&mut layer_records, 330, "1");
+        let _ = pair(&mut layer_records, 100, "AcDbSymbolTableRecord");
+        let _ = pair(&mut layer_records, 100, "AcDbLayerTableRecord");
+        let _ = pair(&mut layer_records, 2, name);
+        let _ = pair(&mut layer_records, 70, "0");
+        let _ = pair(&mut layer_records, 62, &color.to_string());
+        let _ = pair(&mut layer_records, 6, "Continuous");
+        let _ = pair(&mut layer_records, 370, "-3");
+        let _ = pair(&mut layer_records, 390, "13");
+        let _ = pair(&mut layer_records, 347, "21");
+    }
+    // Defpoints, the standard non-plotting layer every drawing carries.
+    let defpoints_handle = format!("{:X}", 0x40 + layers.len());
+    let _ = pair(&mut layer_records, 0, "LAYER");
+    let _ = pair(&mut layer_records, 5, &defpoints_handle);
+    let _ = pair(&mut layer_records, 330, "1");
+    let _ = pair(&mut layer_records, 100, "AcDbSymbolTableRecord");
+    let _ = pair(&mut layer_records, 100, "AcDbLayerTableRecord");
+    let _ = pair(&mut layer_records, 2, "Defpoints");
+    let _ = pair(&mut layer_records, 70, "0");
+    let _ = pair(&mut layer_records, 62, "7");
+    let _ = pair(&mut layer_records, 6, "Continuous");
+    let _ = pair(&mut layer_records, 290, "0");
+    let _ = pair(&mut layer_records, 370, "-3");
+    let _ = pair(&mut layer_records, 390, "13");
+    let _ = pair(&mut layer_records, 347, "21");
+    out.extend_from_slice(&layer_records);
+    out.extend_from_slice(dxf_skeleton::TABLES_AFTER_LAYERS.as_bytes());
+    out.extend_from_slice(dxf_skeleton::BLOCKS_SECTION.as_bytes());
+
+    let _ = pair(&mut out, 0, "SECTION");
+    let _ = pair(&mut out, 2, "ENTITIES");
+    out
+}
+
+/// Find placeholder offsets in a rendered skeleton and blank the slots
+/// to same-width zeros, so even an unpatched partial file contains
+/// parseable numbers.
+fn prepare_skeleton(mut buf: Vec<u8>) -> (Vec<u8>, Vec<(u64, Patch)>) {
+    let mut patches = Vec::with_capacity(TOKENS.len());
+    for (token, patch) in TOKENS {
+        debug_assert_eq!(token.len(), PATCH_WIDTH);
+        let pos = buf
+            .windows(token.len())
+            .position(|window| window == token.as_bytes())
+            .expect("skeleton placeholder present");
+        buf[pos..pos + PATCH_WIDTH].copy_from_slice(format_patch(0.0).as_bytes());
+        patches.push((pos as u64, *patch));
+    }
+    (buf, patches)
+}
+
+/// Write the complete DXF skeleton (HEADER through BLOCKS) and open
+/// ENTITIES, returning the state entity writers thread through.
+/// `extents`, when known up front (views), locks the framing bounds;
+/// otherwise bounds accumulate from written geometry and are patched
+/// in by [`write_footer`].
 pub fn write_header<W: Write>(
     w: &mut W,
     unit: Unit,
     extents: Option<([f64; 3], [f64; 3])>,
-) -> std::io::Result<()> {
+) -> std::io::Result<DxfState> {
     write_header_with_layers(w, unit, extents, &[(LAYER, 7)])
 }
 
@@ -123,76 +448,46 @@ pub fn write_header_with_layers<W: Write>(
     unit: Unit,
     extents: Option<([f64; 3], [f64; 3])>,
     layers: &[(&str, i32)],
-) -> std::io::Result<()> {
-    pair(w, 0, "SECTION")?;
-    pair(w, 2, "HEADER")?;
-    pair(w, 9, "$ACADVER")?;
-    pair(w, 1, "AC1021")?;
-    pair(w, 9, "$INSUNITS")?;
-    pair(w, 70, &unit.insunits_code().to_string())?;
-    pair(w, 9, "$MEASUREMENT")?;
-    pair(w, 70, if unit.is_metric() { "1" } else { "0" })?;
+) -> std::io::Result<DxfState> {
+    let (buf, patches) = prepare_skeleton(render_skeleton(unit, layers));
+    w.write_all(&buf)?;
+    let mut state = DxfState {
+        next_handle: FIRST_ENTITY_HANDLE,
+        bounds_min: [0.0; 3],
+        bounds_max: [0.0; 3],
+        has_bounds: false,
+        bounds_locked: false,
+        patches,
+    };
     if let Some((min, max)) = extents {
-        pair(w, 9, "$EXTMIN")?;
-        pair(w, 10, &format_coord(min[0]))?;
-        pair(w, 20, &format_coord(min[1]))?;
-        pair(w, 30, &format_coord(min[2]))?;
-        pair(w, 9, "$EXTMAX")?;
-        pair(w, 10, &format_coord(max[0]))?;
-        pair(w, 20, &format_coord(max[1]))?;
-        pair(w, 30, &format_coord(max[2]))?;
+        state.set_bounds(min, max);
     }
-    pair(w, 0, "ENDSEC")?;
+    Ok(state)
+}
 
-    // Minimal tables: linetype + layer + style. Some readers reject DXF
-    // files whose ENTITIES reference layer "0" without a LAYER table.
-    pair(w, 0, "SECTION")?;
-    pair(w, 2, "TABLES")?;
-
-    pair(w, 0, "TABLE")?;
-    pair(w, 2, "LTYPE")?;
-    pair(w, 70, "1")?;
-    pair(w, 0, "LTYPE")?;
-    pair(w, 2, "Continuous")?;
-    pair(w, 70, "0")?;
-    pair(w, 3, "Solid line")?;
-    pair(w, 72, "65")?;
-    pair(w, 73, "0")?;
-    pair(w, 40, "0")?;
-    pair(w, 0, "ENDTAB")?;
-
-    pair(w, 0, "TABLE")?;
-    pair(w, 2, "LAYER")?;
-    pair(w, 70, &layers.len().to_string())?;
-    for (name, color) in layers {
-        pair(w, 0, "LAYER")?;
-        pair(w, 2, name)?;
-        pair(w, 70, "0")?;
-        pair(w, 62, &color.to_string())?;
-        pair(w, 6, "Continuous")?;
-    }
-    pair(w, 0, "ENDTAB")?;
-
-    pair(w, 0, "TABLE")?;
-    pair(w, 2, "STYLE")?;
-    pair(w, 70, "1")?;
-    pair(w, 0, "STYLE")?;
-    pair(w, 2, "Standard")?;
-    pair(w, 70, "0")?;
-    pair(w, 40, "0")?;
-    pair(w, 41, "1")?;
-    pair(w, 50, "0")?;
-    pair(w, 71, "0")?;
-    pair(w, 42, "0.2")?;
-    pair(w, 3, "txt")?;
-    pair(w, 4, "")?;
-    pair(w, 0, "ENDTAB")?;
-
-    pair(w, 0, "ENDSEC")?;
-
-    pair(w, 0, "SECTION")?;
-    pair(w, 2, "ENTITIES")?;
-    Ok(())
+/// Reconstruct the state for a resumed conversion: the skeleton is
+/// already in the partial file, so nothing is written; placeholder
+/// offsets are recomputed by rendering the same skeleton (same unit,
+/// same layers — the checkpoint fingerprint guarantees both), the
+/// handle allocator resumes after the entities already written, and
+/// bounds are restored from the checkpoint.
+pub fn resumed_state(
+    unit: Unit,
+    layers: &[(&str, i32)],
+    next_handle: u64,
+    bounds: Option<([f64; 3], [f64; 3])>,
+) -> DxfState {
+    let (_, patches) = prepare_skeleton(render_skeleton(unit, layers));
+    let mut state = DxfState {
+        next_handle,
+        bounds_min: [0.0; 3],
+        bounds_max: [0.0; 3],
+        has_bounds: false,
+        bounds_locked: false,
+        patches,
+    };
+    state.restore_bounds(bounds);
+    state
 }
 
 /// Pack an RGB triple into a DXF true-color integer (group code 420).
@@ -200,36 +495,49 @@ fn true_color(rgb: [u8; 3]) -> u32 {
     ((rgb[0] as u32) << 16) | ((rgb[1] as u32) << 8) | rgb[2] as u32
 }
 
-/// Write one `POINT` entity (point-cloud output).
-pub fn write_point<W: Write>(
+/// Common entity preamble: type, handle, owner, AcDbEntity subclass,
+/// layer, and true color when present.
+fn entity_head<W: Write>(
     w: &mut W,
-    xyz: [f64; 3],
+    state: &mut DxfState,
+    entity: &str,
+    layer: &str,
     color: Option<[u8; 3]>,
-) -> std::io::Result<()> {
-    pair(w, 0, "POINT")?;
-    pair(w, 8, LAYER)?;
+) -> std::io::Result<String> {
+    let handle = state.handle();
+    pair(w, 0, entity)?;
+    pair(w, 5, &handle)?;
+    pair(w, 330, MODEL_SPACE_HANDLE)?;
+    pair(w, 100, "AcDbEntity")?;
+    pair(w, 8, layer)?;
     if let Some(rgb) = color {
         pair(w, 420, &true_color(rgb).to_string())?;
     }
-    pair(w, 10, &format_coord(xyz[0]))?;
-    pair(w, 20, &format_coord(xyz[1]))?;
-    pair(w, 30, &format_coord(xyz[2]))?;
-    Ok(())
+    Ok(handle)
+}
+
+/// Write one `POINT` entity (point-cloud output).
+pub fn write_point<W: Write>(
+    w: &mut W,
+    state: &mut DxfState,
+    xyz: [f64; 3],
+    color: Option<[u8; 3]>,
+) -> std::io::Result<()> {
+    write_point_on_layer(w, state, xyz, color, LAYER)
 }
 
 /// Write one `POINT` entity on a named layer (views linework puts
 /// projected points on `GEOMETRY`).
 pub fn write_point_on_layer<W: Write>(
     w: &mut W,
+    state: &mut DxfState,
     xyz: [f64; 3],
     color: Option<[u8; 3]>,
     layer: &str,
 ) -> std::io::Result<()> {
-    pair(w, 0, "POINT")?;
-    pair(w, 8, layer)?;
-    if let Some(rgb) = color {
-        pair(w, 420, &true_color(rgb).to_string())?;
-    }
+    state.observe(xyz);
+    entity_head(w, state, "POINT", layer, color)?;
+    pair(w, 100, "AcDbPoint")?;
     pair(w, 10, &format_coord(xyz[0]))?;
     pair(w, 20, &format_coord(xyz[1]))?;
     pair(w, 30, &format_coord(xyz[2]))?;
@@ -240,16 +548,16 @@ pub fn write_point_on_layer<W: Write>(
 /// segments, dimension/scale-bar geometry).
 pub fn write_line<W: Write>(
     w: &mut W,
+    state: &mut DxfState,
     from: [f64; 3],
     to: [f64; 3],
     color: Option<[u8; 3]>,
     layer: &str,
 ) -> std::io::Result<()> {
-    pair(w, 0, "LINE")?;
-    pair(w, 8, layer)?;
-    if let Some(rgb) = color {
-        pair(w, 420, &true_color(rgb).to_string())?;
-    }
+    state.observe(from);
+    state.observe(to);
+    entity_head(w, state, "LINE", layer, color)?;
+    pair(w, 100, "AcDbLine")?;
     pair(w, 10, &format_coord(from[0]))?;
     pair(w, 20, &format_coord(from[1]))?;
     pair(w, 30, &format_coord(from[2]))?;
@@ -277,14 +585,16 @@ pub enum TextAlign {
 /// is not plain left-baseline.
 pub fn write_text<W: Write>(
     w: &mut W,
+    state: &mut DxfState,
     anchor: [f64; 3],
     height: f64,
     text: &str,
     align: TextAlign,
     layer: &str,
 ) -> std::io::Result<()> {
-    pair(w, 0, "TEXT")?;
-    pair(w, 8, layer)?;
+    state.observe(anchor);
+    entity_head(w, state, "TEXT", layer, None)?;
+    pair(w, 100, "AcDbText")?;
     pair(w, 10, &format_coord(anchor[0]))?;
     pair(w, 20, &format_coord(anchor[1]))?;
     pair(w, 30, &format_coord(anchor[2]))?;
@@ -307,10 +617,13 @@ pub fn write_text<W: Write>(
                 TextAlign::Left => "0",
             },
         )?;
-        pair(w, 73, "2")?; // vertical: middle
         pair(w, 11, &format_coord(anchor[0]))?;
         pair(w, 21, &format_coord(anchor[1]))?;
         pair(w, 31, &format_coord(anchor[2]))?;
+        // DXF splits TEXT across two AcDbText subclass records; the
+        // vertical justification lives in the second one.
+        pair(w, 100, "AcDbText")?;
+        pair(w, 73, "2")?; // vertical: middle
     }
     Ok(())
 }
@@ -325,20 +638,25 @@ pub struct PolyfaceFace {
     pub color: Option<[u8; 3]>,
 }
 
-/// Write one polyface mesh entity: a `POLYLINE` header, one `VERTEX` per
-/// vertex (with true color), one `VERTEX` per face (indices in group
-/// codes 71–74), and `SEQEND`.
+/// Write one polyface mesh entity: a `POLYLINE` header, one `VERTEX`
+/// per vertex (with true color), one `VERTEX` per face (indices in
+/// group codes 71–74), and `SEQEND`. Every record carries its own
+/// handle/owner/subclass markers; `SEQEND` is owned by the `POLYLINE`.
 ///
-/// `vertices` must contain at most [`MAX_POLYFACE_VERTICES`] entries and
-/// every face index must reference them (1-based).
+/// `vertices` must contain at most [`MAX_POLYFACE_VERTICES`] entries
+/// and every face index must reference them (1-based).
 pub fn write_polyface<W: Write>(
     w: &mut W,
+    state: &mut DxfState,
     vertices: &[([f64; 3], Option<[u8; 3]>)],
     faces: &[PolyfaceFace],
 ) -> std::io::Result<()> {
     debug_assert!(vertices.len() <= MAX_POLYFACE_VERTICES);
-    pair(w, 0, "POLYLINE")?;
-    pair(w, 8, LAYER)?;
+    for (xyz, _) in vertices {
+        state.observe(*xyz);
+    }
+    let polyline_handle = entity_head(w, state, "POLYLINE", LAYER, None)?;
+    pair(w, 100, "AcDbPolyFaceMesh")?;
     pair(w, 66, "1")?; // vertices follow
     pair(w, 10, "0")?;
     pair(w, 20, "0")?;
@@ -347,22 +665,18 @@ pub fn write_polyface<W: Write>(
     pair(w, 71, &vertices.len().to_string())?;
     pair(w, 72, &faces.len().to_string())?;
     for (xyz, color) in vertices {
-        pair(w, 0, "VERTEX")?;
-        pair(w, 8, LAYER)?;
-        if let Some(rgb) = color {
-            pair(w, 420, &true_color(*rgb).to_string())?;
-        }
+        entity_head(w, state, "VERTEX", LAYER, *color)?;
+        pair(w, 100, "AcDbVertex")?;
+        pair(w, 100, "AcDbPolyFaceMeshVertex")?;
         pair(w, 10, &format_coord(xyz[0]))?;
         pair(w, 20, &format_coord(xyz[1]))?;
         pair(w, 30, &format_coord(xyz[2]))?;
         pair(w, 70, "192")?; // 128 (polyface) + 64 (mesh vertex)
     }
     for face in faces {
-        pair(w, 0, "VERTEX")?;
-        pair(w, 8, LAYER)?;
-        if let Some(rgb) = face.color {
-            pair(w, 420, &true_color(rgb).to_string())?;
-        }
+        entity_head(w, state, "VERTEX", LAYER, face.color)?;
+        pair(w, 100, "AcDbVertex")?;
+        pair(w, 100, "AcDbFaceRecord")?;
         pair(w, 10, "0")?;
         pair(w, 20, "0")?;
         pair(w, 30, "0")?;
@@ -374,14 +688,85 @@ pub fn write_polyface<W: Write>(
             pair(w, 74, &face.indices[3].to_string())?;
         }
     }
+    let seqend_handle = state.handle();
     pair(w, 0, "SEQEND")?;
+    pair(w, 5, &seqend_handle)?;
+    pair(w, 330, &polyline_handle)?;
+    pair(w, 100, "AcDbEntity")?;
     pair(w, 8, LAYER)?;
     Ok(())
 }
 
-/// Close the ENTITIES section and end the file.
-pub fn write_footer<W: Write>(w: &mut W) -> std::io::Result<()> {
+/// Viewport framing for the `*Active` VPORT: center on the bounds,
+/// height covering the model (the skeleton's aspect ratio is 1.34)
+/// with a small margin, so the drawing opens with the model filling
+/// the view. Degenerate bounds (a single point) get a unit height.
+fn viewport_framing(min: [f64; 3], max: [f64; 3]) -> (f64, f64, f64) {
+    let center_x = (min[0] + max[0]) / 2.0;
+    let center_y = (min[1] + max[1]) / 2.0;
+    let width = (max[0] - min[0]).abs();
+    let height = (max[1] - min[1]).abs();
+    let view_height = height.max(width / 1.34) * 1.15;
+    (
+        center_x,
+        center_y,
+        if view_height > 0.0 && view_height.is_finite() {
+            view_height
+        } else {
+            1.0
+        },
+    )
+}
+
+/// Close ENTITIES, write OBJECTS and EOF, then patch the header/VPORT
+/// placeholders with the final bounds and framing.
+///
+/// The writer must be seekable (a file or an in-memory cursor) for the
+/// patch step; patching overwrites same-width text, so the byte count
+/// the converter checkpointed stays exact.
+pub fn write_footer<W: Write + Seek>(
+    w: &mut CountingWriter<W>,
+    state: &DxfState,
+) -> std::io::Result<()> {
+    let (min, max) = state.framing_bounds();
     pair(w, 0, "ENDSEC")?;
+    let objects = dxf_skeleton::OBJECTS_SECTION
+        .replace("{{EXTMIN_X}}", &format_coord(min[0]))
+        .replace("{{EXTMIN_Y}}", &format_coord(min[1]))
+        .replace("{{EXTMIN_Z}}", &format_coord(min[2]))
+        .replace("{{EXTMAX_X}}", &format_coord(max[0]))
+        .replace("{{EXTMAX_Y}}", &format_coord(max[1]))
+        .replace("{{EXTMAX_Z}}", &format_coord(max[2]));
+    w.write_all(objects.as_bytes())?;
     pair(w, 0, "EOF")?;
-    Ok(())
+    w.flush()?;
+
+    // Limits: bounds in XY, expanded a hair when degenerate so
+    // LIMMIN < LIMMAX always holds.
+    let mut lim_min = [min[0], min[1]];
+    let mut lim_max = [max[0], max[1]];
+    for axis in 0..2 {
+        if lim_max[axis] <= lim_min[axis] {
+            lim_min[axis] -= 0.5;
+            lim_max[axis] += 0.5;
+        }
+    }
+    let (center_x, center_y, view_height) = viewport_framing(min, max);
+
+    let inner = w.inner_mut();
+    for (offset, patch) in &state.patches {
+        let value = match patch {
+            Patch::ExtMin(axis) => min[*axis],
+            Patch::ExtMax(axis) => max[*axis],
+            Patch::LimMin(axis) => lim_min[*axis],
+            Patch::LimMax(axis) => lim_max[*axis],
+            Patch::ViewportCenterX => center_x,
+            Patch::ViewportCenterY => center_y,
+            Patch::ViewportHeight => view_height,
+        };
+        inner.seek(SeekFrom::Start(*offset))?;
+        inner.write_all(format_patch(value).as_bytes())?;
+    }
+    inner.seek(SeekFrom::End(0))?;
+    inner.flush()
 }
