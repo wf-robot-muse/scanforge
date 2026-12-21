@@ -1,4 +1,5 @@
 <!DOCTYPE html>
+<!-- PlyForge 0.3.0 adaptive UI -->
 <html lang="en">
 <head>
 <meta charset="utf-8">
@@ -6,167 +7,230 @@
 <title>PlyForge — PLY to AutoCAD DXF</title>
 <meta name="description" content="Convert PLY mesh and point-cloud files to AutoCAD DXF and generate six orthogonal views in your browser. Files are processed locally — nothing is uploaded.">
 <link rel="icon" href="favicon.svg" type="image/svg+xml">
+<link rel="icon" href="favicon.png" type="image/png">
 <link rel="stylesheet" href="style.css">
 </head>
-<body>
-<main>
-  <header>
-    <img src="logo.png" alt="PlyForge logo">
-    <div>
+<body data-version="0.3.0">
+<div class="app">
+  <nav class="side-rail" aria-label="Primary">
+    <img class="rail-logo" src="logo.png" alt="PlyForge logo">
+    <div class="rail-name">Ply<span>Forge</span></div>
+    <button type="button" class="rail-item mode-btn on" data-mode="convert"
+            aria-pressed="true">Convert</button>
+    <button type="button" class="rail-item mode-btn" data-mode="views"
+            aria-pressed="false">Views</button>
+    <button type="button" class="rail-item rail-help" id="rail-help">? Help</button>
+  </nav>
+
+  <div class="work">
+    <header class="top-bar">
+      <img src="logo.png" alt="PlyForge logo">
       <h1>Ply<span>Forge</span></h1>
-      <p>Convert PLY mesh / point-cloud files to AutoCAD DXF, or generate six
-         orthogonal views — locally in your browser, nothing is uploaded</p>
-    </div>
-    <div class="spacer"></div>
-    <button id="help-btn" type="button">Help</button>
-  </header>
+      <div class="spacer"></div>
+      <button id="help-btn" type="button" aria-label="Help">?</button>
+    </header>
 
-  <section class="card">
-    <div id="dropzone" role="button" tabindex="0">
-      <strong>Drop .ply files here</strong><br>
-      or click to choose files — mesh or point cloud, detected automatically
-    </div>
-    <input id="file-input" type="file" accept=".ply" multiple hidden>
-    <ul id="files"></ul>
-  </section>
+    <main>
+      <div class="segmented mode-switch" role="group" aria-label="Mode">
+        <button type="button" class="mode-btn on" data-mode="convert"
+                aria-pressed="true">Convert</button>
+        <button type="button" class="mode-btn" data-mode="views"
+                aria-pressed="false">Views</button>
+      </div>
 
-  <div class="segmented" role="tablist" aria-label="Mode">
-    <button id="tab-convert" type="button" class="on">Convert</button>
-    <button id="tab-views" type="button">Views</button>
-  </div>
-
-  <section class="card" id="views-options" hidden>
-    <div class="options">
-      <div class="field" style="grid-column: 1 / -1">
-        <label>Views — auto-aligned to principal axes</label>
-        <div class="chips" id="view-chips">
-          <button type="button" class="chip on" data-view="front">Front</button>
-          <button type="button" class="chip on" data-view="back">Back</button>
-          <button type="button" class="chip on" data-view="left">Left</button>
-          <button type="button" class="chip on" data-view="right">Right</button>
-          <button type="button" class="chip on" data-view="top">Top</button>
-          <button type="button" class="chip on" data-view="bottom">Bottom</button>
+      <section class="card" aria-labelledby="file-label">
+        <div class="label-row">
+          <span class="section-label" id="file-label">File</span>
+          <button type="button" class="info-btn" data-help="file"
+                  aria-label="About: File">ⓘ</button>
         </div>
-        <div class="hint">Front is the long facade; up follows the file's +Z.
-          Six individual files, not a contact sheet.</div>
-      </div>
-      <div class="field">
-        <label for="section-height">Section cut height</label>
-        <input id="section-height" type="number" min="0" step="any"
-               placeholder="Off — e.g. 4">
-        <div class="hint">Height above the model's bottom, in target units.
-          Adds a floor-plan section view. Leave empty for none.</div>
-      </div>
-      <div class="field">
-        <label for="image-size">Image size</label>
-        <select id="image-size">
-          <option value="1024">1024 px</option>
-          <option value="2048" selected>2048 px</option>
-          <option value="4096">4096 px</option>
-        </select>
-        <div class="hint">PNG long edge.</div>
-      </div>
-      <div class="field">
-        <label>Output</label>
-        <div class="toggles">
-          <label><input id="fmt-png" type="checkbox" checked> PNG images</label>
-          <label><input id="fmt-dxf" type="checkbox" checked> DXF linework</label>
-          <label><input id="opt-dimensions" type="checkbox" checked> Scale + dimensions</label>
+        <div id="dropzone" role="button" tabindex="0"
+             aria-label="Choose PLY files, or drop them here">
+          <strong>Drop .ply files here</strong><br>
+          or click to choose files
         </div>
-      </div>
-    </div>
-  </section>
+        <input id="file-input" type="file" accept=".ply" multiple hidden>
+        <ul id="files"></ul>
+      </section>
 
-  <section class="card">
-    <div class="options">
-      <div class="field">
-        <label for="units-source">Units (required)</label>
+      <section class="card" aria-labelledby="units-label">
+        <div class="label-row">
+          <span class="section-label" id="units-label">Units</span>
+          <button type="button" class="info-btn" data-help="units"
+                  aria-label="About: Units">ⓘ</button>
+        </div>
         <div class="units-row">
-          <select id="units-source">
-            <option value="">Select units…</option>
-            <option value="mm">millimeters (mm)</option>
-            <option value="cm">centimeters (cm)</option>
-            <option value="m">meters (m)</option>
-            <option value="km">kilometers (km)</option>
-            <option value="in">inches (in)</option>
-            <option value="ft">feet (ft)</option>
-            <option value="yd">yards (yd)</option>
-            <option value="mi">miles (mi)</option>
-          </select>
-          <span class="arrow">&rarr;</span>
-          <select id="units-target" aria-label="Target units">
-            <option value="">same</option>
-            <option value="mm">mm</option>
-            <option value="cm">cm</option>
-            <option value="m">m</option>
-            <option value="km">km</option>
-            <option value="in">in</option>
-            <option value="ft">ft</option>
-            <option value="yd">yd</option>
-            <option value="mi">mi</option>
-          </select>
+          <div class="unit-col">
+            <label for="units-source">Units in file</label>
+            <select id="units-source">
+              <option value="">Select units…</option>
+              <option value="mm">millimeters (mm)</option>
+              <option value="cm">centimeters (cm)</option>
+              <option value="m">meters (m)</option>
+              <option value="km">kilometers (km)</option>
+              <option value="in">inches (in)</option>
+              <option value="ft">feet (ft)</option>
+              <option value="yd">yards (yd)</option>
+              <option value="mi">miles (mi)</option>
+            </select>
+          </div>
+          <span class="arrow" aria-hidden="true">&rarr;</span>
+          <div class="unit-col">
+            <label for="units-target">Output units</label>
+            <select id="units-target">
+              <option value="">Same</option>
+              <option value="mm">millimeters (mm)</option>
+              <option value="cm">centimeters (cm)</option>
+              <option value="m">meters (m)</option>
+              <option value="km">kilometers (km)</option>
+              <option value="in">inches (in)</option>
+              <option value="ft">feet (ft)</option>
+              <option value="yd">yards (yd)</option>
+              <option value="mi">miles (mi)</option>
+            </select>
+          </div>
         </div>
-        <div class="hint">PLY files carry no units, so PlyForge never guesses.
-          Source only = label the DXF, coordinates unchanged. Source &rarr; target
-          = scale coordinates and label the target.</div>
-      </div>
+      </section>
 
-      <div class="field" id="mode-field">
-        <label for="mode">Mode</label>
-        <select id="mode">
-          <option value="auto">Auto-detect (recommended)</option>
-          <option value="mesh">Mesh</option>
-          <option value="point">Point cloud</option>
-        </select>
-        <div class="hint">Forcing the wrong mode is an error, never a silent
-          conversion.</div>
-      </div>
+      <section class="card more-options" id="more-options">
+        <button type="button" id="more-toggle" aria-expanded="false"
+                aria-controls="more-body">
+          <span>More options</span>
+          <span class="chevron" aria-hidden="true">&#9656;</span>
+        </button>
+        <div id="more-body" hidden>
+          <div class="options">
+            <div class="field" id="mode-field">
+              <div class="label-row">
+                <label for="mode">Mode</label>
+                <button type="button" class="info-btn" data-help="file"
+                        aria-label="About: Mode">ⓘ</button>
+              </div>
+              <select id="mode">
+                <option value="auto">Auto-detect (recommended)</option>
+                <option value="mesh">Mesh</option>
+                <option value="point">Point cloud</option>
+              </select>
+            </div>
 
-      <div class="field">
-        <label for="reduce-kind">Reduce</label>
-        <div class="reduce-row">
-          <select id="reduce-kind">
-            <option value="">Off — keep everything</option>
-            <option value="percent">Keep percent</option>
-            <option value="count">Target count</option>
-          </select>
-          <input id="reduce-value" type="number" min="1" step="any"
-                 placeholder="25 or 500000" disabled>
+            <div class="field">
+              <div class="label-row">
+                <label for="reduce-kind">Reduce</label>
+                <button type="button" class="info-btn" data-help="reduce"
+                        aria-label="About: Reduce">ⓘ</button>
+              </div>
+              <div class="reduce-row">
+                <select id="reduce-kind">
+                  <option value="">Off — keep everything</option>
+                  <option value="percent">Keep percent</option>
+                  <option value="count">Target count</option>
+                </select>
+                <input id="reduce-value" type="number" min="1" step="any"
+                       placeholder="25 or 500000" disabled
+                       aria-label="Reduce value">
+              </div>
+            </div>
+
+            <div class="field field-wide" id="views-options" hidden>
+              <div class="options">
+                <div class="field field-wide">
+                  <div class="label-row">
+                    <span class="field-label" id="views-which-label">Which views</span>
+                    <button type="button" class="info-btn" data-help="views-which"
+                            aria-label="About: Which views">ⓘ</button>
+                  </div>
+                  <div class="chips" id="view-chips" role="group"
+                       aria-labelledby="views-which-label">
+                    <button type="button" class="chip on" data-view="front" aria-pressed="true">Front</button>
+                    <button type="button" class="chip on" data-view="back" aria-pressed="true">Back</button>
+                    <button type="button" class="chip on" data-view="left" aria-pressed="true">Left</button>
+                    <button type="button" class="chip on" data-view="right" aria-pressed="true">Right</button>
+                    <button type="button" class="chip on" data-view="top" aria-pressed="true">Top</button>
+                    <button type="button" class="chip on" data-view="bottom" aria-pressed="true">Bottom</button>
+                  </div>
+                </div>
+                <div class="field">
+                  <div class="label-row">
+                    <span class="field-label">Formats</span>
+                    <button type="button" class="info-btn" data-help="views-format"
+                            aria-label="About: Formats">ⓘ</button>
+                  </div>
+                  <div class="toggles">
+                    <label><input id="fmt-png" type="checkbox" checked> PNG images</label>
+                    <label><input id="fmt-dxf" type="checkbox" checked> DXF linework</label>
+                  </div>
+                </div>
+                <div class="field">
+                  <div class="label-row">
+                    <span class="field-label">Scale + dimensions</span>
+                    <button type="button" class="info-btn" data-help="views-dimensions"
+                            aria-label="About: Scale and dimensions">ⓘ</button>
+                  </div>
+                  <div class="toggles">
+                    <label><input id="opt-dimensions" type="checkbox" checked>
+                      Show on each view</label>
+                  </div>
+                </div>
+                <div class="field">
+                  <div class="label-row">
+                    <label for="section-height">Section cut height</label>
+                    <button type="button" class="info-btn" data-help="views-section"
+                            aria-label="About: Section cut">ⓘ</button>
+                  </div>
+                  <input id="section-height" type="number" min="0" step="any"
+                         placeholder="Off — e.g. 4">
+                </div>
+                <div class="field">
+                  <div class="label-row">
+                    <label for="image-size">Image size</label>
+                    <button type="button" class="info-btn" data-help="views-size"
+                            aria-label="About: Image size">ⓘ</button>
+                  </div>
+                  <select id="image-size">
+                    <option value="1024">1024 px</option>
+                    <option value="2048" selected>2048 px</option>
+                    <option value="4096">4096 px</option>
+                  </select>
+                </div>
+              </div>
+            </div>
+          </div>
         </div>
-        <div class="hint">Percent kept (25 = keep a quarter) or target
-          faces/points (500000). Mesh simplification is approximate; the
-          summary reports the achieved count.</div>
+      </section>
+
+      <button id="convert" type="button" disabled>Loading converter…</button>
+
+      <div class="progress-wrap" id="progress-wrap" hidden>
+        <div class="label-row">
+          <span class="section-label">Progress</span>
+          <button type="button" class="info-btn" data-help="progress"
+                  aria-label="About: Progress">ⓘ</button>
+        </div>
+        <div class="progress-track"><div id="progress-bar"></div></div>
+        <div id="progress-text" aria-live="polite"></div>
       </div>
 
-      <div class="field">
-        <label>Output</label>
-        <div class="hint" style="margin-top:0">Converted files download as
-          <em>name.dxf</em>; views download as one <em>name_views.zip</em> with
-          the individual PNG/DXF files inside. Very large files run faster in
-          the desktop app, which also resumes interrupted conversions; the
-          web version works in one pass in this tab.</div>
-      </div>
+      <section class="card" id="results" hidden></section>
+
+      <footer id="about">PlyForge 0.3.0 · © Wade Feltman · Apache 2.0</footer>
+    </main>
+  </div>
+</div>
+
+<div class="help-modal" id="help-modal" hidden>
+  <div class="help-scrim" id="help-scrim"></div>
+  <div class="help-panel" id="help-panel" role="dialog" aria-modal="true"
+       aria-labelledby="help-title">
+    <div class="help-head">
+      <h2 id="help-title">Help</h2>
+      <button type="button" id="help-x" aria-label="Close help">&times;</button>
     </div>
-  </section>
-
-  <button id="convert" type="button" disabled>Select units to convert</button>
-
-  <div class="progress-wrap" id="progress-wrap">
-    <div class="progress-track"><div id="progress-bar"></div></div>
-    <div id="progress-text"></div>
+    <div class="help-body" id="help-body" tabindex="0"></div>
+    <div class="help-foot">
+      <button type="button" id="help-close">Close</button>
+    </div>
   </div>
-
-  <section class="card" id="results"></section>
-
-  <footer id="about"></footer>
-</main>
-
-<dialog id="help-dialog">
-  <div class="dialog-body"><pre id="help-text"></pre></div>
-  <div class="dialog-actions">
-    <button id="help-close" type="button">Close</button>
-  </div>
-</dialog>
+</div>
 
 <script type="module" src="app.js"></script>
 </body>

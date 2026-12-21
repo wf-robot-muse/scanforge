@@ -233,7 +233,7 @@ pub fn missing_units_error() -> PlyError {
          and guessing wrong would silently produce a drawing at the wrong size. Declare \
          the units: -u m labels the output meters without changing coordinates; \
          -u m:ft converts meters to feet. Supported units: mm, cm, m, km, in, ft, yd, \
-         mi. Run plyforge --help for examples.",
+         mi.",
     )
 }
 

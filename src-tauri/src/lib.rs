@@ -18,8 +18,9 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use plyforge_core::{
-    convert_file, generate_views_file, inspect_file, parse_view_formats, thousands, ConvertOptions,
-    Mode, Progress, ProgressSink, Reduce, Units, ViewKind, ViewsOptions, HELP_TEXT, VERSION,
+    convert_file, generate_views_file, help_topics_json, inspect_file, parse_view_formats,
+    thousands, ConvertOptions, Mode, Progress, ProgressSink, Reduce, Units, ViewKind, ViewsOptions,
+    VERSION,
 };
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, State};
@@ -137,12 +138,12 @@ fn inspect(path: String) -> Result<InspectDto, String> {
     })
 }
 
-/// The shared help text, identical to `plyforge --help`.
+/// The shared help topics as JSON — the one help content source
+/// behind the GUI help modal, the per-section ⓘ modals, the web
+/// modal, and CLI `-?` output. The frontend renders it as text.
 #[tauri::command]
-fn help_text() -> String {
-    format!(
-        "{HELP_TEXT}\nABOUT:\n    PlyForge {VERSION} — © Wade Feltman. Licensed under the Apache License, Version 2.0.\n"
-    )
+fn help_topics() -> String {
+    help_topics_json()
 }
 
 /// PlyForge version for the About line.
@@ -302,7 +303,7 @@ pub fn run() {
         .manage(CancelFlag(Arc::new(AtomicBool::new(false))))
         .invoke_handler(tauri::generate_handler![
             inspect,
-            help_text,
+            help_topics,
             version,
             cancel_conversion,
             convert_files,
@@ -310,7 +311,19 @@ pub fn run() {
             open_folder
         ])
         .run(tauri::generate_context!())
-        .expect("PlyForge GUI failed to start");
+        .unwrap_or_else(|error| {
+            // No stack traces for the user: one descriptive line.
+            // (On Windows GUI-subsystem builds there may be no console;
+            // the message still lands in the OS error log via stderr
+            // when launched from a terminal.)
+            eprintln!(
+                "Error: PlyForge GUI failed to start: {error}. On Windows the GUI \
+                 needs the Microsoft WebView2 runtime (preinstalled on Windows 11 \
+                 and current Windows 10); on Linux it needs a graphical session. \
+                 The command line in this same file still works: PlyForge -?"
+            );
+            std::process::exit(15);
+        });
 }
 
 /// Views request from the frontend. Option strings are parsed by the

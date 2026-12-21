@@ -1,0 +1,90 @@
+# PlyForge test files
+
+Known-size test models. All dimensions below are exact, so any
+conversion or view can be checked against them in AutoCAD or by the
+dimension labels PlyForge draws.
+
+## Files
+
+| File | Type | Units | True overall size |
+|---|---|---|---|
+| `test-house-mesh-meters.ply` | Mesh, colored, interior partitions + door gaps, chimney | meters | 12.0 wide × 8.0 deep × 5.8 high (walls 3.0, roof ridge 5.0) |
+| `test-house-points-meters.ply` | Point cloud (200,533 points, binary), colored | meters | 12.0 × 8.0 × 5.8 |
+| `test-rotated-box-meters.ply` | Mesh, one color per face, rotated 30° about Z | meters | 10.0 × 6.0 × 4.0 |
+| `test-cube-10ft.ply` | Mesh cube | feet | 10 × 10 × 10 ft |
+
+## Conversion tests
+
+Keep scale (label only) — DXF measures 12 × 8 × 5.8, units = meters:
+
+    PlyForge test-house-mesh-meters.ply -u m
+
+Convert scale — DXF measures 39.37 × 26.25 × 19.03 ft, units = feet:
+
+    PlyForge test-house-mesh-meters.ply -u m:ft
+
+Point cloud, same expectations (POINT entities in the DXF):
+
+    PlyForge test-house-points-meters.ply -u m:ft
+
+Feet to meters — DXF measures 3.048 × 3.048 × 3.048 m:
+
+    PlyForge test-cube-10ft.ply -u ft:m
+
+Reduce test — roughly half the points/faces kept:
+
+    PlyForge test-house-points-meters.ply -u m -r 50%
+
+## Views tests
+
+Six views + section, dimensions in feet. Expect overall about
+39.5 ft wide × 26.4 ft deep × 19.1 ft high (the colored marker
+panels protrude 0.02 m past the walls, so the aligned bounding box
+is slightly larger than the 12.0 × 8.0 × 5.8 m structure). The section at 4 ft
+should show the interior partitions and door gaps as a floor plan;
+the top view should show the roof and chimney (roof plan):
+
+    PlyForge views test-house-mesh-meters.ply -u m:ft --section 4
+
+Same in meters, section at 1.2 m:
+
+    PlyForge views test-house-mesh-meters.ply -u m --section 1.2
+
+Point-cloud views (projected points, no edges):
+
+    PlyForge views test-house-points-meters.ply -u m:ft --section 4
+
+Auto-align test — the box is rotated 30°, so this proves PCA
+alignment. Expect dimensions 10 × 6 × 4 m
+(32.81 × 19.69 × 13.12 ft with `-u m:ft`), faces square to the
+page, one color per face so front/back/left/right are identifiable:
+
+    PlyForge views test-rotated-box-meters.ply -u m
+
+## Help / error tests (v0.3.0)
+
+    PlyForge -?
+    PlyForge views -?
+    PlyForge test-house-mesh-meters.ply            (missing --units error)
+    PlyForge test-house-mesh-meters.ply --unit m   (did-you-mean --units)
+    PlyForge test-house-mesh-meters.ply -u furlongs (invalid unit error)
+
+## Identifying the six views (house files)
+
+Each view has a unique colored marker, so all six can be told apart
+and checked against the file name:
+
+| View | Marker |
+|---|---|
+| Front | Red door + red square panel left of the door |
+| Back | Two blue window panels, no door |
+| Left | Green triangle window in the gable |
+| Right | Yellow square gable window + yellow garage panel |
+| Top | Roof with purple dormer (front slope) + chimney near the right end |
+| Bottom | Orange X across the floor |
+
+Note: PlyForge auto-aligns and cannot know which facade you call
+"front" — if front/back (or left/right) come out swapped versus this
+table, the markers make that immediately visible; that is the known
+PCA ambiguity, not a rendering error. The rotated box is color-coded
+per face for the same check.

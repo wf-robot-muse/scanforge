@@ -1,11 +1,18 @@
 name: macOS
 
-# macOS builds on its own, decoupled from build.yml, pinned to macos-15
-# (mainstream GA Apple Silicon image; macOS 14 was retired 2026-11-02
-# and the newest image's runner pool starves). Standing rule: if this
-# job has not acquired a runner within 5 minutes during a release,
-# cancel the run and move forward with the working platforms — no retry
-# watches, no backfill. The DMG attaches to the release when it lands.
+# macOS build: a single DMG (v0.3.0+), decoupled from build.yml,
+# pinned to macos-15 (mainstream GA Apple Silicon image; macOS 14 was
+# retired 2026-11-02 and the newest image's runner pool starves).
+# Standing rule: if this job has not acquired a runner within
+# 5 minutes during a release, cancel the run and move forward with
+# the working platforms — no retry watches, no backfill. The DMG
+# attaches to the release when it lands.
+#
+# The .app inside the DMG is dual-mode like the other platforms:
+# open it normally for the GUI, or run the bundle executable from a
+# terminal for the CLI:
+#   /Applications/PlyForge.app/Contents/MacOS/PlyForge -?
+# There is no separate macOS CLI download.
 
 on:
   push:
@@ -33,25 +40,116 @@ jobs:
       - name: Cache Rust build
         uses: swatinem/rust-cache@v2
         with:
-          workspaces: |
-            .
-            src-tauri
-
-      - name: Build CLI
-        run: cargo build --release -p plyforge-cli
+          workspaces: src-tauri
 
       - name: Install Tauri CLI
         run: npm install
 
-      - name: Build desktop app (dmg, app)
-        run: npx tauri build --bundles dmg,app
+      # app + dmg: the .app is smoke-tested below before the DMG
+      # (which contains that same .app) is staged as the only asset.
+      - name: Build desktop app (app, dmg)
+        run: npx tauri build --bundles app,dmg
 
-      - name: Stage artifacts
+      - name: Verify .app icon and smoke-test bundle CLI
         run: |
+          set -euo pipefail
+          shopt -s nullglob
+          apps=(src-tauri/target/release/bundle/macos/*.app)
+          if [ "${#apps[@]}" -ne 1 ]; then
+            echo "Expected exactly one .app bundle, found ${#apps[@]}:"
+            ls -la src-tauri/target/release/bundle/macos/ || true
+            exit 1
+          fi
+          app="${apps[0]}"
+          echo "App bundle: $app"
+
+          # The bundle must carry its icon (.icns in Contents/Resources).
+          if ! find "$app/Contents/Resources" -name '*.icns' | grep -q .; then
+            echo "App bundle contains no .icns icon:"
+            find "$app/Contents" -maxdepth 2 | head -50
+            exit 1
+          fi
+          echo "Icon(s):"
+          find "$app/Contents/Resources" -name '*.icns'
+
+          bin="$app/Contents/MacOS/PlyForge"
+          if [ ! -x "$bin" ]; then
+            # Transitional fallback while the binary rename lands.
+            fallback="$app/Contents/MacOS/plyforge-gui"
+            if [ -x "$fallback" ]; then
+              echo "WARNING: bundle executable is still named plyforge-gui"
+              bin="$fallback"
+            else
+              echo "No PlyForge (or plyforge-gui) executable in $app/Contents/MacOS:"
+              ls -la "$app/Contents/MacOS" || true
+              exit 1
+            fi
+          fi
+
+          VERSION=$(python3 -c "import json; print(json.load(open('src-tauri/tauri.conf.json'))['version'])")
+
+          # Dual-mode smoke test via the bundle executable. macOS has
+          # no GNU timeout, so run in the background and kill after
+          # 30s — an accidental GUI launch must fail, not hang.
+          expect() {
+            local want_exit="$1" want_pattern="$2"
+            shift 2
+            local outfile pid waited code out
+            outfile=$(mktemp)
+            "$bin" "$@" > "$outfile" 2>&1 &
+            pid=$!
+            waited=0
+            while kill -0 "$pid" 2>/dev/null; do
+              if [ "$waited" -ge 30 ]; then
+                kill -9 "$pid" 2>/dev/null || true
+                echo "FAIL: $bin $*: did not exit within 30s (GUI launched instead of CLI?)"
+                cat "$outfile"
+                rm -f "$outfile"
+                exit 1
+              fi
+              sleep 1
+              waited=$((waited + 1))
+            done
+            code=0
+            wait "$pid" || code=$?
+            out=$(cat "$outfile")
+            rm -f "$outfile"
+            echo "--- PlyForge $* -> exit $code"
+            echo "$out"
+            if [ "$code" -ne "$want_exit" ]; then
+              echo "FAIL: PlyForge $*: exit $code, expected $want_exit"
+              exit 1
+            fi
+            if [ -n "$want_pattern" ] && ! printf '%s' "$out" | grep -qiE -- "$want_pattern"; then
+              echo "FAIL: PlyForge $*: output does not match /$want_pattern/"
+              exit 1
+            fi
+          }
+          expect 0 'plyforge' '-?'
+          expect 0 "${VERSION//./\\.}" --version
+          expect 2 'did you mean' --unit m
+          expect 5 'does not exist' no-such-file.ply -u m
+
+      # Exactly one asset: the versioned DMG. No separate CLI binary.
+      - name: Stage DMG
+        run: |
+          set -euo pipefail
+          VERSION=$(python3 -c "import json; print(json.load(open('src-tauri/tauri.conf.json'))['version'])")
           mkdir -p dist-artifacts
-          cp target/release/plyforge dist-artifacts/plyforge-macos
-          cp src-tauri/target/release/bundle/dmg/*.dmg dist-artifacts/
+          shopt -s nullglob
+          dmgs=(src-tauri/target/release/bundle/dmg/*.dmg)
+          if [ "${#dmgs[@]}" -ne 1 ]; then
+            echo "Expected exactly one DMG, found ${#dmgs[@]}:"
+            ls -la src-tauri/target/release/bundle/dmg/ || true
+            exit 1
+          fi
+          cp "${dmgs[0]}" "dist-artifacts/PlyForge_${VERSION}_aarch64.dmg"
           ls -la dist-artifacts
+          count=$(find dist-artifacts -type f | wc -l)
+          if [ "$count" -ne 1 ]; then
+            echo "Expected exactly 1 staged artifact, found $count"
+            exit 1
+          fi
 
       - name: Upload artifacts
         uses: actions/upload-artifact@v4

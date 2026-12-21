@@ -577,6 +577,96 @@ fn vertex_statistics<R: Read + Seek>(
     Ok((n, centroid, covariance))
 }
 
+/// Refine the PCA alignment by minimizing the aligned bounding-box
+/// volume over small rotations (coordinate descent, deterministic).
+///
+/// Why: PCA of *vertices* is skewed when vertices are sparse or
+/// unevenly distributed — a house mesh with 133 vertices (markers,
+/// partitions, chimney) tilts several degrees off its true faces, and
+/// the dimension labels then overstate the size. The true principal
+/// orientation of a building-like model is also (near-)minimal
+/// bounding box, so a local search from the PCA frame snaps to the
+/// faces. For already-exact alignments (rotated box, dense scan) the
+/// search finds no improvement and changes nothing.
+///
+/// Runs on a stride sample of at most 8192 points; the winning
+/// rotation is applied to every position. Objective is the sum of
+/// log extents (log volume), robust for flat models.
+fn refine_alignment(positions: &mut [[f32; 3]]) {
+    if positions.len() < 4 {
+        return;
+    }
+    let stride = (positions.len() / 8192).max(1);
+    let sample: Vec<[f64; 3]> = positions
+        .iter()
+        .step_by(stride)
+        .map(|p| [p[0] as f64, p[1] as f64, p[2] as f64])
+        .collect();
+
+    type Mat = [[f64; 3]; 3];
+    let identity: Mat = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+    let mul = |a: &Mat, b: &Mat| -> Mat {
+        let mut out = [[0.0; 3]; 3];
+        for i in 0..3 {
+            for j in 0..3 {
+                out[i][j] = a[i][0] * b[0][j] + a[i][1] * b[1][j] + a[i][2] * b[2][j];
+            }
+        }
+        out
+    };
+    let axis_rotation = |axis: usize, angle: f64| -> Mat {
+        let (sin, cos) = angle.sin_cos();
+        match axis {
+            0 => [[1.0, 0.0, 0.0], [0.0, cos, -sin], [0.0, sin, cos]],
+            1 => [[cos, 0.0, sin], [0.0, 1.0, 0.0], [-sin, 0.0, cos]],
+            _ => [[cos, -sin, 0.0], [sin, cos, 0.0], [0.0, 0.0, 1.0]],
+        }
+    };
+    let objective = |rotation: &Mat| -> f64 {
+        let (mut min, mut max) = ([f64::INFINITY; 3], [f64::NEG_INFINITY; 3]);
+        for p in &sample {
+            for i in 0..3 {
+                let v = rotation[i][0] * p[0] + rotation[i][1] * p[1] + rotation[i][2] * p[2];
+                min[i] = min[i].min(v);
+                max[i] = max[i].max(v);
+            }
+        }
+        (0..3)
+            .map(|i| ((max[i] - min[i]).max(0.0) + 1e-9).ln())
+            .sum()
+    };
+
+    let mut rotation = identity;
+    let mut best = objective(&rotation);
+    let mut step = 0.15f64;
+    while step > 0.0005 {
+        let mut improved = false;
+        for axis in 0..3 {
+            for sign in [1.0, -1.0] {
+                let candidate = mul(&axis_rotation(axis, sign * step), &rotation);
+                let value = objective(&candidate);
+                if value < best - 1e-12 {
+                    rotation = candidate;
+                    best = value;
+                    improved = true;
+                }
+            }
+        }
+        if !improved {
+            step *= 0.5;
+        }
+    }
+    if rotation == identity {
+        return;
+    }
+    for p in positions.iter_mut() {
+        let v = [p[0] as f64, p[1] as f64, p[2] as f64];
+        for i in 0..3 {
+            p[i] = (rotation[i][0] * v[0] + rotation[i][1] * v[1] + rotation[i][2] * v[2]) as f32;
+        }
+    }
+}
+
 /// Load and align the model. Applies reduction during the load so
 /// memory stays proportional to what will actually be rendered.
 fn load_model<R: Read + Seek>(
@@ -850,6 +940,10 @@ fn load_model<R: Read + Seek>(
         )));
     }
 
+    // Snap the PCA frame to the model's faces (see refine_alignment):
+    // sparse-vertex meshes otherwise tilt and overstate dimensions.
+    refine_alignment(&mut positions);
+
     // Exact extents; if depth ended up wider than width (variance is
     // only an estimate), swap X/Y so front is the long facade. The
     // A 90° rotation about Z (not a mirror swap) keeps the frame
@@ -893,9 +987,10 @@ fn load_model<R: Read + Seek>(
         )));
     }
     notes.push(
-        "Auto-aligned to principal axes: up follows the file's +Z and front is the \
-         long facade. PCA cannot know which long side is the building's real front, \
-         so front/back (and left/right) may be swapped versus intent."
+        "Auto-aligned to principal axes (bounding-box refined): up follows the \
+         file's +Z and front is the long facade. PCA cannot know which long side \
+         is the building's real front, so front/back (and left/right) may be \
+         swapped versus intent."
             .to_string(),
     );
 

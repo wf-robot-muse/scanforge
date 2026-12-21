@@ -37,7 +37,7 @@ pub use convert::{
     HeaderInfo, Mode, NullSink, Progress, ProgressSink, Reduce, Stage, Summary,
 };
 pub use error::{ErrorKind, PlyError, Result};
-pub use help::HELP_TEXT;
+pub use help::{help_text, help_topic, help_topics_json, HelpTopic, HELP_TOPICS};
 pub use units::{Unit, Units};
 pub use views::{
     bundle_zip, format_dimension, generate_views_bytes, generate_views_file, parse_view_formats,

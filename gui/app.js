@@ -1,12 +1,17 @@
 // PlyForge desktop GUI frontend (Tauri webview).
 //
-// Clean single window: drop zone / file list with detected type, options
-// (units source->target, mode, reduce, output), Convert disabled until
-// files are chosen AND units are declared, progress bar with numbers,
-// results with details expanders, shared help text.
+// Adaptive layout (v0.3.0): wide window = side rail + work area;
+// narrow window or large platform font = top bar + segmented
+// Convert/Views switch + single column (em breakpoint in style.css).
+// Main screen: file drop/list, units pair, big action button, and a
+// "More options" disclosure with everything else. Every section label
+// has an ⓘ button opening that topic's help modal; Help / ? opens the
+// full grouped help. Help content comes from the one shared source in
+// the Rust core via invoke("help_topics").
 //
-// Input-security rule: every string that came from a file, a path, or
-// the engine is inserted with textContent — never innerHTML.
+// Input-security rule: every string that came from a file, a path, the
+// engine, or the help topics is inserted with textContent — never
+// innerHTML.
 
 "use strict";
 
@@ -18,31 +23,38 @@ const els = {
   files: document.getElementById("files"),
   unitsSource: document.getElementById("units-source"),
   unitsTarget: document.getElementById("units-target"),
+  moreOptions: document.getElementById("more-options"),
+  moreToggle: document.getElementById("more-toggle"),
+  moreBody: document.getElementById("more-body"),
   mode: document.getElementById("mode"),
+  modeField: document.getElementById("mode-field"),
   reduceKind: document.getElementById("reduce-kind"),
   reduceValue: document.getElementById("reduce-value"),
   outputDir: document.getElementById("output-dir"),
   outputBrowse: document.getElementById("output-browse"),
   restart: document.getElementById("restart"),
-  convert: document.getElementById("convert"),
-  cancel: document.getElementById("cancel"),
-  progressWrap: document.getElementById("progress-wrap"),
-  progressBar: document.getElementById("progress-bar"),
-  progressText: document.getElementById("progress-text"),
-  results: document.getElementById("results"),
-  tabConvert: document.getElementById("tab-convert"),
-  tabViews: document.getElementById("tab-views"),
+  restartRow: document.getElementById("restart-row"),
   viewsOptions: document.getElementById("views-options"),
-  modeField: document.getElementById("mode-field"),
   viewChips: document.getElementById("view-chips"),
   sectionHeight: document.getElementById("section-height"),
   imageSize: document.getElementById("image-size"),
   fmtPng: document.getElementById("fmt-png"),
   fmtDxf: document.getElementById("fmt-dxf"),
   optDimensions: document.getElementById("opt-dimensions"),
+  convert: document.getElementById("convert"),
+  cancel: document.getElementById("cancel"),
+  progressWrap: document.getElementById("progress-wrap"),
+  progressBar: document.getElementById("progress-bar"),
+  progressText: document.getElementById("progress-text"),
+  results: document.getElementById("results"),
+  railHelp: document.getElementById("rail-help"),
   helpBtn: document.getElementById("help-btn"),
-  helpDialog: document.getElementById("help-dialog"),
-  helpText: document.getElementById("help-text"),
+  helpModal: document.getElementById("help-modal"),
+  helpScrim: document.getElementById("help-scrim"),
+  helpPanel: document.getElementById("help-panel"),
+  helpTitle: document.getElementById("help-title"),
+  helpBody: document.getElementById("help-body"),
+  helpX: document.getElementById("help-x"),
   helpClose: document.getElementById("help-close"),
   about: document.getElementById("about"),
 };
@@ -87,8 +99,11 @@ function refreshConvertEnabled() {
     viewsReady;
   els.convert.disabled = !ready;
   const verb = appMode === "views" ? "generate views" : "convert";
-  els.convert.textContent =
-    els.unitsSource.value === ""
+  els.convert.textContent = converting
+    ? appMode === "views"
+      ? "Generating views…"
+      : "Converting…"
+    : els.unitsSource.value === ""
       ? `Select units to ${verb}`
       : files.length === 0
         ? `Add PLY files to ${verb}`
@@ -99,13 +114,17 @@ function refreshConvertEnabled() {
             : "Convert to DXF";
 }
 
+// --- Mode (side rail + segmented switch stay in sync) --------------------
 function setAppMode(mode) {
   appMode = mode;
-  els.tabConvert.classList.toggle("on", mode === "convert");
-  els.tabViews.classList.toggle("on", mode === "views");
+  for (const btn of document.querySelectorAll(".mode-btn")) {
+    const on = btn.dataset.mode === mode;
+    btn.classList.toggle("on", on);
+    btn.setAttribute("aria-pressed", String(on));
+  }
   els.viewsOptions.hidden = mode !== "views";
-  els.modeField.style.display = mode === "views" ? "none" : "";
-  els.restart.closest("label").style.display = mode === "views" ? "none" : "";
+  els.modeField.hidden = mode === "views";
+  els.restartRow.hidden = mode === "views";
   els.cancel.textContent =
     mode === "views"
       ? "Cancel"
@@ -113,12 +132,14 @@ function setAppMode(mode) {
   refreshConvertEnabled();
 }
 
-els.tabConvert.addEventListener("click", () => setAppMode("convert"));
-els.tabViews.addEventListener("click", () => setAppMode("views"));
+for (const btn of document.querySelectorAll(".mode-btn")) {
+  btn.addEventListener("click", () => setAppMode(btn.dataset.mode));
+}
 els.viewChips.addEventListener("click", (event) => {
   const chip = event.target.closest(".chip");
   if (!chip) return;
   chip.classList.toggle("on");
+  chip.setAttribute("aria-pressed", String(chip.classList.contains("on")));
   refreshConvertEnabled();
 });
 for (const el of [els.fmtPng, els.fmtDxf, els.sectionHeight]) {
@@ -126,6 +147,15 @@ for (const el of [els.fmtPng, els.fmtDxf, els.sectionHeight]) {
   el.addEventListener("change", refreshConvertEnabled);
 }
 
+// --- More options disclosure ---------------------------------------------
+els.moreToggle.addEventListener("click", () => {
+  const open = els.moreBody.hidden;
+  els.moreBody.hidden = !open;
+  els.moreOptions.classList.toggle("open", open);
+  els.moreToggle.setAttribute("aria-expanded", String(open));
+});
+
+// --- File list -------------------------------------------------------------
 function renderFiles() {
   els.files.replaceChildren();
   files.forEach((file, index) => {
@@ -133,14 +163,17 @@ function renderFiles() {
     const name = document.createElement("span");
     name.className = "name";
     name.textContent = file.name;
+    name.title = file.name;
     const desc = document.createElement("span");
     desc.className = file.ok ? "desc" : "desc bad";
     desc.textContent = file.description;
+    desc.title = file.description;
     const remove = document.createElement("button");
     remove.className = "remove";
     remove.type = "button";
     remove.textContent = "×";
     remove.title = "Remove from list";
+    remove.setAttribute("aria-label", `Remove ${file.name} from list`);
     remove.addEventListener("click", () => {
       files.splice(index, 1);
       renderFiles();
@@ -181,7 +214,10 @@ async function pickFiles() {
 
 els.dropzone.addEventListener("click", pickFiles);
 els.dropzone.addEventListener("keydown", (event) => {
-  if (event.key === "Enter" || event.key === " ") pickFiles();
+  if (event.key === "Enter" || event.key === " ") {
+    event.preventDefault();
+    pickFiles();
+  }
 });
 
 listen("tauri://drag-enter", () => els.dropzone.classList.add("dragging"));
@@ -230,7 +266,7 @@ listen("plyforge-progress", (event) => {
     stageStarted = performance.now();
   }
   const fraction = p.total > 0 ? Math.min(1, p.done / p.total) : 1;
-  els.progressWrap.style.display = "block";
+  els.progressWrap.hidden = false;
   els.progressBar.style.width = `${(fraction * 100).toFixed(1)}%`;
   const elapsed = stageStarted ? (performance.now() - stageStarted) / 1000 : 0;
   const rate = elapsed > 0.05 ? p.done / elapsed : 0;
@@ -249,7 +285,7 @@ listen("plyforge-progress", (event) => {
 // --- Convert -------------------------------------------------------------
 function renderResults(batch) {
   els.results.replaceChildren();
-  els.results.style.display = "block";
+  els.results.hidden = false;
   const heading = document.createElement("div");
   heading.className = "result";
   const title = document.createElement("strong");
@@ -291,10 +327,10 @@ function renderResults(batch) {
 els.convert.addEventListener("click", async () => {
   converting = true;
   refreshConvertEnabled();
-  els.convert.style.display = "none";
-  els.cancel.style.display = "block";
-  els.results.style.display = "none";
-  els.progressWrap.style.display = "block";
+  els.convert.hidden = true;
+  els.cancel.hidden = false;
+  els.results.hidden = true;
+  els.progressWrap.hidden = false;
   els.progressBar.style.width = "0%";
   els.progressText.textContent = "Starting…";
   lastStageKey = "";
@@ -342,8 +378,8 @@ els.convert.addEventListener("click", async () => {
     });
   } finally {
     converting = false;
-    els.convert.style.display = "block";
-    els.cancel.style.display = "none";
+    els.convert.hidden = false;
+    els.cancel.hidden = true;
     refreshConvertEnabled();
   }
 });
@@ -356,25 +392,10 @@ els.cancel.addEventListener("click", async () => {
       : "Cancelling… progress is checkpointed; converting again resumes.";
 });
 
-// --- Help / About ----------------------------------------------------------
-els.helpBtn.addEventListener("click", async () => {
-  els.helpText.textContent = await invoke("help_text");
-  els.helpDialog.showModal();
-});
-els.helpClose.addEventListener("click", () => els.helpDialog.close());
-
-(async () => {
-  const version = await invoke("version");
-  els.about.textContent =
-    `PlyForge ${version} · © Wade Feltman · Apache License 2.0 · ` +
-    "DXF output for AutoCAD; geometry and true color preserved; six orthogonal views in Views mode.";
-  refreshConvertEnabled();
-})();
-
 // --- Views results: summary, thumbnail grid, open folder -----------------
 function renderViewsResults(batch) {
   els.results.replaceChildren();
-  els.results.style.display = "block";
+  els.results.hidden = false;
   const heading = document.createElement("div");
   heading.className = "result";
   const title = document.createElement("strong");
@@ -445,3 +466,207 @@ function renderViewsResults(batch) {
     els.results.appendChild(div);
   }
 }
+
+// --- Help modal ------------------------------------------------------------
+// One shared content source: invoke("help_topics") returns a JSON string
+// [{id, group, title, body}] from the Rust core. The primary Help / ?
+// button opens all topics grouped; each section's ⓘ opens its one topic.
+// Hover (fine pointer only) opens unpinned — leaving the ⓘ and the panel
+// closes it after a short grace period so the pointer can travel between
+// them. Click/tap pins it; a pinned modal closes via Esc, ×, the bottom
+// Close button, or clicking the dimmed scrim.
+let helpTopics = null;
+let helpTopicsPromise = null;
+const helpState = { open: false, pinned: false, topicId: null, opener: null };
+let helpCloseTimer = null;
+const fineHover = window.matchMedia("(hover: hover) and (pointer: fine)");
+
+function fetchHelpTopicsRaw() {
+  return invoke("help_topics");
+}
+
+function ensureHelpTopics() {
+  if (!helpTopicsPromise) {
+    helpTopicsPromise = (async () => {
+      try {
+        const parsed = JSON.parse(await fetchHelpTopicsRaw());
+        helpTopics = Array.isArray(parsed) ? parsed : [];
+      } catch (error) {
+        helpTopics = [];
+        helpTopicsPromise = null; // allow a later retry
+      }
+      if (helpState.open) renderHelp();
+      return helpTopics;
+    })();
+  }
+  return helpTopicsPromise;
+}
+
+// Body text: paragraphs split on blank lines; lines starting with four
+// spaces are code lines and render as a code block. textContent only.
+function appendHelpBody(body, container) {
+  let block = null;
+  const flush = () => {
+    if (!block) return;
+    if (block.kind === "code") {
+      const pre = document.createElement("pre");
+      pre.textContent = block.lines.join("\n");
+      container.appendChild(pre);
+    } else {
+      const p = document.createElement("p");
+      p.textContent = block.lines.join(" ");
+      container.appendChild(p);
+    }
+    block = null;
+  };
+  for (const line of String(body || "").split("\n")) {
+    if (line.trim() === "") {
+      flush();
+      continue;
+    }
+    const kind = line.startsWith("    ") ? "code" : "text";
+    const text = kind === "code" ? line.slice(4) : line.trim();
+    if (block && block.kind === kind) block.lines.push(text);
+    else {
+      flush();
+      block = { kind, lines: [text] };
+    }
+  }
+  flush();
+}
+
+function helpMessage(text) {
+  const p = document.createElement("p");
+  p.textContent = text;
+  els.helpBody.appendChild(p);
+}
+
+function renderHelp() {
+  els.helpBody.replaceChildren();
+  els.helpBody.scrollTop = 0;
+  if (!helpTopics) {
+    els.helpTitle.textContent = "Help";
+    helpMessage("Loading help…");
+    return;
+  }
+  if (helpState.topicId) {
+    const topic = helpTopics.find((t) => t.id === helpState.topicId);
+    if (!topic) {
+      els.helpTitle.textContent = "Help";
+      helpMessage("Help is unavailable right now.");
+      return;
+    }
+    els.helpTitle.textContent = topic.title;
+    appendHelpBody(topic.body, els.helpBody);
+    return;
+  }
+  els.helpTitle.textContent = "Help";
+  if (helpTopics.length === 0) {
+    helpMessage("Help is unavailable right now.");
+    return;
+  }
+  let group = null;
+  for (const topic of helpTopics) {
+    if (topic.group !== group) {
+      group = topic.group;
+      const heading = document.createElement("h3");
+      heading.textContent = group;
+      els.helpBody.appendChild(heading);
+    }
+    const title = document.createElement("h4");
+    title.textContent = topic.title;
+    els.helpBody.appendChild(title);
+    appendHelpBody(topic.body, els.helpBody);
+  }
+}
+
+function cancelHelpClose() {
+  if (helpCloseTimer) {
+    clearTimeout(helpCloseTimer);
+    helpCloseTimer = null;
+  }
+}
+
+function scheduleHelpClose() {
+  cancelHelpClose();
+  helpCloseTimer = setTimeout(() => {
+    if (helpState.open && !helpState.pinned) closeHelp();
+  }, 300);
+}
+
+function openHelp(topicId, pinned, opener) {
+  cancelHelpClose();
+  // Hover never replaces a pinned modal.
+  if (helpState.open && helpState.pinned && !pinned) return;
+  helpState.open = true;
+  helpState.topicId = topicId;
+  if (pinned) {
+    helpState.pinned = true;
+    if (opener) helpState.opener = opener;
+  }
+  els.helpModal.hidden = false;
+  els.helpModal.classList.toggle("pinned", helpState.pinned);
+  els.helpPanel.setAttribute("aria-modal", String(helpState.pinned));
+  renderHelp();
+  ensureHelpTopics();
+  if (pinned && !els.helpPanel.contains(document.activeElement)) {
+    els.helpX.focus();
+  }
+}
+
+function closeHelp() {
+  if (!helpState.open) return;
+  cancelHelpClose();
+  const { pinned, opener } = helpState;
+  helpState.open = false;
+  helpState.pinned = false;
+  helpState.topicId = null;
+  helpState.opener = null;
+  els.helpModal.hidden = true;
+  els.helpModal.classList.remove("pinned");
+  if (pinned && opener && els.helpPanel.contains(document.activeElement)) {
+    opener.focus();
+  }
+}
+
+for (const btn of document.querySelectorAll("[data-help]")) {
+  const topicId = btn.dataset.help;
+  btn.addEventListener("mouseenter", () => {
+    if (fineHover.matches) openHelp(topicId, false, btn);
+  });
+  btn.addEventListener("mouseleave", () => {
+    if (helpState.open && !helpState.pinned && helpState.topicId === topicId) {
+      scheduleHelpClose();
+    }
+  });
+  btn.addEventListener("click", () => openHelp(topicId, true, btn));
+}
+els.helpPanel.addEventListener("mouseenter", cancelHelpClose);
+els.helpPanel.addEventListener("mouseleave", () => {
+  if (helpState.open && !helpState.pinned) scheduleHelpClose();
+});
+els.helpScrim.addEventListener("click", closeHelp);
+document.addEventListener("click", (event) => {
+  // Unpinned (hover) modal: the scrim lets clicks through, so a click
+  // anywhere outside the panel and the ⓘ buttons closes it.
+  if (!helpState.open || helpState.pinned) return;
+  if (els.helpPanel.contains(event.target)) return;
+  if (event.target.closest && event.target.closest("[data-help]")) return;
+  closeHelp();
+});
+document.addEventListener("keydown", (event) => {
+  if (event.key === "Escape" && helpState.open) closeHelp();
+});
+els.helpX.addEventListener("click", closeHelp);
+els.helpClose.addEventListener("click", closeHelp);
+for (const btn of [els.railHelp, els.helpBtn]) {
+  btn.addEventListener("click", () => openHelp(null, true, btn));
+}
+
+// --- Startup ---------------------------------------------------------------
+(async () => {
+  const version = await invoke("version");
+  els.about.textContent = `PlyForge ${version} · © Wade Feltman · Apache 2.0`;
+  refreshConvertEnabled();
+  ensureHelpTopics(); // preload so hover-open is instant
+})();

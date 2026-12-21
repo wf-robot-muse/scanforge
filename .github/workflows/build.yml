@@ -1,14 +1,20 @@
 name: Build
 
-# Platform builds: Windows (CLI + NSIS installer), Linux (CLI + deb /
-# AppImage). macOS lives in macos.yml on its own so a scarce macOS
-# runner can never hold a release hostage (standing 5-minute rule: if a
-# macOS job has not acquired a runner in 5 minutes, cancel that run and
-# move forward with the platforms that are working; no retry watches).
+# Platform builds: single-file dual-mode executables (v0.3.0+).
+#   Windows: PlyForge.exe — no installer. Double-click opens the GUI;
+#            run from a terminal with arguments for the CLI
+#            (PlyForge.exe -? for help). Signed with Wade's self-signed
+#            certificate; the job FAILS if the signing secret is
+#            missing — no unsigned shipping.
+#   Linux:   PlyForge.AppImage — chmod +x and run; same dual mode.
+# macOS lives in macos.yml on its own so a scarce macOS runner can
+# never hold a release hostage (standing 5-minute rule: if a macOS job
+# has not acquired a runner in 5 minutes, cancel that run and move
+# forward with the platforms that are working; no retry watches).
 #
 # Push to main builds artifacts; pushing a v* tag also publishes a
-# GitHub Release with the Windows/Linux artifacts attached. The macOS
-# DMG is attached to the release when its workflow lands.
+# GitHub Release with PlyForge.exe + PlyForge.AppImage attached. The
+# macOS DMG is attached to the release when its workflow lands.
 
 on:
   push:
@@ -28,15 +34,28 @@ jobs:
         include:
           - name: Windows
             platform: windows-latest
-            bundles: nsis
             artifact: plyforge-windows
           - name: Linux x64
             platform: ubuntu-latest
-            bundles: deb,appimage
             artifact: plyforge-linux-x64
 
     steps:
       - uses: actions/checkout@v4
+
+      # Fail fast, before the long build: a Windows release asset is
+      # never shipped unsigned. (This workflow only runs on pushes to
+      # main / tags in this repo, where the secret is available.)
+      - name: Require Windows signing secret
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          WINDOWS_CERT_PASSWORD: ${{ secrets.WINDOWS_CERT_PASSWORD }}
+        run: |
+          if ([string]::IsNullOrWhiteSpace($env:WINDOWS_CERT_PASSWORD)) {
+            Write-Error "WINDOWS_CERT_PASSWORD secret is missing or empty - refusing to build an unsigned Windows executable"
+            exit 1
+          }
+          Write-Host "WINDOWS_CERT_PASSWORD secret is present"
 
       - name: Install Linux system dependencies
         if: runner.os == 'Linux'
@@ -64,36 +83,187 @@ jobs:
       - name: Cache Rust build
         uses: swatinem/rust-cache@v2
         with:
-          workspaces: |
-            .
-            src-tauri
-
-      - name: Build CLI
-        run: cargo build --release -p plyforge-cli
+          workspaces: src-tauri
 
       - name: Install Tauri CLI
         run: npm install
 
-      - name: Build desktop app (${{ matrix.bundles }})
-        run: npx tauri build --bundles ${{ matrix.bundles }}
+      # Windows: no bundle at all — the bare desktop binary IS the
+      # product (dual-mode GUI/CLI). tauri-build still embeds the icon
+      # and version resources into the exe at compile time.
+      - name: Build desktop app (Windows, no bundle)
+        if: runner.os == 'Windows'
+        run: npx tauri build --no-bundle
+
+      # Linux: AppImage only (no .deb). The AppImage carries the same
+      # dual-mode binary plus its desktop file and icon.
+      - name: Build desktop app (Linux, AppImage)
+        if: runner.os == 'Linux'
+        run: npx tauri build --bundles appimage
+
+      - name: Stage PlyForge.exe
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          New-Item -ItemType Directory -Force dist-artifacts | Out-Null
+          $built = "src-tauri/target/release/PlyForge.exe"
+          if (-not (Test-Path $built)) {
+            # Transitional fallback while the binary rename lands.
+            $fallback = "src-tauri/target/release/plyforge-gui.exe"
+            if (Test-Path $fallback) {
+              Write-Warning "Built binary is still named plyforge-gui.exe - staging it as PlyForge.exe"
+              $built = $fallback
+            } else {
+              Get-ChildItem "src-tauri/target/release/*.exe" -ErrorAction SilentlyContinue |
+                ForEach-Object { Write-Host "found: $($_.FullName)" }
+              Write-Error "No PlyForge.exe (or plyforge-gui.exe) in src-tauri/target/release"
+              exit 1
+            }
+          }
+          Copy-Item $built "dist-artifacts/PlyForge.exe"
+          Get-ChildItem dist-artifacts
+
+      # The exe must carry its embedded icon + version resources
+      # (tauri-build embeds them from tauri.conf.json: bundle.icon
+      # .ico, version, productName, bundle.publisher,
+      # bundle.copyright). Verify instead of assuming.
+      - name: Verify PlyForge.exe icon and version resources
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $exe = (Resolve-Path "dist-artifacts/PlyForge.exe").Path
+          $config = Get-Content "src-tauri/tauri.conf.json" -Raw | ConvertFrom-Json
+          $version = $config.version
+          $info = (Get-Item $exe).VersionInfo
+          Write-Host "ProductName:    $($info.ProductName)"
+          Write-Host "FileVersion:    $($info.FileVersion)"
+          Write-Host "ProductVersion: $($info.ProductVersion)"
+          Write-Host "CompanyName:    $($info.CompanyName)"
+          Write-Host "LegalCopyright: $($info.LegalCopyright)"
+          if ($info.ProductName -ne "PlyForge") {
+            Write-Error "VersionInfo ProductName is '$($info.ProductName)', expected 'PlyForge'"
+            exit 1
+          }
+          if (-not $info.FileVersion.StartsWith($version)) {
+            Write-Error "VersionInfo FileVersion is '$($info.FileVersion)', expected $version"
+            exit 1
+          }
+          if (-not $info.ProductVersion.StartsWith($version)) {
+            Write-Error "VersionInfo ProductVersion is '$($info.ProductVersion)', expected $version"
+            exit 1
+          }
+          if ($info.LegalCopyright -notmatch "Wade Feltman") {
+            Write-Error "VersionInfo LegalCopyright is '$($info.LegalCopyright)', expected it to name Wade Feltman"
+            exit 1
+          }
+          # Icon: look up the RT_GROUP_ICON resource (id 32512, the
+          # standard application icon id tauri-build uses) directly in
+          # the PE resources.
+          Add-Type -TypeDefinition @"
+          using System;
+          using System.Runtime.InteropServices;
+          public static class PeResource {
+            [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+            public static extern IntPtr LoadLibraryEx(string path, IntPtr file, uint flags);
+            [DllImport("kernel32.dll", SetLastError = true)]
+            public static extern IntPtr FindResource(IntPtr module, IntPtr name, IntPtr type);
+            [DllImport("kernel32.dll")]
+            public static extern bool FreeLibrary(IntPtr module);
+          }
+          "@
+          # 0x2 = LOAD_LIBRARY_AS_DATAFILE; 14 = RT_GROUP_ICON.
+          $module = [PeResource]::LoadLibraryEx($exe, [IntPtr]::Zero, 0x2)
+          if ($module -eq [IntPtr]::Zero) {
+            Write-Error "LoadLibraryEx failed for $exe"
+            exit 1
+          }
+          try {
+            $icon = [PeResource]::FindResource($module, [IntPtr]32512, [IntPtr]14)
+            if ($icon -eq [IntPtr]::Zero) {
+              Write-Error "PlyForge.exe has no embedded application icon resource (RT_GROUP_ICON 32512)"
+              exit 1
+            }
+            Write-Host "Embedded application icon resource present"
+          } finally {
+            [void][PeResource]::FreeLibrary($module)
+          }
+
+      # Dual-mode smoke test: PlyForge.exe is a GUI-subsystem binary,
+      # so a plain `& .\PlyForge.exe -?` in pwsh neither waits reliably
+      # nor captures output. Start-Process with redirected standard
+      # handles + an explicit wait (with timeout, so an accidental GUI
+      # launch fails instead of hanging the job) gives both the exit
+      # code and the CLI output. This also proves output redirection
+      # works for users piping CLI output.
+      - name: Smoke-test PlyForge.exe CLI mode
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $exe = (Resolve-Path "dist-artifacts/PlyForge.exe").Path
+          $config = Get-Content "src-tauri/tauri.conf.json" -Raw | ConvertFrom-Json
+          $version = $config.version
+
+          function Invoke-PlyForge([string[]]$CliArgs) {
+            $outFile = [System.IO.Path]::GetTempFileName()
+            $errFile = [System.IO.Path]::GetTempFileName()
+            try {
+              $proc = Start-Process -FilePath $exe -ArgumentList $CliArgs `
+                -RedirectStandardOutput $outFile -RedirectStandardError $errFile `
+                -NoNewWindow -PassThru
+              if (-not $proc.WaitForExit(30000)) {
+                $proc.Kill()
+                throw "PlyForge.exe $($CliArgs -join ' ') did not exit within 30s (GUI launched instead of CLI?)"
+              }
+              $proc.WaitForExit()  # flush redirected output
+              $output = ""
+              if (Test-Path $outFile) { $output += Get-Content $outFile -Raw }
+              if (Test-Path $errFile) { $output += Get-Content $errFile -Raw }
+              return [pscustomobject]@{ ExitCode = $proc.ExitCode; Output = $output }
+            } finally {
+              Remove-Item $outFile, $errFile -ErrorAction SilentlyContinue
+            }
+          }
+
+          function Assert-Cli([string[]]$CliArgs, [int]$WantExit, [string]$WantPattern) {
+            $result = Invoke-PlyForge $CliArgs
+            Write-Host "--- PlyForge.exe $($CliArgs -join ' ') -> exit $($result.ExitCode)"
+            Write-Host $result.Output
+            if ($result.ExitCode -ne $WantExit) {
+              Write-Error "PlyForge.exe $($CliArgs -join ' '): exit $($result.ExitCode), expected $WantExit"
+              exit 1
+            }
+            if ($WantPattern -and $result.Output -notmatch $WantPattern) {
+              Write-Error "PlyForge.exe $($CliArgs -join ' '): output does not match /$WantPattern/"
+              exit 1
+            }
+          }
+
+          Assert-Cli @('-?') 0 'PlyForge'
+          Assert-Cli @('--version') 0 ([regex]::Escape($version))
+          Assert-Cli @('--unit', 'm') 2 '(?i)did you mean'
+          Assert-Cli @('no-such-file.ply', '-u', 'm') 5 'does not exist'
 
       # Windows signing: Wade's self-signed certificate (CN=Wade
       # Feltman), the same one used for GoodEnoughCraft and Zero Light.
-      # The encrypted PFX is committed at signing/; only its password is
-      # a repo secret (WINDOWS_CERT_PASSWORD). The step verifies the
-      # certificate fingerprint before signing anything, and skips with
-      # a loud warning if the secret is not set yet (unsigned build)
-      # rather than failing the release. Self-signing is tamper
-      # evidence only — SmartScreen may still warn on other machines.
-      - name: Sign Windows bundles
-        if: matrix.name == 'Windows'
+      # The encrypted PFX is committed at signing/; only its password
+      # is a repo secret (WINDOWS_CERT_PASSWORD). The certificate
+      # fingerprint is verified before signing, and the signature on
+      # the signed exe is verified against the same fingerprint after.
+      # A missing secret FAILS the job (checked again here as defense
+      # in depth) — PlyForge.exe never ships unsigned. Self-signing is
+      # tamper evidence only — SmartScreen may still warn.
+      - name: Sign PlyForge.exe
+        if: runner.os == 'Windows'
         shell: pwsh
         env:
           WINDOWS_CERT_PASSWORD: ${{ secrets.WINDOWS_CERT_PASSWORD }}
         run: |
-          if (-not $env:WINDOWS_CERT_PASSWORD) {
-            Write-Warning "WINDOWS_CERT_PASSWORD secret is not set - shipping UNSIGNED Windows build"
-            exit 0
+          if ([string]::IsNullOrWhiteSpace($env:WINDOWS_CERT_PASSWORD)) {
+            Write-Error "WINDOWS_CERT_PASSWORD secret is missing or empty - refusing to ship an unsigned PlyForge.exe"
+            exit 1
           }
           $expected = "AFFAFC91081572F081C9F0783A59595E61F4BE00D8F377CA5582DD3D52CE62B3"
           $secure = ConvertTo-SecureString $env:WINDOWS_CERT_PASSWORD -AsPlainText -Force
@@ -105,35 +275,94 @@ jobs:
           }
           $signtool = Get-ChildItem "C:\Program Files (x86)\Windows Kits\10\bin\*\x64\signtool.exe" | Sort-Object FullName -Descending | Select-Object -First 1 -ExpandProperty FullName
           if (-not $signtool) { Write-Error "signtool.exe not found"; exit 1 }
-          $targets = @()
-          $targets += Get-ChildItem "src-tauri/target/release/bundle/nsis/*.exe" -ErrorAction SilentlyContinue
-          $targets += Get-Item "target/release/plyforge.exe" -ErrorAction SilentlyContinue
-          if (-not $targets) { Write-Error "No Windows binaries found to sign"; exit 1 }
-          foreach ($t in $targets) {
-            & $signtool sign /sha1 $cert.Thumbprint /fd SHA256 /tr http://timestamp.digicert.com /td SHA256 $t.FullName
-            if ($LASTEXITCODE -ne 0) { Write-Error "signtool failed for $($t.FullName)"; exit 1 }
-            $sig = Get-AuthenticodeSignature $t.FullName
-            $signerSha = [System.BitConverter]::ToString($sig.SignerCertificate.GetCertHash([System.Security.Cryptography.HashAlgorithmName]::SHA256)).Replace("-", "")
-            if ($signerSha -ne $expected) {
-              Write-Error "Signed file $($t.Name) does not carry the expected certificate"
-              exit 1
-            }
-            Write-Host "Signed and verified: $($t.Name)"
+          $target = Get-Item "dist-artifacts/PlyForge.exe"
+          & $signtool sign /sha1 $cert.Thumbprint /fd SHA256 /tr http://timestamp.digicert.com /td SHA256 $target.FullName
+          if ($LASTEXITCODE -ne 0) { Write-Error "signtool failed for $($target.FullName)"; exit 1 }
+          $sig = Get-AuthenticodeSignature $target.FullName
+          if (-not $sig.SignerCertificate) {
+            Write-Error "PlyForge.exe carries no Authenticode signature after signing"
+            exit 1
           }
+          $signerSha = [System.BitConverter]::ToString($sig.SignerCertificate.GetCertHash([System.Security.Cryptography.HashAlgorithmName]::SHA256)).Replace("-", "")
+          if ($signerSha -ne $expected) {
+            Write-Error "Signed PlyForge.exe does not carry the expected certificate"
+            exit 1
+          }
+          Write-Host "Signed and verified: PlyForge.exe (signature status: $($sig.Status); self-signed, so a trust warning status is expected)"
 
-      - name: Stage artifacts
+      - name: Stage, verify, and smoke-test PlyForge.AppImage
+        if: runner.os == 'Linux'
+        run: |
+          set -euo pipefail
+          mkdir -p dist-artifacts
+          shopt -s nullglob
+          appimages=(src-tauri/target/release/bundle/appimage/*.AppImage)
+          if [ "${#appimages[@]}" -ne 1 ]; then
+            echo "Expected exactly one AppImage, found ${#appimages[@]}:"
+            ls -la src-tauri/target/release/bundle/appimage/ || true
+            exit 1
+          fi
+          cp "${appimages[0]}" dist-artifacts/PlyForge.AppImage
+          chmod +x dist-artifacts/PlyForge.AppImage
+          ls -la dist-artifacts
+
+          VERSION=$(python3 -c "import json; print(json.load(open('src-tauri/tauri.conf.json'))['version'])")
+          APP="$GITHUB_WORKSPACE/dist-artifacts/PlyForge.AppImage"
+
+          # Verify the AppImage carries a desktop file and an icon.
+          # --appimage-extract needs no FUSE, so this is reliable on
+          # runners.
+          extract_dir=$(mktemp -d)
+          (cd "$extract_dir" && "$APP" --appimage-extract > /dev/null)
+          root="$extract_dir/squashfs-root"
+          if ! find "$root" -name '*.desktop' | grep -q .; then
+            echo "AppImage contains no .desktop file:"
+            find "$root" -maxdepth 4 | head -50
+            exit 1
+          fi
+          echo "Desktop file(s):"
+          find "$root" -name '*.desktop'
+          if [ ! -e "$root/.DirIcon" ] && [ ! -L "$root/.DirIcon" ] \
+             && ! find "$root" -path '*icons*' \( -name '*.png' -o -name '*.svg' \) | grep -q .; then
+            echo "AppImage contains no icon (.DirIcon or usr/share/icons image)"
+            exit 1
+          fi
+          echo "AppImage icon present"
+
+          # Dual-mode smoke test. --appimage-extract-and-run avoids
+          # needing FUSE on the runner; timeout guards against an
+          # accidental GUI launch hanging the job.
+          expect() {
+            local want_exit="$1" want_pattern="$2"
+            shift 2
+            local out code
+            out=$(timeout 60 "$APP" --appimage-extract-and-run "$@" 2>&1) && code=0 || code=$?
+            echo "--- PlyForge.AppImage $* -> exit $code"
+            echo "$out"
+            if [ "$code" -ne "$want_exit" ]; then
+              echo "FAIL: PlyForge.AppImage $*: exit $code, expected $want_exit"
+              exit 1
+            fi
+            if [ -n "$want_pattern" ] && ! printf '%s' "$out" | grep -qiE -- "$want_pattern"; then
+              echo "FAIL: PlyForge.AppImage $*: output does not match /$want_pattern/"
+              exit 1
+            fi
+          }
+          expect 0 'plyforge' '-?'
+          expect 0 "${VERSION//./\\.}" --version
+          expect 2 'did you mean' --unit m
+          expect 5 'does not exist' no-such-file.ply -u m
+
+      # Exactly one asset per platform, by construction.
+      - name: Assert exactly one staged artifact
         shell: bash
         run: |
-          mkdir -p dist-artifacts
-          if [ "${{ runner.os }}" = "Windows" ]; then
-            cp target/release/plyforge.exe dist-artifacts/
-            cp src-tauri/target/release/bundle/nsis/*.exe dist-artifacts/
-          else
-            cp target/release/plyforge dist-artifacts/
-            cp src-tauri/target/release/bundle/deb/*.deb dist-artifacts/ || true
-            cp src-tauri/target/release/bundle/appimage/*.AppImage dist-artifacts/ || true
-          fi
+          count=$(find dist-artifacts -type f | wc -l)
           ls -la dist-artifacts
+          if [ "$count" -ne 1 ]; then
+            echo "Expected exactly 1 staged artifact, found $count"
+            exit 1
+          fi
 
       - name: Upload artifacts
         uses: actions/upload-artifact@v4
@@ -154,18 +383,54 @@ jobs:
           path: release-assets
           merge-multiple: true
 
+      # The release carries exactly PlyForge.exe + PlyForge.AppImage
+      # from this workflow; the macOS DMG is attached separately by
+      # macos.yml when it lands.
+      - name: Assert release assets
+        run: |
+          ls -la release-assets
+          test -f release-assets/PlyForge.exe
+          test -f release-assets/PlyForge.AppImage
+          count=$(find release-assets -type f | wc -l)
+          if [ "$count" -ne 2 ]; then
+            echo "Expected exactly 2 release assets (PlyForge.exe, PlyForge.AppImage), found $count"
+            exit 1
+          fi
+
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
         with:
           files: release-assets/*
           generate_release_notes: true
           body: |
-            PlyForge converts PLY mesh / point-cloud files to AutoCAD DXF.
+            PlyForge converts PLY mesh / point-cloud files to AutoCAD DXF
+            and generates the six principal orthogonal views (PNG + DXF).
 
-            - Windows: NSIS installer + standalone `plyforge.exe` CLI
-            - Linux: .deb / AppImage + standalone `plyforge` CLI
-            - macOS: DMG attached when the macOS build lands
-            - Web: https://wf-robot-muse.github.io/plyforge/
+            Each download is a single dual-mode file: open it normally
+            for the graphical app, or run it from a terminal with
+            arguments for the command-line interface. `PlyForge -?`
+            (or `--help`) prints the full CLI help.
+
+            - **Windows — `PlyForge.exe`**: no installer; just download
+              and run. From a terminal: `.\PlyForge.exe -?`. Requires
+              the Microsoft Edge WebView2 runtime (preinstalled on
+              Windows 11 and most Windows 10 systems; if the GUI does
+              not open, install WebView2 from Microsoft). The exe is
+              signed with a self-signed certificate, so SmartScreen
+              may warn on first run.
+            - **Linux — `PlyForge.AppImage`**: `chmod +x
+              PlyForge.AppImage`, then `./PlyForge.AppImage` for the
+              GUI or `./PlyForge.AppImage -?` for the CLI. Needs FUSE;
+              without it, use `./PlyForge.AppImage
+              --appimage-extract-and-run -?`.
+            - **macOS — DMG** (attached when the macOS build lands):
+              open the DMG and drag PlyForge to Applications. CLI:
+              `/Applications/PlyForge.app/Contents/MacOS/PlyForge -?`.
+            - **Web**: https://wf-robot-muse.github.io/plyforge/
+            - **Test files**: known-size models (house mesh/points,
+              rotated box, 10 ft cube) with expected dimensions and
+              view markers are in `examples/test-files/` in the repo;
+              see its README for check commands.
 
             Units must be declared (PLY carries none): `-u m` labels,
             `-u m:ft` scales. See the README for the full guide.

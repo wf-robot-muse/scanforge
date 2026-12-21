@@ -8,8 +8,8 @@
 //! tab has nowhere durable to keep a checkpoint), and the page says so.
 
 use plyforge_core::{
-    convert_bytes, inspect_bytes, ConvertOptions, Mode, Progress, ProgressSink, Reduce, Units,
-    HELP_TEXT, VERSION,
+    convert_bytes, help_topics_json, inspect_bytes, ConvertOptions, Mode, Progress, ProgressSink,
+    Reduce, Units, VERSION,
 };
 use wasm_bindgen::prelude::*;
 
@@ -156,10 +156,18 @@ pub fn convert_ply(
     Ok(ConvertResult { dxf, summary: text })
 }
 
-/// The shared help text (identical to `plyforge --help`).
+/// The shared help topics as JSON — the one help content source
+/// behind the web help modal, the desktop GUI modal, and CLI `-?`.
+/// Returns `[{"id":..,"group":..,"title":..,"body":..}, ...]`.
+#[wasm_bindgen]
+pub fn help_topics() -> String {
+    help_topics_json()
+}
+
+/// The shared help as plain text (identical to CLI `-?` output).
 #[wasm_bindgen]
 pub fn help_text() -> String {
-    HELP_TEXT.to_string()
+    plyforge_core::help_text()
 }
 
 /// PlyForge version string.

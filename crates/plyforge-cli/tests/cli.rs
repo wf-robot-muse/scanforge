@@ -66,10 +66,11 @@ fn help_has_examples_and_version_works() {
     let out = plyforge(&["--help"], &dir);
     assert!(out.status.success());
     let text = String::from_utf8_lossy(&out.stdout);
-    assert!(text.contains("EXAMPLES:"));
-    assert!(text.contains("plyforge scan.ply -u m"));
+    assert!(text.contains("Examples:"));
+    assert!(text.contains("PlyForge scan.ply -u m"));
     assert!(text.contains("--reduce"));
-    assert!(text.contains("RESUME:"));
+    assert!(text.contains("Resume / restart:"));
+    assert!(text.contains("-?"));
 
     let out = plyforge(&["-V"], &dir);
     assert!(out.status.success());
@@ -277,10 +278,69 @@ fn help_contains_views_examples() {
     let dir = temp_dir("help-views");
     let out = plyforge(&["--help"], &dir);
     let stdout = String::from_utf8_lossy(&out.stdout);
-    assert!(stdout.contains("plyforge views house.ply -u m"), "{stdout}");
+    assert!(stdout.contains("PlyForge views house.ply -u m"), "{stdout}");
     assert!(stdout.contains("--section 4"));
     assert!(stdout.contains("--views top,front"));
     let out = plyforge(&["views", "--help"], &dir);
     assert_eq!(out.status.code(), Some(0));
-    assert!(String::from_utf8_lossy(&out.stdout).contains("VIEWS"));
+    assert!(String::from_utf8_lossy(&out.stdout).contains("Views:"));
+}
+
+#[test]
+fn question_mark_help_and_formatted_errors() {
+    let dir = temp_dir("qmark");
+    std::fs::write(dir.join("mesh.ply"), MESH).unwrap();
+
+    // -? is help at top level, convert, and views.
+    for args in [&["-?"][..], &["mesh.ply", "-?"][..], &["views", "-?"][..]] {
+        let out = plyforge(args, &dir);
+        assert_eq!(out.status.code(), Some(0), "{args:?}");
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(stdout.contains("USAGE:"), "{args:?}: {stdout}");
+        assert!(stdout.contains("All switches:"), "{args:?}");
+        assert!(stdout.contains("Version / license:"), "{args:?}");
+    }
+
+    // Unknown switch: did-you-mean + usage + example + help pointer, exit 2.
+    let out = plyforge(&["mesh.ply", "--unit", "m"], &dir);
+    assert_eq!(out.status.code(), Some(2));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("Did you mean --units?"), "{stderr}");
+    assert!(stderr.contains("Usage:"), "{stderr}");
+    assert!(stderr.contains("Example:"), "{stderr}");
+    assert!(stderr.contains("plyforge -?"), "{stderr}");
+
+    // Missing value: exit 2, formatted.
+    let out = plyforge(&["mesh.ply", "--units"], &dir);
+    assert_eq!(out.status.code(), Some(2));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("needs a value"), "{stderr}");
+    assert!(stderr.contains("Usage:"), "{stderr}");
+
+    // Missing units: exit 3, formatted with example.
+    let out = plyforge(&["mesh.ply"], &dir);
+    assert_eq!(out.status.code(), Some(3));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("Units not declared"), "{stderr}");
+    assert!(stderr.contains("Example:"), "{stderr}");
+
+    // Invalid value lists valid values: exit 4.
+    let out = plyforge(&["mesh.ply", "-u", "furlongs"], &dir);
+    assert_eq!(out.status.code(), Some(4));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("mm"), "{stderr}");
+    assert!(stderr.contains("Usage:"), "{stderr}");
+
+    // No input: exit 2. Nonexistent input: exit 5.
+    let out = plyforge(&["-u", "m"], &dir);
+    assert_eq!(out.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("No input files"));
+    let out = plyforge(&["nope.ply", "-u", "m"], &dir);
+    assert_eq!(out.status.code(), Some(5));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("does not exist"));
+
+    // Views unknown switch suggests views switches.
+    let out = plyforge(&["views", "mesh.ply", "--sectoin", "4"], &dir);
+    assert_eq!(out.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("Did you mean --section?"));
 }

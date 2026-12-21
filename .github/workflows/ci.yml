@@ -1,11 +1,11 @@
 name: CI
 
 # Fast checks on every push/PR: formatting, clippy, unit + integration
-# tests for the core engine and CLI, JS syntax, and a WebAssembly build
-# of the web engine. Platform installers are built by build.yml /
-# macos.yml; the web deploy is pages.yml. Push/PR triggered only — no
-# manual dispatch dependency (deploy keys are git-transport only and
-# cannot dispatch workflows).
+# tests for the core engine and CLI, JS syntax, responsive-CSS markers,
+# and a WebAssembly build of the web engine. Platform executables are
+# built by build.yml / macos.yml; the web deploy is pages.yml.
+# Push/PR triggered only — no manual dispatch dependency (deploy keys
+# are git-transport only and cannot dispatch workflows).
 
 on:
   push:
@@ -48,12 +48,73 @@ jobs:
       - name: Check frontend JavaScript syntax
         run: npm run check:js
 
-      - name: CLI smoke test (help, units gate, convert, views)
+      # The GUI and web frontends are adaptive: rem-based sizing with
+      # a narrow-layout @media breakpoint. Guard against a rewrite
+      # silently dropping either marker. (Deliberately loose: exact
+      # breakpoint values are a design choice, not a CI contract.)
+      - name: Check responsive CSS markers
+        run: |
+          for css in gui/style.css web/style.css; do
+            if ! grep -q '@media' "$css"; then
+              echo "FAIL: $css has no @media breakpoint"
+              exit 1
+            fi
+            if ! grep -q 'rem' "$css"; then
+              echo "FAIL: $css has no rem-based sizing"
+              exit 1
+            fi
+            echo "$css breakpoints:"
+            grep -n '@media' "$css"
+          done
+
+      - name: CLI smoke test (help, exit codes, units gate, convert, views)
         run: |
           cargo build --release -p plyforge-cli
           ./target/release/plyforge --help | head -5
           mkdir -p /tmp/smoke
           printf 'ply\nformat ascii 1.0\nelement vertex 3\nproperty float x\nproperty float y\nproperty float z\nend_header\n0 0 0\n1 1 1\n2 2 2\n' > /tmp/smoke/cloud.ply
+
+          # expect <exit> <output-pattern> <command...>
+          # Pattern is a case-insensitive extended regex matched
+          # against combined stdout+stderr; empty pattern skips the
+          # output check. Wording is matched loosely on purpose —
+          # exit codes are the contract, prose is not.
+          expect() {
+            local want_exit="$1" want_pattern="$2"
+            shift 2
+            local out code
+            out=$("$@" 2>&1) && code=0 || code=$?
+            echo "--- $* -> exit $code"
+            echo "$out" | head -20
+            if [ "$code" -ne "$want_exit" ]; then
+              echo "FAIL: $*: exit $code, expected $want_exit"
+              echo "$out"
+              exit 1
+            fi
+            if [ -n "$want_pattern" ] && ! printf '%s' "$out" | grep -qiE -- "$want_pattern"; then
+              echo "FAIL: $*: output does not match /$want_pattern/"
+              echo "$out"
+              exit 1
+            fi
+          }
+          PF=./target/release/plyforge
+
+          # -? help: top level, convert (input named, then -?), views.
+          expect 0 'usage:' $PF '-?'
+          expect 0 'usage:' $PF /tmp/smoke/cloud.ply '-?'
+          expect 0 'views:' $PF views '-?'
+          expect 0 'plyforge' $PF --version
+
+          # Documented per-category exit codes:
+          #   2 usage (unknown switch, with a did-you-mean suggestion)
+          #   3 missing units
+          #   4 invalid option value
+          #   5 input unreadable / nonexistent
+          expect 2 'did you mean.*--units' $PF --unit m /tmp/smoke/cloud.ply
+          expect 3 'units not declared' $PF /tmp/smoke/cloud.ply
+          expect 4 'mm' $PF /tmp/smoke/cloud.ply -u furlongs
+          expect 5 'does not exist' $PF /tmp/smoke/no-such-file.ply -u m
+
           if ./target/release/plyforge /tmp/smoke/cloud.ply; then
             echo "units gate failed: conversion ran without declared units"
             exit 1

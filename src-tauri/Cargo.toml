@@ -1,7 +1,7 @@
 [package]
 name = "plyforge-gui"
-version = "0.2.0"
-description = "PlyForge desktop app: convert PLY (mesh and point cloud) to AutoCAD DXF."
+version = "0.3.0"
+description = "PlyForge dual-mode app: GUI with no arguments, CLI with arguments. Convert PLY (mesh and point cloud) to AutoCAD DXF and generate six orthogonal views."
 authors = ["Wade Feltman"]
 edition = "2021"
 license = "Apache-2.0"
@@ -15,7 +15,7 @@ name = "plyforge_gui_lib"
 crate-type = ["staticlib", "cdylib", "rlib"]
 
 [[bin]]
-name = "plyforge-gui"
+name = "PlyForge"
 path = "src/main.rs"
 
 [build-dependencies]
@@ -26,6 +26,7 @@ tauri = { version = "2", features = [] }
 tauri-plugin-dialog = "2"
 serde = { version = "1", features = ["derive"] }
 plyforge-core = { path = "../crates/plyforge-core" }
+plyforge-cli = { path = "../crates/plyforge-cli" }
 
 [profile.release]
 lto = true

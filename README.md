@@ -3,8 +3,8 @@
 **Convert PLY files — mesh or point cloud — to AutoCAD-compatible DXF,
 and generate the six principal orthogonal views (front / back / left /
 right / top / bottom) as PNG renders + DXF linework.**
-Desktop app (macOS / Windows / Linux), command-line tool, and web version,
-all sharing one Rust engine. Large-file conversion streams with bounded
+One dual-mode file per platform — open it for the GUI, run it with
+arguments for the CLI — plus a web version, all sharing one Rust engine. Large-file conversion streams with bounded
 memory, interrupted conversions resume automatically, and every failure
 explains why it happened and what to do about it.
 
@@ -55,67 +55,80 @@ and would require a commercial or GPL SDK, so PlyForge does not write it.
 
 ## Install
 
-### Desktop app
+There is **no installer**. Each release is one file per platform, and
+that file is both the GUI and the CLI: open it with no arguments for
+the window, run it with arguments for the command line.
 
-Download the installer for your platform from
-[Releases](https://github.com/wf-robot-muse/plyforge/releases):
+- **Windows:** `PlyForge.exe` — double-click for the GUI;
+  `PlyForge.exe scan.ply -u m:ft` converts from a terminal. Signed
+  with the author's self-signed certificate (tamper evidence;
+  SmartScreen may still warn because the certificate is not from a
+  commercial CA). The GUI needs the Microsoft **WebView2 runtime**,
+  preinstalled on Windows 11 and current Windows 10. No Start-menu
+  shortcut or uninstaller: put the file where you want it, delete it
+  to uninstall, download the new file over the old to update. The
+  PlyForge logo is embedded as the file's icon, with version info.
+- **Linux:** `PlyForge.AppImage` — `chmod +x PlyForge.AppImage` once,
+  then double-click for the GUI or
+  `./PlyForge.AppImage views house.ply -u m` for the CLI. The
+  AppImage bundles its GUI libraries (WebKitGTK/GTK) and carries the
+  logo icon; it needs FUSE, or run it with
+  `--appimage-extract-and-run`. It requires a glibc at least as new
+  as the build machine's (Ubuntu 22.04-era or newer is fine).
+- **macOS:** `PlyForge_0.3.0_aarch64.dmg` (Apple Silicon) containing
+  `PlyForge.app` — drag to Applications, double-click for the GUI.
+  macOS GUI apps must be `.app` bundles, so there is no single-file
+  executable; the CLI is the executable inside the bundle:
+  `PlyForge.app/Contents/MacOS/PlyForge scan.ply -u m` (symlink it as
+  `plyforge` on your PATH for convenience). Not notarized; on first
+  launch, right-click → Open if Gatekeeper objects.
+- **Web:** https://wf-robot-muse.github.io/plyforge/ — no install.
+  The engine runs as WebAssembly in your tab; files never leave your
+  machine. Both Convert and Views work on the web (views download as
+  one `<name>_views.zip` containing the individual PNG/DXF files,
+  with a thumbnail grid on the page), with the same adaptive layout
+  and help modals as the desktop GUI. The one desktop-only feature
+  is checkpoint/resume for conversion (a browser tab has nowhere
+  durable to keep a checkpoint), and very large files run faster in
+  the desktop app.
 
-- **Windows:** `PlyForge_0.2.0_x64-setup.exe` (NSIS, per-user install)
-- **macOS:** `PlyForge_0.2.0_aarch64.dmg` (Apple Silicon)
-- **Linux:** `.deb` or `.AppImage`
+Downloads: [GitHub Releases](https://github.com/wf-robot-muse/plyforge/releases)
 
-The Windows binaries are signed with the author's self-signed certificate
-(tamper evidence; SmartScreen may still warn because the certificate is not
-from a commercial CA). The macOS build is not notarized; on first launch,
-right-click → Open if Gatekeeper objects.
+## Using the GUI (desktop and web)
 
-### Command line
+The layout adapts to the window: a side rail (Convert / Views / Help)
+on wide windows, collapsing to a top switch and single column on
+narrow windows or large platform fonts. Type sizes are relative, rows
+wrap or stack, and nothing clips or scrolls sideways. The web version
+honors the same adaptive layout.
 
-The standalone `plyforge` binary ships in every release next to the
-installers (`plyforge.exe` on Windows, `plyforge-macos` on macOS). Put it
-anywhere on your `PATH`. It has no runtime dependencies.
-
-### Web
-
-Open https://wf-robot-muse.github.io/plyforge/ — no install. The engine
-runs as WebAssembly in your tab; files never leave your machine. Both
-Convert and Views work on the web (views download as one
-`<name>_views.zip` containing the individual PNG/DXF files, with a
-thumbnail grid on the page). The one desktop-only feature is
-checkpoint/resume for conversion (a browser tab has nowhere durable to
-keep a checkpoint), and very large files run faster in the desktop app.
-
-## Using the desktop app / web version
-
-1. **Drop `.ply` files** onto the window (or click to choose). Each file
-   shows what was detected: mesh or point cloud, vertex/face counts, format,
-   and whether it carries colors. A file that cannot be read says why,
-   right in the list.
+1. **Drop `.ply` files** onto the window (or click to choose). Each
+   file shows what was detected: mesh or point cloud, counts, format,
+   colors. A file that cannot be read says why, right in the list.
 2. **Declare the units** (required — see [Units](#units-the-part-ply-leaves-out)).
-   The Convert button stays disabled until you do.
-3. Optionally set **Mode** (auto-detect is right almost always), **Reduce**
-   (keep a percent, or target a face/point count), and an **output folder**
-   (default: beside each input).
-4. **Convert.** The progress bar shows file *n* of total, stage, percent,
-   records processed, throughput, ETA, and output size. Cancel keeps the
-   checkpoint; converting again resumes.
-5. Results list each file's outcome. **Details** expanders carry the honest
-   notes: data DXF cannot hold, achieved reduction, resume notes.
+   The action button stays disabled until you do.
+3. Everything else lives under **More options**: mode, reduce, output
+   folder, restart (desktop), and in Views mode the view chips,
+   section-cut height, image size, and PNG / DXF / scale+dimensions
+   toggles.
+4. **Convert / Generate Views.** The progress bar shows file *n* of
+   total, stage, percent, records processed, throughput, ETA, and
+   output size. Cancel keeps the checkpoint; converting again resumes.
+5. Results list each file's outcome, with a thumbnail grid after
+   views generation so alignment can be eyeballed immediately.
 
-The **Convert / Views** switch at the top selects the mode. In Views mode:
-pick which of the six views (chips, all on by default), an optional
-section-cut height, image size, and PNG / DXF / scale+dimensions toggles;
-**Generate Views** stays disabled until a file is chosen and units are
-declared. Results show a thumbnail grid of the views so alignment can be
-eyeballed immediately, the file list, and an **Open folder** button.
-
-The **Help** button shows the same help text as `plyforge --help`, examples
-included.
+No explanatory paragraphs clutter the main screen: every section label
+has an **ⓘ** — hover or click/tap it for that section's explanation
+modal — and the **?** / Help button opens one closable modal with
+*all* help topics (tasks, every option, the complete CLI switch list
+with examples, version/license). That help content is a single source
+in the engine, shared identically by the GUI modal, the web modal,
+and `PlyForge -?` on the command line.
 
 ## Using the command line
 
 ```
-plyforge [OPTIONS] <input.ply> [more.ply ...]
+PlyForge [OPTIONS] <input.ply> [more.ply ...]   (no arguments = GUI)
 ```
 
 Every switch has a short and long form that do exactly the same thing, and
@@ -130,7 +143,7 @@ accepts `--name value` or `--name=value`.
 | `-u, --units <unit\|source:target>` | Declared units. **Required.** See below. |
 | `--restart` | Discard any checkpoint and convert from scratch. |
 | `-q, --quiet` | Suppress progress bar and summaries. Errors still print. |
-| `-h, --help` | Full help with examples. |
+| `-h, -?, --help` | Full help with examples (same content as the GUI help modal). |
 | `-V, --version` | Version. |
 
 ### Examples
@@ -151,6 +164,13 @@ plyforge cloud.ply -u m -r 500000
 # Batch-convert every PLY into converted/ (one bad file doesn't stop the batch)
 plyforge *.ply -u m -o converted/
 ```
+
+`PlyForge -?` (or `-h` / `--help`, also after `views`) prints the full
+help. Command-line mistakes — missing required switch, unknown switch
+(with a "Did you mean --units?" suggestion), invalid value (valid
+values listed), missing value, no input, nonexistent input — print one
+formatted block: what was wrong, the correct usage, a working example,
+and a pointer to `-?` help, on stderr with the documented exit code.
 
 Wildcards (`*`, `?`) are expanded by PlyForge itself, so they behave the
 same on Windows, macOS, and Linux. Output defaults to the input's folder and
@@ -200,6 +220,9 @@ plyforge views scan.ply -u ft --views top,front -f dxf
 ```
 
 How orientation is decided (deterministic — same file, same views):
+PCA of the vertices, then a bounding-box refinement pass (small
+rotations minimizing the aligned bounding-box volume) so sparse-vertex
+meshes snap to their true faces instead of tilting several degrees.
 
 - **Up** is the principal axis (PCA eigenvector) most aligned with the
   file's +Z, so a model that was upright in the PLY stays upright.
@@ -397,6 +420,28 @@ CLI exit codes are stable and per-category, so scripts can react to the
 | 14 | Cancelled (checkpoint kept; re-run resumes) |
 | 15 | Internal error |
 
+## Test files
+
+Known-size models live in
+[`examples/test-files/`](examples/test-files/README.md) so any
+conversion or view can be checked against exact dimensions in AutoCAD
+or by the dimension labels PlyForge draws:
+
+| File | Type | Units | True overall size |
+|---|---|---|---|
+| `test-house-mesh-meters.ply` | Mesh, colored, interior partitions + door gaps, chimney | meters | 12.0 × 8.0 × 5.8 |
+| `test-house-points-meters.ply` | Point cloud (200,533 points, binary), colored | meters | 12.0 × 8.0 × 5.8 |
+| `test-rotated-box-meters.ply` | Mesh, one color per face, rotated 30° about Z | meters | 10.0 × 6.0 × 4.0 |
+| `test-cube-10ft.ply` | Mesh cube | feet | 10 × 10 × 10 ft |
+
+Each house view has a unique colored marker (front red door/panel,
+back blue windows, left green triangle, right yellow window/garage,
+top purple dormer + chimney, bottom orange X) so all six views can be
+identified and checked against their file names. The
+[test-files README](examples/test-files/README.md) lists conversion
+and views commands with expected results, including the section-cut
+floor plan and the PCA auto-align check on the rotated box.
+
 ## Architecture
 
 One Rust engine, three front-ends. The architecture is multi-format from
@@ -418,14 +463,22 @@ crates/
                     fixed-Huffman DEFLATE/LZ77 compressor (zero deps).
     src/units.rs    Unit declaration, labelling, scaling.
     src/error.rs    Descriptive error categories + exit codes.
-    src/help.rs     The one help text shared by CLI, GUI, and web.
-  plyforge-cli/     The `plyforge` binary: convert + `views`
-                    subcommand, switch parsing (short/long aliases),
-                    wildcard expansion, progress bar, batch.
+    src/help.rs     The one help content source (structured topics)
+                    shared by CLI -?, GUI modals, and web modals.
+  plyforge-cli/     The CLI as a library (convert + `views`
+                    subcommand, switch parsing with -? help and
+                    formatted errors, wildcard expansion, progress
+                    bar, batch, dual-mode dispatch decision) plus a
+                    standalone test binary (not published).
   plyforge-wasm/    WebAssembly bindings for the web version.
-src-tauri/          Desktop GUI (Tauri 2): command layer over the core.
-gui/                Desktop frontend (dependency-free HTML/CSS/JS).
-web/                Web frontend; pkg/ (WASM) is generated in CI.
+src-tauri/          Dual-mode desktop binary (Tauri 2): no args =
+                    GUI, args = CLI (Windows console attach preserves
+                    redirected stdout/stderr). Command layer over core.
+gui/                Desktop frontend: adaptive layout, help modals
+                    (dependency-free HTML/CSS/JS).
+web/                Web frontend, same adaptive layout + modals;
+                    pkg/ (WASM) is generated in CI.
+examples/           Sample PLYs, incl. test-files/ (known-size models).
 assets/             Logo master (SVG) and renders.
 signing/            Encrypted Windows signing certificate (password is a
                     CI secret; see build.yml).
@@ -455,9 +508,11 @@ has no dependencies).
 cargo test --workspace --exclude plyforge-wasm
 cargo build --release -p plyforge-cli        # target/release/plyforge
 
-# Desktop app (needs platform webview libraries; see Tauri prerequisites)
+# Desktop dual-mode app (needs platform webview libraries; see Tauri prerequisites)
 npm install
-npx tauri build                              # installers in src-tauri/target/release/bundle/
+npx tauri build --no-bundle                  # single binary: src-tauri/target/release/PlyForge
+npx tauri build --bundles appimage           # Linux single-file AppImage
+npx tauri build --bundles app,dmg            # macOS .app + DMG
 
 # Web version
 cargo install wasm-pack   # or use a prebuilt wasm-pack binary
@@ -471,12 +526,18 @@ GitHub Actions, push-triggered (no manual dispatch dependency):
 
 - **`ci.yml`** — every push/PR: `cargo fmt --check`, clippy with warnings
   denied, unit + integration tests, WebAssembly build, frontend JS syntax
-  check, CLI smoke tests (units gate, conversion, and views generation).
-- **`build.yml`** — Windows (CLI + NSIS, signed when the
-  `WINDOWS_CERT_PASSWORD` secret is set, with certificate fingerprint
-  verification) and Linux (CLI + deb/AppImage). Pushing a `v*` tag publishes
-  a GitHub Release with those artifacts.
-- **`macos.yml`** — macOS Apple Silicon DMG + CLI on `macos-15`, decoupled
+  check, CLI smoke tests (`-?` help, formatted errors with exit codes,
+  units gate, conversion, views generation), responsive-CSS gate.
+- **`build.yml`** — Windows single-file `PlyForge.exe` (icon + version
+  info verified in CI, signed with certificate fingerprint
+  verification; the job **fails** rather than ship unsigned if the
+  `WINDOWS_CERT_PASSWORD` secret is missing) and Linux single-file
+  `PlyForge.AppImage` (icon/desktop entry verified). Both are
+  smoke-tested in CLI mode (`-?`, `--version`, error exit codes).
+  Pushing a `v*` tag publishes a GitHub Release with exactly those
+  artifacts.
+- **`macos.yml`** — macOS Apple Silicon DMG (dual-mode `.app` inside;
+  bundle executable smoke-tested as CLI) on `macos-15`, decoupled
   so a scarce macOS runner never holds a release hostage; the DMG attaches
   to the release when it lands.
 - **`pages.yml`** — builds the WASM package and deploys `web/` to GitHub
