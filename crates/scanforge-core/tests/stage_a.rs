@@ -171,7 +171,7 @@ fn job_folder_always_with_report_and_texture_copy() {
     );
     let report = std::fs::read_to_string(&job.report).unwrap();
     assert!(
-        report.contains("ScanForge 1.0.0 conversion report"),
+        report.contains("conversion report") && report.starts_with("ScanForge "),
         "{report}"
     );
     assert!(report.contains("Units: meters -> meters"));

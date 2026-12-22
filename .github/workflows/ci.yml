@@ -45,7 +45,10 @@ jobs:
         with:
           node-version: 22
 
-      - name: Check frontend JavaScript syntax
+      - name: Install JS test dependencies
+        run: npm install --no-audit --no-fund
+
+      - name: Check frontend JavaScript + executed UI tests
         run: npm run check:js
 
       # The GUI and web frontends are adaptive: rem-based sizing with

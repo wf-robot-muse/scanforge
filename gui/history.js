@@ -198,4 +198,8 @@ const ScanForgeHistory = (() => {
 
 if (typeof globalThis !== "undefined") {
   globalThis.ScanForgeHistory = ScanForgeHistory;
+  // Cache compatibility: a browser holding the pre-rename history.js
+  // (PlyForgeHistory) or app.js must never break the UI (v1.0.0 help
+  // buttons died exactly that way). Publish both names.
+  globalThis.PlyForgeHistory = ScanForgeHistory;
 }

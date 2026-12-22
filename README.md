@@ -105,7 +105,7 @@ the window, run it with arguments for the command line.
   logo icon; it needs FUSE, or run it with
   `--appimage-extract-and-run`. It requires a glibc at least as new
   as the build machine's (Ubuntu 22.04-era or newer is fine).
-- **macOS:** `ScanForge_1.0.0_aarch64.dmg` (Apple Silicon) containing
+- **macOS:** `ScanForge_1.0.1_aarch64.dmg` (Apple Silicon) containing
   `ScanForge.app` — drag to Applications, double-click for the GUI.
   macOS GUI apps must be `.app` bundles, so there is no single-file
   executable; the CLI is the executable inside the bundle:

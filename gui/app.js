@@ -194,12 +194,13 @@ let selectedRunId = null;
 let declaredUnitsApplied = false;
 // Desktop persistence: app-data history.json via Tauri commands
 // (8 MiB budget). The Rust side caps size and writes atomically.
-const historyStore = ScanForgeHistory.createHistoryStore({
+const HistoryLib = globalThis.ScanForgeHistory || globalThis.PlyForgeHistory;
+const historyStore = HistoryLib ? HistoryLib.createHistoryStore({
   budgetBytes: 8 * 1024 * 1024,
   load: () => invoke("history_load"),
   save: (text) => invoke("history_save", { text }),
   clear: () => invoke("history_clear"),
-});
+}) : { init: async () => [], list: () => [], upsert: async () => {}, clear: async () => {} };
 function releaseResultThumbnails() {
   // Desktop previews are data URLs in the results DOM; dropping the
   // nodes (clear/next run) releases them. Nothing else to revoke.
@@ -237,7 +238,7 @@ function renderHistoryList() {
     const meta = document.createElement("span");
     meta.className = "history-meta";
     const when = new Date(entry.startedAt).toLocaleString();
-    const duration = ScanForgeHistory.formatDuration(entry.durationMs);
+    const duration = (HistoryLib ? HistoryLib.formatDuration(entry.durationMs) : "");
     meta.textContent = `${when} · `;
     const status = document.createElement("span");
     status.className = `status-${entry.status}`;
@@ -303,10 +304,10 @@ function persistRun(entry) {
 function appendOutputLog(text, kind) {
   if (currentRun) {
     currentRun.log.push({ text: String(text), kind: kind || "" });
-    if (currentRun.log.length > ScanForgeHistory.MAX_LOG_LINES) {
+    if (currentRun.log.length > (HistoryLib ? HistoryLib.MAX_LOG_LINES : 200)) {
       currentRun.log.splice(
         0,
-        currentRun.log.length - ScanForgeHistory.MAX_LOG_LINES
+        currentRun.log.length - (HistoryLib ? HistoryLib.MAX_LOG_LINES : 200)
       );
     }
   }

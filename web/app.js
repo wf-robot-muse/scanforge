@@ -18,13 +18,10 @@
 // Input-security rule: file names, engine messages, and help topics are
 // inserted with textContent — never innerHTML.
 
-import init, {
-  convert_ply,
-  inspect_ply,
-  views_ply,
-  help_topics,
-  version,
-} from "./pkg/scanforge_wasm.js";
+// Engine loaded dynamically: if the WASM module fails to load, the UI
+// (including every help button) must still work — a static import
+// failure would kill the whole script before any handler registers.
+let init, convert_ply, inspect_ply, views_ply, help_topics, version;
 
 const els = {
   dropzone: document.getElementById("dropzone"),
@@ -205,12 +202,13 @@ let declaredUnitsApplied = false;
 // Web persistence: localStorage (2 MiB budget, safely under the
 // ~5 MiB browser quota; quota errors prune + retry in history.js).
 const HISTORY_KEY = "scanforge-history-v1";
-const historyStore = ScanForgeHistory.createHistoryStore({
+const HistoryLib = globalThis.ScanForgeHistory || globalThis.PlyForgeHistory;
+const historyStore = HistoryLib ? HistoryLib.createHistoryStore({
   budgetBytes: 2 * 1024 * 1024,
   load: async () => localStorage.getItem(HISTORY_KEY),
   save: async (text) => localStorage.setItem(HISTORY_KEY, text),
   clear: async () => localStorage.removeItem(HISTORY_KEY),
-});
+}) : { init: async () => [], list: () => [], upsert: async () => {}, clear: async () => {} };
 let previewObjectUrls = [];
 function releaseResultThumbnails() {
   for (const url of previewObjectUrls) URL.revokeObjectURL(url);
@@ -249,7 +247,7 @@ function renderHistoryList() {
     const meta = document.createElement("span");
     meta.className = "history-meta";
     const when = new Date(entry.startedAt).toLocaleString();
-    const duration = ScanForgeHistory.formatDuration(entry.durationMs);
+    const duration = (HistoryLib ? HistoryLib.formatDuration(entry.durationMs) : "");
     meta.textContent = `${when} · `;
     const status = document.createElement("span");
     status.className = `status-${entry.status}`;
@@ -315,10 +313,10 @@ function persistRun(entry) {
 function appendOutputLog(text, kind) {
   if (currentRun) {
     currentRun.log.push({ text: String(text), kind: kind || "" });
-    if (currentRun.log.length > ScanForgeHistory.MAX_LOG_LINES) {
+    if (currentRun.log.length > (HistoryLib ? HistoryLib.MAX_LOG_LINES : 200)) {
       currentRun.log.splice(
         0,
-        currentRun.log.length - ScanForgeHistory.MAX_LOG_LINES
+        currentRun.log.length - (HistoryLib ? HistoryLib.MAX_LOG_LINES : 200)
       );
     }
   }
@@ -932,6 +930,9 @@ for (const btn of [els.railHelp, els.helpBtn]) {
 // --- Startup ---------------------------------------------------------------
 initPromise = (async () => {
   try {
+    const wasm = await import("./pkg/scanforge_wasm.js");
+    init = wasm.default;
+    ({ convert_ply, inspect_ply, views_ply, help_topics, version } = wasm);
     await init();
     wasmReady = true;
     els.about.textContent =

@@ -1,1 +1,16 @@
-{"description":"ScanForge \u2014 convert PLY (mesh and point cloud) to AutoCAD DXF and generate six principal orthogonal views (PNG + DXF). Desktop GUI (Tauri), CLI, and web (WebAssembly) from one Rust core.","devDependencies":{"@tauri-apps/cli":"^2"},"name":"scanforge","private":true,"scripts":{"check:js":"node --check gui/app.js && node --check web/app.js && node --check gui/history.js && node --check web/history.js && node gui/check-ui.mjs","tauri":"tauri"},"type":"module","version":"1.0.0"}
+{
+  "description": "ScanForge \u2014 convert PLY (mesh and point cloud) to AutoCAD DXF and generate six principal orthogonal views (PNG + DXF). Desktop GUI (Tauri), CLI, and web (WebAssembly) from one Rust core.",
+  "devDependencies": {
+    "@tauri-apps/cli": "^2",
+    "jsdom": "^31.3.0"
+  },
+  "name": "scanforge",
+  "private": true,
+  "scripts": {
+    "check:js": "node --check gui/app.js && node --check web/app.js && node --check gui/history.js && node --check web/history.js && node gui/check-ui.mjs && node tests/ui.test.mjs",
+    "tauri": "tauri",
+    "test:ui": "node tests/ui.test.mjs"
+  },
+  "type": "module",
+  "version": "1.0.1"
+}
