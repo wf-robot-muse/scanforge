@@ -2330,18 +2330,18 @@ dependencies = [
 
 [[package]]
 name = "scanforge-cli"
-version = "1.0.1"
+version = "1.0.2"
 dependencies = [
  "scanforge-core",
 ]
 
 [[package]]
 name = "scanforge-core"
-version = "1.0.1"
+version = "1.0.2"
 
 [[package]]
 name = "scanforge-gui"
-version = "1.0.1"
+version = "1.0.2"
 dependencies = [
  "scanforge-cli",
  "scanforge-core",

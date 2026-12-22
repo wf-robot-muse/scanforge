@@ -72,6 +72,11 @@ for (const side of ["gui", "web"]) {
     const d = w.document;
     const modal = d.getElementById("help-modal");
     check(`${tag}: help modal starts hidden`, modal.hidden === true);
+    // v1.0.2 regression: malformed nesting put help-modal inside the
+    // hidden output-overlay; handlers fired but panel rendered 0x0.
+    check(`${tag}: help modal is a direct child of body`,
+      modal.parentElement === d.body &&
+      !d.getElementById("output-overlay").contains(modal));
 
     // Primary help: rail button opens ALL topics.
     d.getElementById("rail-help").click(); await tick();

@@ -48,7 +48,12 @@ jobs:
       - name: Install JS test dependencies
         run: npm install --no-audit --no-fund
 
+      - name: Install headless Chromium for real-browser UI tests
+        run: npx playwright-core install --with-deps chromium
+
       - name: Check frontend JavaScript + executed UI tests
+        env:
+          REQUIRE_BROWSER: "1"
         run: npm run check:js
 
       # The GUI and web frontends are adaptive: rem-based sizing with
