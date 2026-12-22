@@ -15,6 +15,9 @@ dimension labels ScanForge draws.
 | `test-house-mesh-meters.obj` | Mesh, vertex colors (OBJ) | meters | 12.0 × 8.0 × 5.8 |
 | `test-house-points-meters.e57` | Point cloud, 2,005 points, colored (E57) | meters | 12.0 × 8.0 × 5.8 |
 | `test-house-points-meters.las` | Point cloud, 2,005 points, colored (LAS 1.4) | meters (not declared in file) | 12.0 × 8.0 × 5.8 |
+| `test-house-points-meters.laz` | Same cloud, LASzip-compressed (LAZ) | meters (not declared in file) | 12.0 × 8.0 × 5.8 |
+| `test-house-mesh-meters.glb` | Mesh, vertex colors (GLB) | meters | 12.0 × 8.0 × 5.8 |
+| `test-textured-box-meters.obj` (+`.mtl`, `test-texture.png`) | Textured box, UV+normals+MTL | meters | 2.0 × 1.0 × 1.0 |
 
 ## Conversion tests
 
@@ -115,5 +118,10 @@ per face for the same check.
     scanforge convert test-house-mesh-meters.ply -f dxf,obj,glb,e57,las
 
 Expect each job folder to contain the package files plus
-`scanforge-report.txt` naming anything not convertible. LAZ input is
-refused with an explanation (export uncompressed `.las` instead).
+`scanforge-report.txt` naming anything not convertible.
+
+## Thorough all-input tests
+
+See [TEST-GUIDE.md](TEST-GUIDE.md): every input format × every
+destination package, help-button checks, units, views, reduce,
+batch, and error cases, with expected results.

@@ -6,7 +6,7 @@
 //! optional reduction, and checkpoint/resume.
 //!
 //! Stage B (conversion hub): inputs PLY, OBJ+MTL+textures, E57, and
-//! LAS (LAZ is honestly refused — no LASzip decompression); outputs
+//! LAS/LAZ (LAZ decompressed point-by-point, bounded memory); outputs
 //! DXF, OBJ+MTL+textures, GLB, E57, and LAS, organized into
 //! destination packages for AutoCAD (DXF + E57 + texture sidecar),
 //! ReCap (E57 + LAS), and 3ds Max (GLB + OBJ). Every hub job
@@ -25,8 +25,9 @@
 //! Architecture: the streaming PLY -> DXF pipeline ([`ply`],
 //! [`convert`], [`dxf`]) is preserved exactly, including resume;
 //! hub formats convert through the in-memory [`model::Scene`] via
-//! hand-written, zero-dependency readers/writers ([`obj`], [`glb`],
-//! [`e57`], [`las`]) orchestrated by [`hub`]. [`views`] adds the
+//! hand-written readers/writers ([`obj`], [`glb`], [`e57`], [`las`])
+//! orchestrated by [`hub`]. The single approved dependency is the
+//! `laz` crate, used only for LASzip decompression. [`views`] adds the
 //! six principal orthogonal views.
 //!
 //! The crate has zero external dependencies so it builds identically

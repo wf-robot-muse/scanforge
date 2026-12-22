@@ -128,7 +128,7 @@ fn metadata_json(info: &Metadata) -> String {
     )
 }
 
-/// Inspect any hub input (PLY/OBJ/E57/LAS/GLB; LAZ throws the honest
+/// Inspect any hub input (PLY/OBJ/E57/LAS/LAZ/GLB)
 /// LASzip error); returns a JSON metadata inventory for the file
 /// list, or throws the descriptive error message as a string.
 /// Includes `description` (the compact one-line metadata line),

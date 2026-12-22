@@ -7,6 +7,13 @@ authors.workspace = true
 description = "ScanForge converter engine: streaming PLY (mesh and point cloud) to AutoCAD DXF, with units, reduction, and resumable conversions."
 repository.workspace = true
 
-# Deliberately zero dependencies: the engine must build for desktop, CLI,
-# and WebAssembly from the same source with no supply-chain surface.
+# Hand-written, zero-dependency engine — with ONE approved exception
+# (Wade, 2026-12-22): the `laz` crate, used only for LASzip (LAZ)
+# decompression. Apache-2.0; deps byteorder (MIT OR Unlicense) and
+# num-traits (MIT OR Apache-2.0). The rayon/parallel feature is NOT
+# enabled: sequential decompress_one streaming keeps memory bounded.
 [dependencies]
+laz = { version = "=0.14.0", default-features = false }
+
+[dev-dependencies]
+laz = { version = "=0.14.0", default-features = false }

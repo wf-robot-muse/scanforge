@@ -475,12 +475,12 @@ fn las_reader_legacy_12_format_3() {
 }
 
 #[test]
-fn laz_is_refused_honestly_with_remedy() {
+fn malformed_laz_is_formatted_error() {
+    // Item #5: LAZ is supported; malformed LAZ errors are formatted.
     let err = read_las(b"LASF whatever", "scan.laz").unwrap_err();
-    assert!(err.message.contains("LAZ"), "{}", err.message);
-    assert!(err.message.contains("uncompressed .las"), "{}", err.message);
+    assert!(err.message.contains("scan.laz"), "{}", err.message);
     let err = inspect_any_bytes(b"LASF whatever", "scan.laz").unwrap_err();
-    assert!(err.message.contains("LASzip"), "{}", err.message);
+    assert!(err.message.contains("scan.laz"), "{}", err.message);
     let err = convert_hub_bytes(
         b"LASF whatever",
         "scan.laz",
@@ -488,7 +488,7 @@ fn laz_is_refused_honestly_with_remedy() {
         &mut NullSink,
     )
     .unwrap_err();
-    assert!(err.message.contains("Remedy"), "{}", err.message);
+    assert!(err.message.contains("scan.laz"), "{}", err.message);
 }
 
 #[test]

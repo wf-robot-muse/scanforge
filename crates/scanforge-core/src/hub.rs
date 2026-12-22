@@ -2,7 +2,7 @@
 //!
 //! Locked scope (Wade): sources Metashape/Geomagic/Blender/ZBrush;
 //! destinations AutoCAD, ReCap, and 3ds Max only. Inputs PLY,
-//! OBJ+MTL+textures, E57, LAS (LAZ honestly refused); outputs DXF,
+//! OBJ+MTL+textures, E57, LAS/LAZ; outputs DXF,
 //! OBJ+MTL+textures, GLB, E57, LAS. Every job produces a
 //! `<name>_scanforge/` folder (ZIP on the web) with maximum data
 //! retention: format files, texture/attribute sidecars, and

@@ -32,13 +32,14 @@ millions of faces.
 
 ScanForge does one job carefully:
 
-- **Conversion hub:** inputs PLY, OBJ+MTL+textures, E57, LAS (LAZ is
-  refused with an explanation — export uncompressed LAS); outputs DXF,
-  OBJ+MTL+textures, GLB, E57, LAS. Destination packages retain maximum
-  data with sidecars: AutoCAD = DXF + texture + E57 + report,
-  ReCap = E57 + LAS + report, 3ds Max = GLB + OBJ/MTL/textures +
-  report. All conversion code is hand-written; the core has zero
-  dependencies. FBX/DWG are excluded (proprietary SDKs).
+- **Conversion hub:** inputs PLY, OBJ+MTL+textures, E57, LAS, LAZ;
+  outputs DXF, OBJ+MTL+textures, GLB, E57, LAS. Destination packages
+  retain maximum data with sidecars: AutoCAD = DXF + texture + E57 +
+  report, ReCap = E57 + LAS + report, 3ds Max = GLB +
+  OBJ/MTL/textures + report. All conversion code is hand-written,
+  with one approved exception: LAZ (LASzip) decompression uses the
+  `laz` crate (Apache-2.0), streamed point-by-point with bounded
+  memory. FBX/DWG are excluded (proprietary SDKs).
 - **Metadata on load:** every file shows a compact one-line inventory
   (geometry, dims, units, color, normals/shading, UV/texture,
   classification/fields, GPS/CRS, lighting present or absent); full
@@ -118,7 +119,7 @@ the window, run it with arguments for the command line.
   logo icon; it needs FUSE, or run it with
   `--appimage-extract-and-run`. It requires a glibc at least as new
   as the build machine's (Ubuntu 22.04-era or newer is fine).
-- **macOS:** `ScanForge_1.1.0_aarch64.dmg` (Apple Silicon) containing
+- **macOS:** `ScanForge_1.2.0_aarch64.dmg` (Apple Silicon) containing
   `ScanForge.app` — drag to Applications, double-click for the GUI.
   macOS GUI apps must be `.app` bundles, so there is no single-file
   executable; the CLI is the executable inside the bundle:
@@ -635,3 +636,7 @@ in commercial products, as long as you keep the copyright and license
 notices and state what you changed. The license includes an express patent
 grant from contributors, and it comes with no warranty. Copyright © 2026
 Wade Feltman.
+
+Third-party notices: LAZ decompression uses the `laz` crate by Thomas
+Montaigu (Apache-2.0), with `byteorder` (MIT OR Unlicense) and
+`num-traits` (MIT OR Apache-2.0). See [NOTICE](NOTICE).

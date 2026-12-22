@@ -3,3 +3,14 @@ Copyright 2026 Wade Feltman
 
 This product includes software developed by Wade Feltman.
 Licensed under the Apache License, Version 2.0 (see LICENSE).
+
+This product includes the `laz` crate (laz-rs) by Thomas Montaigu,
+used only for LASzip (LAZ) decompression.
+Copyright 2023 Thomas Montaigu.
+Licensed under the Apache License, Version 2.0.
+
+This product includes the `byteorder` crate by Andrew Gallant.
+Licensed under the MIT License OR the Unlicense.
+
+This product includes the `num-traits` crate (rust-num).
+Licensed under the MIT License OR the Apache License, Version 2.0.

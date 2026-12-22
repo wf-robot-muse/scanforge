@@ -14,7 +14,8 @@
 //! PLY inspection streams vertices/faces in chunks for bounds and
 //! classification values without building a scene; the other
 //! formats load through their readers (the hub is in-memory for
-//! them anyway). LAZ inspection returns the honest LAZ error.
+//! them anyway). LAZ inspection streams LASzip decompression
+//! point-by-point (bounded memory).
 
 use std::collections::HashSet;
 use std::io::{Cursor, Read, Seek};
@@ -37,7 +38,7 @@ pub enum InputFormat {
     E57,
     /// ASPRS LAS point cloud.
     Las,
-    /// LASzip-compressed LAS (recognized, honestly refused).
+    /// LASzip-compressed LAS (streaming decompression).
     Laz,
     /// Binary glTF.
     Glb,
@@ -387,7 +388,11 @@ pub fn inspect_any_file(path: &Path) -> Result<Metadata> {
             let scene = crate::obj::read_obj_file_light(path)?;
             return Ok(Metadata::from_scene(&scene));
         }
-        Some(InputFormat::Laz) => return Err(crate::las::laz_error(&label)),
+        Some(InputFormat::Las) | Some(InputFormat::Laz) => {
+            let file = std::fs::File::open(path).map_err(|e| input_io_error(&label, &e))?;
+            let scene = crate::las::read_las_reader(std::io::BufReader::new(file), &label)?;
+            return Ok(Metadata::from_scene(&scene));
+        }
         _ => {}
     }
     let bytes = crate::obj::read_capped_file(path, &label)?;
@@ -400,7 +405,10 @@ pub fn inspect_any_bytes(bytes: &[u8], label: &str) -> Result<Metadata> {
     let format = InputFormat::detect(label, bytes).ok_or_else(|| unknown_format(label))?;
     match format {
         InputFormat::Ply => inspect_ply_bytes(bytes, label),
-        InputFormat::Laz => Err(crate::las::laz_error(label)),
+        InputFormat::Laz => {
+            let scene = crate::las::read_las(bytes, label)?;
+            Ok(Metadata::from_scene(&scene))
+        }
         InputFormat::Obj => {
             let scene = crate::obj::read_obj(bytes, label, None)?;
             Ok(Metadata::from_scene(&scene))
@@ -426,7 +434,10 @@ pub fn load_scene_file(path: &Path) -> Result<Scene> {
     match InputFormat::from_label(&label) {
         Some(InputFormat::Ply) => return Scene::from_ply_file(path),
         Some(InputFormat::Obj) => return crate::obj::read_obj_file(path),
-        Some(InputFormat::Laz) => return Err(crate::las::laz_error(&label)),
+        Some(InputFormat::Las) | Some(InputFormat::Laz) => {
+            let file = std::fs::File::open(path).map_err(|e| input_io_error(&label, &e))?;
+            return crate::las::read_las_reader(std::io::BufReader::new(file), &label);
+        }
         _ => {}
     }
     let bytes = crate::obj::read_capped_file(path, &label)?;
@@ -442,7 +453,7 @@ pub fn load_scene_bytes(bytes: &[u8], label: &str) -> Result<Scene> {
         InputFormat::Glb => crate::glb::read_glb(bytes, label),
         InputFormat::Las => crate::las::read_las(bytes, label),
         InputFormat::E57 => crate::e57::read_e57(bytes, label),
-        InputFormat::Laz => Err(crate::las::laz_error(label)),
+        InputFormat::Laz => crate::las::read_las(bytes, label),
     }
 }
 

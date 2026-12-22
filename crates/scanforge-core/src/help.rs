@@ -45,8 +45,9 @@ pub const HELP_TOPICS: &[HelpTopic] = &[
                use. Inputs: PLY and OBJ+MTL+textures (mesh or point cloud, \
                detected automatically), E57 and LAS point clouds, and GLB \
                meshes. Outputs: DXF, OBJ+MTL+textures, GLB, E57, and LAS. LAZ \
-               (LASzip-compressed LAS) is the one honest refusal: export \
-               uncompressed .las from the source application first.\n\n\
+               (LASzip-compressed LAS) input is decompressed point-by-point \
+               in a bounded-memory stream, so large .laz files convert \
+               without loading into RAM.\n\n\
                Destination-first: pick where the result is going and \
                ScanForge writes that application's package — AutoCAD (DXF + \
                E57 + texture sidecar), ReCap (E57 + LAS), or 3ds Max (GLB + \
@@ -123,7 +124,7 @@ pub const HELP_TOPICS: &[HelpTopic] = &[
         group: "Options",
         title: "File / type",
         body: "Inputs: PLY (.ply, ASCII or binary), OBJ+MTL+textures (.obj), \
-               E57 (.e57), LAS (.las), and GLB (.glb) — the exports \
+               E57 (.e57), LAS/LAZ (.las/.laz), and GLB (.glb) — the exports \
                Metashape, Geomagic, Blender, and ZBrush produce. Mesh or \
                point cloud is detected automatically from the file: faces \
                mean mesh, vertices/points only means point cloud. Forcing the \
@@ -136,11 +137,11 @@ pub const HELP_TOPICS: &[HelpTopic] = &[
                bounds, materials, comments, notes) is in the job report and \
                from the inspect command. Absent texture/GPS/lighting are \
                stated, not hidden.\n\n\
-               LAZ is recognized but refused: ScanForge does not implement \
-               LASzip decompression, so export uncompressed .las from the \
-               source application (Metashape, Geomagic, CloudCompare, \
-               LASTools, PDAL) and convert that. Views are generated from PLY \
-               files only; export a PLY for views.\n\n\
+               LAZ (.laz) is LASzip-compressed LAS: it is decompressed \
+               point-by-point in a bounded-memory stream (resume restarts \
+               at chunk boundaries) and otherwise behaves exactly like \
+               LAS. Views are generated from PLY files only; export a PLY \
+               for views.\n\n\
                Wildcards (*, ?) are expanded by ScanForge itself, so they \
                work the same on Windows, macOS, and Linux. In a batch, one \
                bad file does not stop the rest; the summary lists failures \
@@ -335,7 +336,7 @@ pub const HELP_TOPICS: &[HelpTopic] = &[
                unwritable, 11 disk full, 12 checkpoint mismatch, 13 reduce \
                target too large, 14 cancelled, 15 internal error, 16 invalid \
                input (non-PLY), 17 truncated input (non-PLY), 18 unsupported \
-               input feature (for example LAZ compression, or views from a \
+               input feature (for example views from a \
                non-PLY file). In a batch, the exit code is that of the first \
                failure.",
     },

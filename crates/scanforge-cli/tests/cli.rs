@@ -794,19 +794,38 @@ fn inspect_ply_obj_las_and_quiet() {
 }
 
 #[test]
-fn laz_input_is_refused_with_remedy() {
+fn laz_input_converts_and_malformed_laz_errors() {
     let dir = temp_dir("laz");
+    // Real LAZ fixture from the repo test files.
+    let fixture = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../examples/test-files/test-house-points-meters.laz");
+    std::fs::copy(&fixture, dir.join("cloud.laz")).unwrap();
+
+    let out = scanforge(&["inspect", "cloud.laz"], &dir);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("Format: LAZ"), "{stdout}");
+    assert!(stdout.contains("2,005"), "{stdout}");
+
+    let out = scanforge(&["convert", "cloud.laz", "--to", "recap", "-u", "m"], &dir);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(dir.join("cloud_scanforge/cloud.e57").exists());
+    assert!(dir.join("cloud_scanforge/cloud.las").exists());
+    assert!(dir.join("cloud_scanforge/scanforge-report.txt").exists());
+
+    // Malformed LAZ: formatted error, no job folder.
     std::fs::write(dir.join("scan.laz"), b"LASF not really laszip").unwrap();
-
     let out = scanforge(&["scan.laz", "-u", "m"], &dir);
-    assert_eq!(out.status.code(), Some(18));
+    assert!(!out.status.success());
     let stderr = String::from_utf8_lossy(&out.stderr);
-    assert!(stderr.contains("LAZ"), "{stderr}");
-    assert!(stderr.contains("uncompressed .las"), "{stderr}");
+    assert!(stderr.contains("scan.laz"), "{stderr}");
     assert!(!dir.join("scan_scanforge").exists());
-
-    // Inspect names the same limit.
-    let out = scanforge(&["inspect", "scan.laz"], &dir);
-    assert_eq!(out.status.code(), Some(18));
-    assert!(String::from_utf8_lossy(&out.stderr).contains("LASzip"));
 }

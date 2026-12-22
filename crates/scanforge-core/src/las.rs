@@ -1,5 +1,5 @@
-//! ASPRS LAS read/write (hand-written, zero dependencies), and an
-//! honest LAZ refusal.
+//! ASPRS LAS/LAZ read, LAS write (hand-written; one approved
+//! exception for LAZ decompression — see below).
 //!
 //! Reader: LAS 1.2-1.4 headers, point data record formats 0-10
 //! (core fields for all: position via scale/offset, intensity,
@@ -16,54 +16,93 @@
 //! Mesh input writes its vertices as points (the hub reports that
 //! faces cannot be carried by LAS).
 //!
-//! LAZ: LASzip compression is a substantial arithmetic-coding
-//! format; ScanForge does not fake it. A `.laz` input or a LASzip
-//! VLR produces a descriptive error naming the limit and the
-//! remedy (export uncompressed LAS from the source application).
+//! LAZ (item #5, Wade-approved single exception to the
+//! hand-written lock, 2026-12-22): LASzip decompression uses the
+//! `laz` crate (0.14.0, Apache-2.0; rayon/parallel NOT enabled).
+//! Everything else stays hand-written: ScanForge parses and
+//! validates the LAS header and LASzip VLR itself before the crate
+//! sees the stream, then drives the sequential
+//! `LasZipDecompressor::decompress_one` into a single caller-owned
+//! record buffer — one point at a time, bounded memory regardless
+//! of point count. Decoded records go through the same validation
+//! as uncompressed LAS records. Malformed LAZ produces formatted
+//! errors (crate panics are caught), never corrupt output.
 
-use crate::error::{PlyError, Result};
+use std::io::{Cursor, Read, Seek, SeekFrom};
+
+use crate::error::{input_io_error, PlyError, Result};
 use crate::model::{epsg_code, Scene, SceneVertex, MAX_SCENE_VERTICES};
 use crate::units::Unit;
 
 const HEADER_14_SIZE: usize = 375;
 const VLR_HEADER_SIZE: usize = 54;
+/// Cap on header+VLR prefix read before point data (WKT CRS VLRs
+/// are the only legitimately large ones).
+const MAX_PREFIX_BYTES: u64 = 64 * 1024 * 1024;
+/// Records per read chunk for uncompressed LAS streaming.
+const RECORD_CHUNK: usize = 8192;
 
 /// Point record lengths by format (ASPRS LAS 1.4 table).
 const FORMAT_LENGTHS: [usize; 11] = [20, 28, 26, 34, 57, 63, 30, 36, 38, 59, 67];
-
-/// The LAZ refusal message (shared by reader and inspect dispatch).
-pub fn laz_error(label: &str) -> PlyError {
-    PlyError::unsupported_input(format!(
-        "{label} is LAZ (LASzip-compressed LAS). ScanForge reads and writes \
-         uncompressed LAS but does not implement LASzip decompression, so it \
-         cannot convert this file as-is. Remedy: export or save it as \
-         uncompressed .las from the source application (Metashape, Geomagic, \
-         CloudCompare, LASTools las2las, or PDAL), then convert the .las file."
-    ))
-}
 
 /// True when the label names a `.laz` file.
 pub fn is_laz_label(label: &str) -> bool {
     label.to_ascii_lowercase().ends_with(".laz")
 }
 
-/// Read LAS bytes into a scene (point cloud). `label` names the
-/// input in errors and drives the `.laz` refusal.
-pub fn read_las(bytes: &[u8], label: &str) -> Result<Scene> {
-    if is_laz_label(label) {
-        return Err(laz_error(label));
-    }
+/// Validated LAS/LAZ header facts (hand-parsed before any
+/// decompression).
+#[derive(Debug, Clone)]
+pub struct LasHeader {
+    /// Point data record format 0-10.
+    pub format: usize,
+    /// Bytes per point record.
+    pub record_length: usize,
+    /// Declared point count (validated against caps/file size).
+    pub count: u64,
+    /// Coordinate scale factors.
+    pub scale: [f64; 3],
+    /// Coordinate offsets.
+    pub offset: [f64; 3],
+    /// CRS string (EPSG code or WKT), if declared.
+    pub crs: Option<String>,
+    /// Units declared via GeoKey linear units, if any.
+    pub declared_units: Option<Unit>,
+    /// Honest-limit notes from header/VLR parsing.
+    pub notes: Vec<String>,
+    /// True when point data is LASzip-compressed (LAZ).
+    pub compressed: bool,
+}
+
+/// Streaming proof counters: how many points were delivered and
+/// the largest record buffer ever held. For LAZ this is exactly
+/// one point record — memory does not grow with point count.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LasStreamStats {
+    /// Points delivered to the callback.
+    pub points: u64,
+    /// Peak caller-owned record buffer size in bytes.
+    pub peak_record_buffer_bytes: usize,
+    /// True when the input was LAZ.
+    pub compressed: bool,
+}
+
+fn parse_header(
+    bytes: &[u8],
+    label: &str,
+    file_len: u64,
+) -> Result<(LasHeader, usize, Option<Vec<u8>>)> {
     if bytes.len() < 227 {
         return Err(PlyError::truncated_input(format!(
             "{label} is {} bytes, shorter than a LAS header (227 bytes minimum). \
-             The file is truncated or is not really a LAS file.",
-            bytes.len()
+             The file is truncated or is not really a LAS/LAZ file.",
+            file_len
         )));
     }
     if &bytes[0..4] != b"LASF" {
         return Err(PlyError::invalid_input(format!(
             "{label} does not start with the LAS signature \"LASF\". It is not a \
-             LAS file (check the extension and re-export from the source \
+             LAS/LAZ file (check the extension and re-export from the source \
              application)."
         )));
     }
@@ -79,9 +118,8 @@ pub fn read_las(bytes: &[u8], label: &str) -> Result<Scene> {
     let offset_to_points = u32_at(bytes, 96) as usize;
     let vlr_count = u32_at(bytes, 100) as usize;
     let format_byte = bytes[104];
-    // LAS 1.4: bits 0-5 are the format; bit 7 marks LASzip-style
-    // compression in some writers. The VLR check below is the
-    // authoritative LAZ detection.
+    // Bit 7 marks LASzip compression; the VLR check below is the
+    // authoritative detection.
     let format = (format_byte & 0x3F) as usize;
     if format > 10 {
         return Err(PlyError::unsupported_input(format!(
@@ -91,7 +129,7 @@ pub fn read_las(bytes: &[u8], label: &str) -> Result<Scene> {
         )));
     }
     let record_length = u16_at(bytes, 105) as usize;
-    if record_length < FORMAT_LENGTHS[format] {
+    if record_length < FORMAT_LENGTHS[format] || record_length > 4096 {
         return Err(PlyError::invalid_input(format!(
             "{label} declares point record length {record_length} for format \
              {format}, which needs at least {} bytes. The file is corrupt.",
@@ -124,32 +162,20 @@ pub fn read_las(bytes: &[u8], label: &str) -> Result<Scene> {
              The file is corrupt; re-export it from the source application."
         )));
     }
-    if offset_to_points > bytes.len() || header_size > bytes.len() {
+    if header_size < 227 || offset_to_points < header_size || offset_to_points as u64 > file_len {
         return Err(PlyError::truncated_input(format!(
             "{label} header points beyond the end of the file (header {header_size} \
-             bytes, points at {offset_to_points}, file {} bytes). The file is \
-             truncated.",
-            bytes.len()
-        )));
-    }
-    let needed = (count as usize)
-        .checked_mul(record_length)
-        .and_then(|n| n.checked_add(offset_to_points))
-        .ok_or_else(|| PlyError::invalid_input(format!("{label} point count overflows.")))?;
-    if needed > bytes.len() {
-        return Err(PlyError::truncated_input(format!(
-            "{label} declares {count} points of {record_length} bytes at offset \
-             {offset_to_points}, needing {needed} bytes, but the file is {} bytes. \
-             The file is truncated (or LASzip-compressed under a .las name — \
-             export uncompressed LAS).",
-            bytes.len()
+             bytes, points at {offset_to_points}, file {file_len} bytes). The file \
+             is truncated."
         )));
     }
 
-    // VLRs: CRS (GeoKey/WKT) and LASzip detection.
+    // VLRs: CRS (GeoKey/WKT) and LASzip detection. The LASzip VLR
+    // payload is captured for the decompressor; everything is
+    // bounds-checked against the prefix actually read.
     let mut crs: Option<String> = None;
     let mut declared_units: Option<Unit> = None;
-    let mut notes: Vec<String> = Vec::new();
+    let mut laz_vlr: Option<Vec<u8>> = None;
     let mut cursor = header_size;
     for _ in 0..vlr_count.min(10_000) {
         if cursor + VLR_HEADER_SIZE > offset_to_points.min(bytes.len()) {
@@ -160,12 +186,12 @@ pub fn read_las(bytes: &[u8], label: &str) -> Result<Scene> {
         let record_len = u16_at(bytes, cursor + 20) as usize;
         let data_start = cursor + VLR_HEADER_SIZE;
         let data_end = data_start.saturating_add(record_len);
-        if data_end > bytes.len() {
+        if data_end > bytes.len() || data_end > offset_to_points {
             break;
         }
         let data = &bytes[data_start..data_end];
         if user_id.to_ascii_lowercase().starts_with("laszip encoded") {
-            return Err(laz_error(label));
+            laz_vlr = Some(data.to_vec());
         }
         if user_id == "LASF_Projection" && record_id == 34735 {
             let (epsg, units) = parse_geokeys(data);
@@ -177,7 +203,6 @@ pub fn read_las(bytes: &[u8], label: &str) -> Result<Scene> {
             }
         }
         if record_id == 2112 {
-            // LAS 1.4 WKT CRS (user_id LASF_Projection).
             let wkt = cstr(data);
             if !wkt.is_empty() {
                 crs = Some(wkt.chars().take(8192).collect());
@@ -186,8 +211,29 @@ pub fn read_las(bytes: &[u8], label: &str) -> Result<Scene> {
         cursor = data_end;
     }
 
-    let has_gps = matches!(format, 1 | 3 | 4 | 5 | 6 | 7 | 8 | 9 | 10);
-    let has_rgb = matches!(format, 2 | 3 | 5 | 7 | 8 | 10);
+    let compressed = laz_vlr.is_some() || format_byte & 0x80 != 0 || is_laz_label(label);
+    if compressed && laz_vlr.is_none() {
+        return Err(PlyError::invalid_input(format!(
+            "{label} is marked LASzip-compressed (LAZ) but has no LASzip VLR \
+             describing the compression. The file is corrupt; re-export it \
+             from the source application."
+        )));
+    }
+    if !compressed {
+        let needed = count
+            .checked_mul(record_length as u64)
+            .and_then(|n| n.checked_add(offset_to_points as u64))
+            .ok_or_else(|| PlyError::invalid_input(format!("{label} point count overflows.")))?;
+        if needed > file_len {
+            return Err(PlyError::truncated_input(format!(
+                "{label} declares {count} points of {record_length} bytes at offset \
+                 {offset_to_points}, needing {needed} bytes, but the file is \
+                 {file_len} bytes. The file is truncated."
+            )));
+        }
+    }
+
+    let mut notes = Vec::new();
     if matches!(format, 4 | 5 | 9 | 10) {
         notes.push(format!(
             "LAS point format {format} waveform data is not carried by ScanForge \
@@ -197,44 +243,226 @@ pub fn read_las(bytes: &[u8], label: &str) -> Result<Scene> {
     if matches!(format, 8 | 10) {
         notes.push("LAS near-infrared (NIR) channel is not carried by ScanForge".into());
     }
-
-    let mut fields = vec![
-        "X".to_string(),
-        "Y".to_string(),
-        "Z".to_string(),
-        "intensity".to_string(),
-        "classification".to_string(),
-    ];
-    if has_gps {
-        fields.push("gps_time".to_string());
-    }
-    if has_rgb {
-        fields.push("red".to_string());
-        fields.push("green".to_string());
-        fields.push("blue".to_string());
+    if compressed {
+        notes.push(
+            "LAZ (LASzip) input decompressed point-by-point in a bounded-memory \
+             stream; resume/checkpoint for LAZ restarts at chunk boundaries"
+                .into(),
+        );
     }
 
-    let mut scene = Scene {
-        source_format: "LAS".to_string(),
-        crs,
-        declared_units,
-        fields,
-        notes,
-        ..Scene::default()
+    Ok((
+        LasHeader {
+            format,
+            record_length,
+            count,
+            scale,
+            offset,
+            crs,
+            declared_units,
+            notes,
+            compressed,
+        },
+        offset_to_points,
+        laz_vlr,
+    ))
+}
+
+/// Stream every point record (raw LAS record bytes) to `on_record`
+/// with bounded memory: one record buffer for LAZ, one fixed chunk
+/// buffer for LAS. The header is hand-validated first; decoded
+/// records are the caller's to validate (see [`read_las`]).
+pub fn for_each_las_record<R: Read + Seek + Send + Sync>(
+    mut reader: R,
+    label: &str,
+    on_record: &mut dyn FnMut(&LasHeader, &[u8]) -> Result<()>,
+) -> Result<LasStreamStats> {
+    let file_len = reader
+        .seek(SeekFrom::End(0))
+        .map_err(|e| input_io_error(label, &e))?;
+    reader
+        .seek(SeekFrom::Start(0))
+        .map_err(|e| input_io_error(label, &e))?;
+    // Read the header first to learn where point data starts, then
+    // the full prefix (header + VLRs), capped.
+    let mut head = vec![0u8; 375usize.min(file_len as usize)];
+    reader
+        .read_exact(&mut head)
+        .map_err(|e| input_io_error(label, &e))?;
+    if head.len() < 227 || &head[0..4] != b"LASF" {
+        // Let parse_header produce the formatted error.
+        let _ = parse_header(&head, label, file_len)?;
+        unreachable!("parse_header accepted a short/non-LAS prefix");
+    }
+    let offset_to_points = u32_at(&head, 96) as u64;
+    if offset_to_points > MAX_PREFIX_BYTES {
+        return Err(PlyError::unsupported_input(format!(
+            "{label} declares point data at offset {offset_to_points}, beyond \
+             ScanForge's {MAX_PREFIX_BYTES}-byte header/VLR limit. The file is \
+             corrupt or carries oversized metadata records."
+        )));
+    }
+    let prefix_len = (offset_to_points.min(file_len)) as usize;
+    let mut prefix = vec![0u8; prefix_len];
+    reader
+        .seek(SeekFrom::Start(0))
+        .map_err(|e| input_io_error(label, &e))?;
+    reader
+        .read_exact(&mut prefix)
+        .map_err(|e| input_io_error(label, &e))?;
+    let (header, offset, laz_vlr) = parse_header(&prefix, label, file_len)?;
+    reader
+        .seek(SeekFrom::Start(offset as u64))
+        .map_err(|e| input_io_error(label, &e))?;
+
+    let mut stats = LasStreamStats {
+        points: 0,
+        peak_record_buffer_bytes: 0,
+        compressed: header.compressed,
     };
-    scene.vertices.reserve(count as usize);
+    if header.compressed {
+        let vlr_data = laz_vlr.expect("compressed implies LASzip VLR (parse_header)");
+        let vlr = laz::LazVlr::read_from(Cursor::new(vlr_data)).map_err(|e| {
+            PlyError::invalid_input(format!(
+                "{label} has a malformed LASzip VLR ({e}). The file is corrupt; \
+                 re-export it from the source application."
+            ))
+        })?;
+        if vlr.items_size() != header.record_length as u64 {
+            return Err(PlyError::invalid_input(format!(
+                "{label} LASzip items describe {}-byte records but the LAS header \
+                 declares {}-byte records. The file is corrupt; re-export it \
+                 from the source application.",
+                vlr.items_size(),
+                header.record_length
+            )));
+        }
+        // Sequential decompression, one point at a time into a
+        // single caller-owned buffer. Crate panics on malformed
+        // streams are caught and turned into formatted errors.
+        let mut record = vec![0u8; header.record_length];
+        stats.peak_record_buffer_bytes = record.len();
+        // The decompressor seeks relative to the start of point
+        // data (chunk-table offsets), so present the file from
+        // that origin.
+        let origin = OffsetReader {
+            inner: reader,
+            base: offset as u64,
+            pos: 0,
+        };
+        let created = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            laz::LasZipDecompressor::new(origin, vlr)
+        }));
+        let mut decompressor = match created {
+            Ok(Ok(d)) => d,
+            Ok(Err(e)) => {
+                return Err(PlyError::invalid_input(format!(
+                    "{label} LASzip stream could not be opened ({e}). The file is \
+                     corrupt or truncated; re-export it from the source application."
+                )))
+            }
+            Err(_) => {
+                return Err(PlyError::invalid_input(format!(
+                    "{label} LASzip stream is malformed (decoder rejected it). \
+                     Re-export it from the source application."
+                )))
+            }
+        };
+        for i in 0..header.count {
+            let step = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                decompressor.decompress_one(&mut record)
+            }));
+            match step {
+                Ok(Ok(())) => {}
+                Ok(Err(e)) => {
+                    return Err(PlyError::truncated_input(format!(
+                        "{label} LASzip stream ended or failed at point {i} of {} \
+                         ({e}). The file is truncated or corrupt; re-export it \
+                         from the source application.",
+                        header.count
+                    )))
+                }
+                Err(_) => {
+                    return Err(PlyError::invalid_input(format!(
+                        "{label} LASzip stream is malformed at point {i} of {} \
+                         (decoder rejected it). Re-export it from the source \
+                         application.",
+                        header.count
+                    )))
+                }
+            }
+            on_record(&header, &record)?;
+            stats.points += 1;
+        }
+    } else {
+        let chunk_records = RECORD_CHUNK.min(header.count.max(1) as usize);
+        let mut buffer = vec![0u8; chunk_records * header.record_length];
+        stats.peak_record_buffer_bytes = buffer.len();
+        let mut remaining = header.count;
+        while remaining > 0 {
+            let take = remaining.min(chunk_records as u64) as usize;
+            let slice = &mut buffer[..take * header.record_length];
+            reader
+                .read_exact(slice)
+                .map_err(|e| input_io_error(label, &e))?;
+            for rec in slice.chunks_exact(header.record_length) {
+                on_record(&header, rec)?;
+                stats.points += 1;
+            }
+            remaining -= take as u64;
+        }
+    }
+    Ok(stats)
+}
+
+/// Read LAS/LAZ bytes into a scene (point cloud).
+pub fn read_las(bytes: &[u8], label: &str) -> Result<Scene> {
+    read_las_reader(Cursor::new(bytes), label)
+}
+
+/// Read LAS/LAZ from a seekable reader, streaming point records
+/// (the input file is never loaded whole; the scene is the hub's
+/// in-memory model, capped by MAX_SCENE_VERTICES).
+pub fn read_las_reader<R: Read + Seek + Send + Sync>(reader: R, label: &str) -> Result<Scene> {
+    let mut scene = Scene::default();
+    let mut header_seen: Option<LasHeader> = None;
     let mut class_flags_dropped = false;
-    for i in 0..count as usize {
-        let rec = &bytes
-            [offset_to_points + i * record_length..offset_to_points + (i + 1) * record_length];
+    let mut index: u64 = 0;
+    let stats = for_each_las_record(reader, label, &mut |header, rec| {
+        if header_seen.is_none() {
+            header_seen = Some(header.clone());
+            scene.source_format = if header.compressed { "LAZ" } else { "LAS" }.to_string();
+            scene.crs = header.crs.clone();
+            scene.declared_units = header.declared_units;
+            scene.notes = header.notes.clone();
+            let has_gps = matches!(header.format, 1 | 3 | 4 | 5 | 6 | 7 | 8 | 9 | 10);
+            let has_rgb = matches!(header.format, 2 | 3 | 5 | 7 | 8 | 10);
+            scene.fields = vec![
+                "X".to_string(),
+                "Y".to_string(),
+                "Z".to_string(),
+                "intensity".to_string(),
+                "classification".to_string(),
+            ];
+            if has_gps {
+                scene.fields.push("gps_time".to_string());
+            }
+            if has_rgb {
+                scene.fields.push("red".to_string());
+                scene.fields.push("green".to_string());
+                scene.fields.push("blue".to_string());
+            }
+            scene.vertices.reserve(header.count as usize);
+        }
+        let format = header.format;
         let pos = [
-            i32_at(rec, 0) as f64 * scale[0] + offset[0],
-            i32_at(rec, 4) as f64 * scale[1] + offset[1],
-            i32_at(rec, 8) as f64 * scale[2] + offset[2],
+            i32_at(rec, 0) as f64 * header.scale[0] + header.offset[0],
+            i32_at(rec, 4) as f64 * header.scale[1] + header.offset[1],
+            i32_at(rec, 8) as f64 * header.scale[2] + header.offset[2],
         ];
         if !pos.iter().all(|c| c.is_finite()) {
             return Err(PlyError::invalid_input(format!(
-                "{label} point {i} has a non-finite coordinate. The file is corrupt."
+                "{label} point {index} has a non-finite coordinate. The file is corrupt."
             )));
         }
         let intensity = u16_at(rec, 12) as f64;
@@ -246,7 +474,7 @@ pub fn read_las(bytes: &[u8], label: &str) -> Result<Scene> {
             4 => (rec[15] & 0x1F, Some(f64_at(rec, 20)), None),
             6 | 9 => (rec[16], Some(f64_at(rec, 22)), None),
             7 | 8 | 10 => (rec[16], Some(f64_at(rec, 22)), Some(30)),
-            _ => unreachable!("format checked above"),
+            _ => unreachable!("format checked in parse_header"),
         };
         if format <= 5 && rec[15] & 0xE0 != 0 {
             class_flags_dropped = true;
@@ -267,6 +495,12 @@ pub fn read_las(bytes: &[u8], label: &str) -> Result<Scene> {
             gps_time,
             ..SceneVertex::default()
         });
+        index += 1;
+        Ok(())
+    })?;
+    if header_seen.is_none() {
+        // Zero-point file: header never reached the callback.
+        scene.source_format = if stats.compressed { "LAZ" } else { "LAS" }.to_string();
     }
     if class_flags_dropped {
         scene.notes.push(
@@ -570,4 +804,38 @@ fn put_cstr(bytes: &mut [u8], at: usize, width: usize, text: &str) {
     let raw = text.as_bytes();
     let len = raw.len().min(width - 1);
     bytes[at..at + len].copy_from_slice(&raw[..len]);
+}
+
+/// Seekable reader presenting `base` as position 0. The LASzip
+/// decompressor's chunk-table offsets are relative to the start
+/// of point data, not the start of file.
+struct OffsetReader<R> {
+    inner: R,
+    base: u64,
+    pos: u64,
+}
+
+impl<R: Read> Read for OffsetReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let n = self.inner.read(buf)?;
+        self.pos += n as u64;
+        Ok(n)
+    }
+}
+
+impl<R: Seek> Seek for OffsetReader<R> {
+    fn seek(&mut self, style: SeekFrom) -> std::io::Result<u64> {
+        let target = match style {
+            SeekFrom::Start(n) => n,
+            SeekFrom::Current(n) => (self.pos as i64 + n).max(0) as u64,
+            SeekFrom::End(n) => {
+                let end = self.inner.seek(SeekFrom::End(0))?;
+                let rel_end = end.saturating_sub(self.base);
+                (rel_end as i64 + n).max(0) as u64
+            }
+        };
+        self.inner.seek(SeekFrom::Start(self.base + target))?;
+        self.pos = target;
+        Ok(target)
+    }
 }
