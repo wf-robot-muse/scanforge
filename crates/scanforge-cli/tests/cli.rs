@@ -716,12 +716,28 @@ fn obj_input_declared_units_and_convert() {
     assert!(dir.join("house_scanforge/house.dxf").exists());
     assert!(dir.join("house_scanforge/house.e57").exists());
 
-    // Views refuse non-PLY input naming the limit.
-    let out = scanforge(&["views", "house.obj", "-u", "m"], &dir);
-    assert_eq!(out.status.code(), Some(18));
-    let stderr = String::from_utf8_lossy(&out.stderr);
-    assert!(stderr.contains("PLY files only"), "{stderr}");
-    assert!(stderr.contains("OBJ"), "{stderr}");
+    // Views accept OBJ too (item #7: every hub input format).
+    let out = scanforge(
+        &[
+            "views",
+            "house.obj",
+            "-u",
+            "m",
+            "--size",
+            "256",
+            "-o",
+            "objviews",
+        ],
+        &dir,
+    );
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(dir.join("objviews/house_views/house_front.png").exists());
+    assert!(dir.join("objviews/house_views/house_front.dxf").exists());
 }
 
 #[test]
@@ -729,9 +745,21 @@ fn inspect_ply_obj_las_and_quiet() {
     let dir = temp_dir("inspect");
     std::fs::write(dir.join("mesh.ply"), MESH).unwrap();
     std::fs::write(dir.join("house.obj"), OBJ_MESH).unwrap();
-    // Produce a real LAS to inspect via the ReCap package.
+    // Produce a real LAS to inspect via the ReCap package
+    // (sampling off so the count is the 4 mesh vertices).
     let out = scanforge(
-        &["mesh.ply", "--to", "recap", "-u", "m", "-o", "recap", "-q"],
+        &[
+            "mesh.ply",
+            "--to",
+            "recap",
+            "-u",
+            "m",
+            "--sample-spacing",
+            "off",
+            "-o",
+            "recap",
+            "-q",
+        ],
         &dir,
     );
     assert_eq!(out.status.code(), Some(0));
@@ -828,4 +856,85 @@ fn laz_input_converts_and_malformed_laz_errors() {
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(stderr.contains("scan.laz"), "{stderr}");
     assert!(!dir.join("scan_scanforge").exists());
+}
+
+#[test]
+fn sample_spacing_cli_default_off_and_invalid() {
+    let dir = temp_dir("sample-spacing");
+    std::fs::write(dir.join("mesh.ply"), MESH).unwrap();
+
+    // Default: mesh -> ReCap surface-samples at 5 mm; the summary
+    // and report name the spacing and the sampled count.
+    let out = scanforge(&["mesh.ply", "--to", "recap", "-u", "m", "-o", "def"], &dir);
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("sampled points (5 mm spacing)"), "{stdout}");
+    assert!(
+        stdout.contains("surface sampling: mesh sampled at 5 mm"),
+        "{stdout}"
+    );
+    let report =
+        std::fs::read_to_string(dir.join("def/mesh_scanforge/scanforge-report.txt")).unwrap();
+    assert!(
+        report.contains("Surface sampling: 5 mm spacing"),
+        "{report}"
+    );
+    // LAS holds far more than the 4 mesh vertices.
+    let out = scanforge(&["inspect", "def/mesh_scanforge/mesh.las", "-q"], &dir);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("point cloud"), "{stdout}");
+    assert!(!stdout.contains("· 4 vertices"), "{stdout}");
+    assert!(stdout.contains("units: meters"), "{stdout}");
+
+    // Bare number = millimeters; off = vertices only.
+    let out = scanforge(
+        &[
+            "mesh.ply",
+            "--to",
+            "recap",
+            "-u",
+            "m",
+            "--sample-spacing",
+            "50",
+            "-o",
+            "bare",
+        ],
+        &dir,
+    );
+    assert_eq!(out.status.code(), Some(0));
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        stdout.contains("sampled points (50 mm spacing)"),
+        "{stdout}"
+    );
+
+    let out = scanforge(
+        &[
+            "mesh.ply",
+            "--to",
+            "recap",
+            "-u",
+            "m",
+            "--sample-spacing=off",
+            "-o",
+            "off",
+        ],
+        &dir,
+    );
+    assert_eq!(out.status.code(), Some(0));
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(!stdout.contains("sampled points"), "{stdout}");
+    assert!(stdout.contains("surface sampling is off"), "{stdout}");
+
+    // Invalid spacing: formatted invalid-option error, exit 4.
+    let out = scanforge(&["mesh.ply", "-u", "m", "--sample-spacing", "banana"], &dir);
+    assert_eq!(out.status.code(), Some(4));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("--sample-spacing"), "{stderr}");
+    assert!(stderr.contains("Usage:"), "{stderr}");
 }

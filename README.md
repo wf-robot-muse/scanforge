@@ -3,7 +3,7 @@
 # ScanForge
 
 **Convert scan data — mesh & point cloud — between the formats of
-Metashape, Geomagic Wrap, Blender, and ZBrush and destination packages
+Metashape, Geomagic Wrap, Blender, ZBrush, and MeshLab and destination packages
 for AutoCAD, ReCap, and 3ds Max, and generate the six principal
 orthogonal views (front / back / left / right / top / bottom) as PNG
 renders + DXF linework.**
@@ -40,6 +40,21 @@ ScanForge does one job carefully:
   with one approved exception: LAZ (LASzip) decompression uses the
   `laz` crate (Apache-2.0), streamed point-by-point with bounded
   memory. FBX/DWG are excluded (proprietary SDKs).
+- **Surface sampling:** E57/LAS hold points only, so a mesh
+  converted to them is sampled on its faces at a target spacing
+  (5 mm default, deterministic), colored from texture where
+  UVs+texture exist, else vertex/face/material color. Set it with
+  `--sample-spacing <length|off>` (e.g. `--sample-spacing 50mm`;
+  a bare number means millimeters, `off` writes mesh vertices
+  only) or the Sample spacing field in More options. The report
+  states the spacing, point count, and estimated file sizes, and
+  warns plainly over 10 million points — count falls with the
+  square of spacing.
+- **Independent-reader validation:** CI reads generated outputs
+  back with independent libraries (ezdxf, pye57/libE57Format,
+  laspy/lazrs, pygltflib, trimesh) and asserts counts, bounds, and
+  colors. ScanForge's own round-trip tests are not treated as
+  proof a file opens elsewhere.
 - **Metadata on load:** every file shows a compact one-line inventory
   (geometry, dims, units, color, normals/shading, UV/texture,
   classification/fields, GPS/CRS, lighting present or absent); full
@@ -119,7 +134,7 @@ the window, run it with arguments for the command line.
   logo icon; it needs FUSE, or run it with
   `--appimage-extract-and-run`. It requires a glibc at least as new
   as the build machine's (Ubuntu 22.04-era or newer is fine).
-- **macOS:** `ScanForge_1.2.0_aarch64.dmg` (Apple Silicon) containing
+- **macOS:** `ScanForge_1.3.0_aarch64.dmg` (Apple Silicon) containing
   `ScanForge.app` — drag to Applications, double-click for the GUI.
   macOS GUI apps must be `.app` bundles, so there is no single-file
   executable; the CLI is the executable inside the bundle:
@@ -157,7 +172,8 @@ honors the same adaptive layout.
    shown in the file metadata and pre-filled, with output staying
    "Same". Otherwise the action button stays disabled until you
    declare them.
-4. Everything else lives under **More options**: mode, reduce, output
+4. Everything else lives under **More options**: mode, reduce, sample
+   spacing (mesh to E57/LAS, default 5mm), output
    folder, restart (desktop), and in Views mode the view chips,
    section-cut height, image size, and PNG / DXF / scale+dimensions
    toggles.
@@ -200,6 +216,7 @@ accepts `--name value` or `--name=value`.
 | `-f, --format <format>` | Output format. Conversion writes `dxf` (default and currently only choice); the switch exists so future formats don't break scripts. |
 | `-m, --mode <auto\|mesh\|point>` | Geometry kind. `auto` (default) detects from the file. Forcing the wrong mode is an error, not a silent conversion. |
 | `-r, --reduce <percent%\|count>` | Reduce detail: `-r 25%` keeps a quarter; `-r 500000` targets ~500k faces/points. |
+| `--sample-spacing <length\|off>` | Mesh-to-E57/LAS surface-sampling spacing (default `5mm`): `50mm`, `1cm`, `0.005m`, bare number = mm, `off` = mesh vertices only. |
 | `-u, --units <unit\|source:target>` | Declared units. Required unless the file declares units in its PLY header comments (then output stays the same and the CLI says so). See below. |
 | `--restart` | Discard any checkpoint and convert from scratch. |
 | `-q, --quiet` | Suppress progress bar and summaries. Errors still print. |
@@ -511,6 +528,8 @@ or by the dimension labels ScanForge draws:
 | `test-house-points-meters.ply` | Point cloud (200,533 points, binary), colored | meters | 12.0 × 8.0 × 5.8 |
 | `test-rotated-box-meters.ply` | Mesh, one color per face, rotated 30° about Z | meters | 10.0 × 6.0 × 4.0 |
 | `test-cube-10ft.ply` | Mesh cube | feet | 10 × 10 × 10 ft |
+| `meshlab-quality-mesh.ply` | MeshLab-style mesh, `quality` scalar fields | meters | 2.0 × 1.0 × 0.5 |
+| `meshlab-groups.obj` | MeshLab-style OBJ groups/materials/texture | meters | 2.0 × 1.0 × 1.0 |
 
 Each house view has a unique colored marker (front red door/panel,
 back blue windows, left green triangle, right yellow window/garage,

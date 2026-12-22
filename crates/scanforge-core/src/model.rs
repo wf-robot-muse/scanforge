@@ -19,6 +19,7 @@
 //! does not carry actual lights/cameras through conversion, and the
 //! report says so when they were present).
 
+use std::borrow::Cow;
 use std::io::{Cursor, Read, Seek};
 use std::path::Path;
 
@@ -259,6 +260,56 @@ impl Scene {
         }
         for v in &mut self.vertices {
             v.pos = [v.pos[0] * factor, v.pos[1] * factor, v.pos[2] * factor];
+        }
+    }
+
+    /// Scene in true meters for formats whose coordinates are
+    /// meters by specification (E57, glTF/GLB), plus a report note
+    /// when anything had to happen. When the declared units are a
+    /// known non-meter unit, a scaled clone is returned (declared
+    /// units become meters; stale `units: ...` declaration comments
+    /// are dropped so they cannot contradict the scaled geometry).
+    /// When units are unknown, the scene is returned unchanged
+    /// with a warning note — readers of those formats will assume
+    /// meters, and ScanForge does not guess. `format_label` names
+    /// the format in the note (`E57`, `GLB`).
+    pub fn meters_cow(&self, format_label: &str) -> (Cow<'_, Scene>, Option<String>) {
+        match self.declared_units {
+            Some(Unit::Meter) => (Cow::Borrowed(self), None),
+            Some(unit) => {
+                let factor = unit.meters();
+                let mut scaled = self.clone();
+                scaled.scale_in_place(factor);
+                scaled.declared_units = Some(Unit::Meter);
+                scaled.comments.retain(|comment| {
+                    crate::units::declared_units_from_comments(std::slice::from_ref(comment))
+                        .is_none()
+                });
+                let crs_note = if scaled.crs.is_some() {
+                    "; the CRS string was retained unchanged, so verify its linear \
+                     unit is meters before relying on absolute positions"
+                } else {
+                    ""
+                };
+                (
+                    Cow::Owned(scaled),
+                    Some(format!(
+                        "{format_label} coordinates scaled from {} to true meters \
+                         (x{}) because {format_label} stores meters by \
+                         specification{crs_note}",
+                        unit.name(),
+                        fmt_f64(factor)
+                    )),
+                )
+            }
+            None => (
+                Cow::Borrowed(self),
+                Some(format!(
+                    "warning: units were not declared, so {format_label} \
+                     coordinates were written unchanged; {format_label} readers \
+                     assume meters — declare the source units to scale correctly"
+                )),
+            ),
         }
     }
 

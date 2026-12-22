@@ -1,6 +1,6 @@
 ply
 format ascii 1.0
-comment PlyForge PCA test box, units: meters
+comment ScanForge PCA test box, units: meters
 comment True size 10.0 x 6.0 x 4.0, rotated 30 degrees about Z and offset
 comment Views should auto-align and report 10 x 6 x 4 (32.81 x 19.69 x 13.12 ft)
 element vertex 24

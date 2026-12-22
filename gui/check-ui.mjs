@@ -271,6 +271,75 @@ const wasm = read("crates/scanforge-wasm/src/lib.rs");
 check("wasm: inspect returns declared_units",
   wasm.includes('\\"declared_units\\":') && wasm.includes("info.declared_units"));
 
+
+// --- Item #7: views for all formats --------------------------------------
+for (const side of ["gui", "web"]) {
+  const html = read(`${side}/index.html`);
+  const js = read(`${side}/app.js`);
+  for (const id of ["appearance", "point-size", "section-thickness"]) {
+    check(`${side}: index.html has #${id}`, html.includes(`id="${id}"`));
+  }
+  for (const [value, label] of [
+    ["color", "Color / texture (as in file)"],
+    ["plain", "Plain shading"],
+    ["line", "Linework only"],
+    ["auto", "Auto (by density)"],
+    ["declared", "From file (declared)"],
+  ]) {
+    check(`${side}: option ${value} labeled "${label}"`,
+      html.includes(`<option value="${value}">${label}</option>`) ||
+      html.includes(`<option value="${value}" selected>${label}</option>`));
+  }
+  for (const topic of ["views-appearance", "views-point-size"]) {
+    check(`${side}: info button for ${topic}`,
+      html.includes(`data-help="${topic}"`));
+    check(`core: help topic ${topic} exists`,
+      read("crates/scanforge-core/src/help.rs").includes(`id: "${topic}"`));
+  }
+  for (const needle of [
+    "displayDescription(file)",
+    "units: not declared — choose below",
+    "views: ${render}",
+    'source === "declared"',
+  ]) {
+    check(`${side}: app.js wires ${needle}`, js.includes(needle));
+  }
+  check(`${side}: no PLY-only views wording`,
+    !html.includes("PLY files only") && !js.includes("PLY files only"));
+}
+check("gui: views request sends appearance/point_size/section_thickness",
+  read("gui/app.js").includes("appearance: els.appearance.value") &&
+  read("gui/app.js").includes("point_size: els.pointSize.value") &&
+  read("gui/app.js").includes("section_thickness: els.sectionThickness.value.trim()"));
+check("web: views_any destructured + called with new options",
+  read("web/app.js").includes("views_any") &&
+  !read("web/app.js").includes("views_ply") &&
+  read("web/app.js").includes("els.appearance.value") &&
+  read("web/app.js").includes("els.pointSize.value") &&
+  read("web/app.js").includes("els.sectionThickness.value.trim()"));
+check("wasm: views_any exported",
+  read("crates/scanforge-wasm/src/lib.rs").includes("pub fn views_any"));
+for (const side of ["gui", "web"]) {
+  const html = read(`${side}/index.html`);
+  const js = read(`${side}/app.js`);
+  check(`${side}: sample-spacing control defaults to 5mm`,
+    html.includes('id="sample-spacing"') && html.includes('value="5mm"') &&
+    html.includes('data-help="sample-spacing"'));
+  check(`${side}: sample spacing wired + hidden in Views mode`,
+    js.includes("els.sampleSpacing.value.trim()") &&
+    js.includes('els.sampleField.hidden = mode === "views"'));
+}
+check("core: help topic sample-spacing exists",
+  read("crates/scanforge-core/src/help.rs").includes('id: "sample-spacing"'));
+check("gui: convert request sends sample_spacing",
+  read("gui/app.js").includes("sample_spacing: els.sampleSpacing.value.trim()"));
+check("cli: sample-spacing switch documented",
+  read("crates/scanforge-cli/src/lib.rs").includes("--sample-spacing"));
+check("cli: views switches documented",
+  read("crates/scanforge-cli/src/lib.rs").includes("--appearance") &&
+  read("crates/scanforge-cli/src/lib.rs").includes("--point-size") &&
+  read("crates/scanforge-cli/src/lib.rs").includes("--section-thickness"));
+
 if (failures > 0) {
   console.error(`\n${failures} UI contract check(s) failed.`);
   process.exit(1);

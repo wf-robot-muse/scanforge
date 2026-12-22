@@ -50,6 +50,7 @@ pub mod las;
 pub mod model;
 pub mod obj;
 pub mod ply;
+pub mod sample;
 pub mod units;
 pub mod views;
 
@@ -60,8 +61,9 @@ pub use convert::{
 pub use error::{ErrorKind, PlyError, Result};
 pub use help::{help_text, help_topic, help_topics_json, HelpTopic, HELP_TOPICS};
 pub use hub::{
-    convert_hub_bytes, convert_hub_file, hub_report, package_formats, parse_formats, Destination,
-    HubBytesSummary, HubCounts, HubOptions, HubSummary, OutFormat,
+    convert_hub_bytes, convert_hub_file, hub_report, package_formats, package_formats_for,
+    parse_formats, Destination, HubBytesSummary, HubCounts, HubOptions, HubSummary, OutFormat,
+    SampleSpacing,
 };
 pub use inspect::{
     inspect_any_bytes, inspect_any_file, load_scene_bytes, load_scene_file, InputFormat, Metadata,
@@ -75,7 +77,7 @@ pub use model::{Material, Scene, SceneFace, SceneVertex, Texture};
 pub use units::{declared_units_from_comments, Unit, Units};
 pub use views::{
     bundle_zip, format_dimension, generate_views_bytes, generate_views_file, parse_view_formats,
-    ViewKind, ViewOutput, ViewsOptions, ViewsSummary,
+    Appearance, PointSize, ViewKind, ViewOutput, ViewsOptions, ViewsSummary,
 };
 
 /// ScanForge version, shared by every front-end.

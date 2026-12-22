@@ -1,6 +1,6 @@
 ply
 format ascii 1.0
-comment PlyForge example point cloud
+comment ScanForge example point cloud
 element vertex 200
 property float x
 property float y

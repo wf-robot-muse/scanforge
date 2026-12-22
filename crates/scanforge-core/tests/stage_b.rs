@@ -8,8 +8,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use scanforge_core::e57::{crc32c, read_e57, write_e57};
 use scanforge_core::glb::{read_glb, write_glb};
 use scanforge_core::hub::{
-    convert_hub_bytes, convert_hub_file, package_formats, parse_formats, Destination, HubOptions,
-    OutFormat,
+    convert_hub_bytes, convert_hub_file, package_formats, package_formats_for, parse_formats,
+    Destination, HubOptions, OutFormat, SampleSpacing,
 };
 use scanforge_core::inspect::{inspect_any_bytes, inspect_any_file};
 use scanforge_core::las::{read_las, write_las};
@@ -44,6 +44,7 @@ fn hub_options(destination: Option<Destination>, formats: Vec<OutFormat>) -> Hub
         destination,
         formats,
         convert: convert_options("m"),
+        sample_spacing: SampleSpacing::Default,
     }
 }
 
@@ -199,6 +200,15 @@ fn destination_and_format_parsing() {
     );
     assert_eq!(
         package_formats(Destination::Max3ds),
+        vec![OutFormat::Glb, OutFormat::Obj]
+    );
+    // Points to 3ds Max: OBJ dropped (mesh-only), LAS instead.
+    assert_eq!(
+        package_formats_for(Destination::Max3ds, false),
+        vec![OutFormat::Glb, OutFormat::Las]
+    );
+    assert_eq!(
+        package_formats_for(Destination::Max3ds, true),
         vec![OutFormat::Glb, OutFormat::Obj]
     );
     assert_eq!(
@@ -382,12 +392,33 @@ fn e57_round_trip_preserves_points_attributes_and_crs() {
     assert_eq!(&e57[0..8], b"ASTM-E57");
     assert_eq!(e57.len() % 1024, 0, "whole pages");
     for page in e57.chunks(1024) {
-        let stored = u32::from_le_bytes([page[1020], page[1021], page[1022], page[1023]]);
-        assert_eq!(stored, crc32c(&page[..1020]), "page CRC-32C");
+        // ASTM spec: page CRC-32C stored big-endian.
+        let stored = u32::from_be_bytes([page[1020], page[1021], page[1022], page[1023]]);
+        assert_eq!(stored, crc32c(&page[..1020]), "page CRC-32C big-endian");
     }
     let text = String::from_utf8_lossy(&e57);
     assert!(text.contains("<cartesianX"), "prototype in XML");
     assert!(text.contains("EPSG:32616"), "coordinateMetadata");
+    // Spec form: fileOffset/recordCount are attributes, not children.
+    assert!(
+        text.contains("<points type=\"CompressedVector\" fileOffset=\""),
+        "points attributes: {text}"
+    );
+    assert!(text.contains("recordCount=\"4\">"), "recordCount attribute");
+    assert!(!text.contains("<recordCount"), "no child recordCount");
+    assert!(!text.contains("<fileOffset"), "no child fileOffset");
+    assert!(
+        text.contains("<creationDateTime"),
+        "creationDateTime present"
+    );
+    // Root and scan GUIDs are distinct.
+    let guids: Vec<&str> = text
+        .split("<guid type=\"String\"><![CDATA[")
+        .skip(1)
+        .map(|rest| rest.split("]]></guid>").next().unwrap())
+        .collect();
+    assert_eq!(guids.len(), 2, "root + scan guid: {guids:?}");
+    assert_ne!(guids[0], guids[1], "root and scan GUIDs differ");
     let back = read_e57(&e57, "pts.e57").unwrap();
     assert_eq!(back.vertices.len(), 4);
     assert!(back.faces.is_empty());
@@ -765,13 +796,15 @@ fn reduce_and_units_scaling_apply_to_hub_outputs() {
         "{:?}",
         summary.summary.notes
     );
+    // E57 is scaled back to true meters (OBJ keeps feet), and the
+    // report note states the scale applied.
     assert!(
         summary
             .summary
             .notes
             .iter()
-            .any(|n| n.contains("conventionally store meters")),
-        "meters-convention warning: {:?}",
+            .any(|n| n.contains("E57 coordinates scaled from feet to true meters (x0.3048)")),
+        "E57 meters scaling note: {:?}",
         summary.summary.notes
     );
 }
@@ -974,11 +1007,26 @@ fn all_five_formats_from_ply_mesh() {
             summary.files
         );
     }
-    // Each produced file re-inspects cleanly.
-    for name in ["mesh.obj", "mesh.glb", "mesh.e57", "mesh.las"] {
+    // Each produced file re-inspects cleanly. Mesh formats keep
+    // the 4 mesh vertices; E57/LAS carry the surface-sampled
+    // points (5 mm default), not the vertices.
+    for name in ["mesh.obj", "mesh.glb"] {
         let metadata = inspect_any_file(&summary.folder.join(name)).unwrap();
         assert_eq!(metadata.vertex_count, 4, "{name}");
     }
+    assert!(summary.summary.sampled_points > 4);
+    for name in ["mesh.e57", "mesh.las"] {
+        let metadata = inspect_any_file(&summary.folder.join(name)).unwrap();
+        assert_eq!(
+            metadata.vertex_count as u64, summary.summary.sampled_points,
+            "{name}"
+        );
+    }
+    assert!(
+        summary.folder.join("mesh-sampled-attributes.csv").exists(),
+        "sampled attributes sidecar: {:?}",
+        summary.files
+    );
     let report = std::fs::read_to_string(&summary.report).unwrap();
     for label in ["DXF:", "OBJ:", "GLB:", "E57:", "LAS:"] {
         assert!(report.contains(label), "report missing {label}:\n{report}");
@@ -1004,4 +1052,749 @@ fn glb_input_autocad_package_carries_texture_sidecar() {
     assert!(text.contains("mesh_scanforge/texture.png"));
     assert!(text.contains("mesh_scanforge/mesh.dxf"));
     assert!(text.contains("mesh_scanforge/mesh.e57"));
+}
+
+// ---------------------------------------------------------------------------
+// v1.3.0 core format fixes
+// ---------------------------------------------------------------------------
+
+/// E57 logical stream (page payloads concatenated, CRCs stripped).
+fn e57_logical(e57: &[u8]) -> Vec<u8> {
+    let mut logical = Vec::new();
+    for page in e57.chunks(1024) {
+        logical.extend_from_slice(&page[..1020]);
+    }
+    logical
+}
+
+fn e57_physical_to_logical(physical: usize) -> usize {
+    (physical / 1024) * 1020 + (physical % 1024)
+}
+
+fn u64_le(bytes: &[u8], at: usize) -> u64 {
+    u64::from_le_bytes(bytes[at..at + 8].try_into().unwrap())
+}
+
+#[test]
+fn e57_spec_packet_forms_alignment_and_index_entries() {
+    // Enough points for several data packets.
+    let mut scene = Scene {
+        source_format: "PLY".to_string(),
+        declared_units: Some(Unit::Meter),
+        ..Scene::default()
+    };
+    for i in 0..5000 {
+        scene.vertices.push(SceneVertex {
+            pos: [i as f64 * 0.5, (i % 50) as f64, (i % 7) as f64],
+            color: Some([(i % 256) as u8, 128, 64, 255]),
+            classification: Some((i % 10) as i64),
+            intensity: Some(i as f64),
+            gps_time: Some(1000.0 + i as f64),
+            ..SceneVertex::default()
+        });
+    }
+    let (e57, _) = write_e57(&scene);
+    let logical = e57_logical(&e57);
+    // XML fileOffset attribute locates the binary section.
+    let text = String::from_utf8_lossy(&e57).into_owned();
+    let section_physical: usize = text
+        .split("fileOffset=\"")
+        .nth(1)
+        .unwrap()
+        .split('"')
+        .next()
+        .unwrap()
+        .parse()
+        .unwrap();
+    let section = e57_physical_to_logical(section_physical);
+    assert_eq!(logical[section], 1, "CompressedVector section id");
+    let index_physical = u64_le(&logical, section + 24) as usize;
+    let index = e57_physical_to_logical(index_physical);
+    // Spec index packet: type 0, 16-byte header.
+    assert_eq!(logical[index], 0, "index packet type 0");
+    let index_len = u16::from_le_bytes([logical[index + 2], logical[index + 3]]) as usize + 1;
+    let entry_count = u16::from_le_bytes([logical[index + 4], logical[index + 5]]) as usize;
+    assert_eq!(logical[index + 6], 0, "index level 0");
+    assert_eq!(index_len, 16 + entry_count * 16, "16-byte header + entries");
+    assert!(entry_count >= 2, "several data packets: {entry_count}");
+    let mut starts = Vec::new();
+    for i in 0..entry_count {
+        let at = index + 16 + i * 16;
+        let starting_record = u64_le(&logical, at);
+        let child_physical = u64_le(&logical, at + 8) as usize;
+        starts.push(starting_record);
+        // Data packet: type 1, length a multiple of 4 (padded).
+        let packet = e57_physical_to_logical(child_physical);
+        assert_eq!(logical[packet], 1, "data packet type 1");
+        let packet_len =
+            u16::from_le_bytes([logical[packet + 2], logical[packet + 3]]) as usize + 1;
+        assert_eq!(packet_len % 4, 0, "data packet padded to multiple of 4");
+    }
+    assert_eq!(starts[0], 0, "first entry starts at record 0");
+    assert!(
+        starts.windows(2).all(|w| w[1] > w[0]),
+        "starting records increase: {starts:?}"
+    );
+    assert!(
+        *starts.last().unwrap() < 5000,
+        "last packet starts before the end: {starts:?}"
+    );
+    // And it all reads back.
+    let back = read_e57(&e57, "many.e57").unwrap();
+    assert_eq!(back.vertices.len(), 5000);
+    assert_eq!(back.vertices[4999].pos[0], 2499.5);
+}
+
+/// Hand-built ScanForge v1.2-form E57: little-endian page CRCs,
+/// child-element fileOffset/recordCount, unpadded data packet,
+/// type-2 index packet with record-count entries, one shared GUID.
+/// The reader must keep accepting it.
+fn old_form_e57() -> Vec<u8> {
+    const PAYLOAD: usize = 1020;
+    let physical = |logical: usize| logical + 4 * (logical / PAYLOAD);
+    // 3 points, cartesian doubles + colorRed integer (1 byte/pt).
+    let xs = [10.0f64, 0.0, 0.0];
+    let ys = [0.0f64, 10.0, 0.0];
+    let zs = [0.0f64, 0.0, 10.0];
+    let mut packet = Vec::new();
+    packet.push(1u8);
+    packet.push(0u8);
+    let packet_len = 6 + 8 + 24 * 3 + 3; // 89, deliberately not a multiple of 4
+    packet.extend_from_slice(&((packet_len - 1) as u16).to_le_bytes());
+    packet.extend_from_slice(&4u16.to_le_bytes());
+    for len in [24u16, 24, 24, 3] {
+        packet.extend_from_slice(&len.to_le_bytes());
+    }
+    for values in [xs, ys, zs] {
+        for value in values {
+            packet.extend_from_slice(&value.to_le_bytes());
+        }
+    }
+    // colorRed bit-packed 8 bits each: 255, 0, 128.
+    packet.extend_from_slice(&[255, 0, 128]);
+    assert_eq!(packet.len(), packet_len);
+
+    let section_start = PAYLOAD;
+    let data_start = section_start + 32;
+    let index_start = data_start + packet.len();
+    let index_len = 8 + 16;
+    let section_len = 32 + packet.len() + index_len;
+    let xml_start = (index_start + index_len).div_ceil(PAYLOAD) * PAYLOAD;
+    let xml = format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
+         <e57Root type=\"Structure\" xmlns=\"http://www.astm.org/COMMIT/E57/2010-e57-v1.0\">\n\
+         <formatName type=\"String\"><![CDATA[ASTM E57 3D Imaging Data File]]></formatName>\n\
+         <guid type=\"String\"><![CDATA[{{old-guid}}]]></guid>\n\
+         <versionMajor type=\"Integer\">1</versionMajor>\n\
+         <versionMinor type=\"Integer\">0</versionMinor>\n\
+         <data3D type=\"Vector\" allowHeterogeneousChildren=\"1\">\n\
+         <vectorChild type=\"Structure\">\n\
+         <guid type=\"String\"><![CDATA[{{old-guid}}]]></guid>\n\
+         <name type=\"String\"><![CDATA[ScanForge]]></name>\n\
+         <description type=\"String\"><![CDATA[units: feet]]></description>\n\
+         <points type=\"CompressedVector\">\n\
+         <prototype type=\"Structure\">\n\
+         <cartesianX type=\"Float\" precision=\"double\"/>\n\
+         <cartesianY type=\"Float\" precision=\"double\"/>\n\
+         <cartesianZ type=\"Float\" precision=\"double\"/>\n\
+         <colorRed type=\"Integer\" minimum=\"0\" maximum=\"255\"/>\n\
+         </prototype>\n\
+         <codecs type=\"Vector\" allowHeterogeneousChildren=\"1\"/>\n\
+         <recordCount type=\"Integer\">3</recordCount>\n\
+         <fileOffset type=\"Integer\">{}</fileOffset>\n\
+         </points>\n\
+         </vectorChild>\n</data3D>\n</e57Root>\n",
+        physical(section_start)
+    );
+    let total_logical = xml_start + xml.len();
+    let padded = total_logical.div_ceil(PAYLOAD) * PAYLOAD;
+    let mut logical = vec![0u8; padded];
+    logical[0..8].copy_from_slice(b"ASTM-E57");
+    logical[8..12].copy_from_slice(&1u32.to_le_bytes());
+    let file_len = padded + 4 * (padded / PAYLOAD);
+    logical[16..24].copy_from_slice(&(file_len as u64).to_le_bytes());
+    logical[24..32].copy_from_slice(&(physical(xml_start) as u64).to_le_bytes());
+    logical[32..40].copy_from_slice(&(xml.len() as u64).to_le_bytes());
+    logical[40..48].copy_from_slice(&1024u64.to_le_bytes());
+    logical[section_start] = 1;
+    logical[section_start + 8..section_start + 16]
+        .copy_from_slice(&(section_len as u64).to_le_bytes());
+    logical[section_start + 16..section_start + 24]
+        .copy_from_slice(&(physical(data_start) as u64).to_le_bytes());
+    logical[section_start + 24..section_start + 32]
+        .copy_from_slice(&(physical(index_start) as u64).to_le_bytes());
+    logical[data_start..data_start + packet.len()].copy_from_slice(&packet);
+    // Old index packet: type 2, 8-byte header, (record count, offset).
+    logical[index_start] = 2;
+    logical[index_start + 2..index_start + 4]
+        .copy_from_slice(&((index_len - 1) as u16).to_le_bytes());
+    logical[index_start + 4..index_start + 6].copy_from_slice(&1u16.to_le_bytes());
+    logical[index_start + 6] = 0;
+    logical[index_start + 8..index_start + 16].copy_from_slice(&3u64.to_le_bytes());
+    logical[index_start + 16..index_start + 24]
+        .copy_from_slice(&(physical(data_start) as u64).to_le_bytes());
+    logical[xml_start..xml_start + xml.len()].copy_from_slice(xml.as_bytes());
+    // Old page CRCs: little-endian.
+    let mut out = Vec::new();
+    for page in logical.chunks(PAYLOAD) {
+        out.extend_from_slice(page);
+        out.extend_from_slice(&crc32c(page).to_le_bytes());
+    }
+    out
+}
+
+#[test]
+fn e57_reader_accepts_old_v12_form() {
+    let scene = read_e57(&old_form_e57(), "old.e57").unwrap();
+    assert_eq!(scene.vertices.len(), 3);
+    assert_eq!(scene.vertices[0].pos, [10.0, 0.0, 0.0]);
+    assert_eq!(scene.vertices[1].pos, [0.0, 10.0, 0.0]);
+    assert_eq!(scene.declared_units, Some(Unit::Foot), "description units");
+}
+
+fn feet_scene() -> Scene {
+    let mut scene = Scene {
+        source_format: "PLY".to_string(),
+        declared_units: Some(Unit::Foot),
+        comments: vec!["units: feet".to_string(), "cube".to_string()],
+        ..Scene::default()
+    };
+    for pos in [[0.0, 0.0, 0.0], [10.0, 0.0, 0.0], [10.0, 10.0, 10.0]] {
+        scene.vertices.push(SceneVertex {
+            pos,
+            color: Some([255, 0, 0, 255]),
+            ..SceneVertex::default()
+        });
+    }
+    scene.faces.push(SceneFace {
+        indices: vec![0, 1, 2],
+        ..SceneFace::default()
+    });
+    scene
+}
+
+#[test]
+fn e57_and_glb_scale_known_units_to_true_meters() {
+    let scene = feet_scene();
+    let (e57, notes) = write_e57(&scene);
+    assert!(
+        notes
+            .iter()
+            .any(|n| n.contains("E57 coordinates scaled from feet to true meters (x0.3048)")),
+        "{notes:?}"
+    );
+    let back = read_e57(&e57, "cube.e57").unwrap();
+    assert!(
+        approx(back.vertices[1].pos[0], 3.048, 1e-12),
+        "10 ft = 3.048 m"
+    );
+    assert!(approx(back.vertices[2].pos[2], 3.048, 1e-12));
+    assert_eq!(back.declared_units, Some(Unit::Meter));
+    let text = String::from_utf8_lossy(&e57);
+    assert!(text.contains("units: meters"), "{text}");
+    assert!(!text.contains("units: feet"), "stale units comment dropped");
+
+    let (glb, notes) = write_glb(&scene);
+    assert!(
+        notes
+            .iter()
+            .any(|n| n.contains("GLB coordinates scaled from feet to true meters (x0.3048)")),
+        "{notes:?}"
+    );
+    let back = read_glb(&glb, "cube.glb").unwrap();
+    assert!(
+        approx(back.vertices[1].pos[0], 3.048, 1e-6),
+        "10 ft = 3.048 m"
+    );
+    assert_eq!(back.declared_units, Some(Unit::Meter));
+
+    // Unknown units: unchanged coordinates plus a warning.
+    let mut unknown = feet_scene();
+    unknown.declared_units = None;
+    unknown.comments.clear();
+    let (e57, notes) = write_e57(&unknown);
+    assert!(
+        notes
+            .iter()
+            .any(|n| n.contains("warning: units were not declared")),
+        "{notes:?}"
+    );
+    let back = read_e57(&e57, "unknown.e57").unwrap();
+    assert_eq!(back.vertices[1].pos[0], 10.0, "unchanged when unknown");
+    let (_glb, notes) = write_glb(&unknown);
+    assert!(
+        notes
+            .iter()
+            .any(|n| n.contains("warning: units were not declared")),
+        "{notes:?}"
+    );
+}
+
+#[test]
+fn hub_report_states_meters_scaling_and_las_units() {
+    let mut options = hub_options(
+        None,
+        vec![
+            OutFormat::Obj,
+            OutFormat::Glb,
+            OutFormat::E57,
+            OutFormat::Las,
+        ],
+    );
+    options.convert.units = Units::parse("ft").unwrap();
+    // POINTS_PLY is meters; declare feet label-only so every output
+    // starts from feet coordinates.
+    let (zip, summary) =
+        convert_hub_bytes(POINTS_PLY.as_bytes(), "pts.ply", &options, &mut NullSink).unwrap();
+    let notes = summary.summary.notes.join("\n");
+    assert!(
+        notes.contains("E57 coordinates scaled from feet to true meters"),
+        "{notes}"
+    );
+    assert!(
+        notes.contains("GLB coordinates scaled from feet to true meters"),
+        "{notes}"
+    );
+    assert!(notes.contains("LAS coordinates are in feet"), "{notes}");
+    let text = String::from_utf8_lossy(&zip);
+    assert!(text.contains("# units: feet"), "OBJ keeps feet");
+    assert!(text.contains("E57 coordinates scaled"), "report in zip");
+}
+
+#[test]
+fn las_units_declared_via_geokey_round_trip_all_units() {
+    for unit in Unit::ALL {
+        let mut scene = points_scene();
+        scene.crs = None; // units declared even with no CRS
+        let (las, _notes) = write_las(&scene, Some(unit));
+        // GeoKeyDirectory VLR present.
+        assert!(
+            String::from_utf8_lossy(&las).contains("LASF_Projection"),
+            "{unit:?} GeoKey VLR"
+        );
+        let back = read_las(&las, "pts.las").unwrap();
+        assert_eq!(back.declared_units, Some(unit), "{unit:?} round trip");
+        let metadata = inspect_any_bytes(&las, "pts.las").unwrap();
+        assert_eq!(metadata.declared_units, Some(unit), "{unit:?} inspect");
+    }
+    // With an EPSG CRS, both CRS and units survive.
+    let scene = points_scene();
+    let (las, notes) = write_las(&scene, Some(Unit::Foot));
+    assert!(
+        notes
+            .iter()
+            .any(|n| n.contains("LAS coordinates are in feet")),
+        "{notes:?}"
+    );
+    let back = read_las(&las, "pts.las").unwrap();
+    assert_eq!(back.crs.as_deref(), Some("EPSG:32616"));
+    assert_eq!(back.declared_units, Some(Unit::Foot));
+    // WKT CRS + inches (user-defined unit size): both survive.
+    let mut scene = points_scene();
+    scene.crs = Some(
+        "PROJCRS[\"x\",BASEGEOGCRS[\"y\"],CONVERSION[\"z\"],CS[Cartesian,2],\
+         AXIS[\"x\",east],AXIS[\"y\",north],LENGTHUNIT[\"inch\",0.0254]]"
+            .to_string(),
+    );
+    let (las, _) = write_las(&scene, Some(Unit::Inch));
+    let back = read_las(&las, "pts.las").unwrap();
+    assert_eq!(back.declared_units, Some(Unit::Inch));
+    assert!(back.crs.as_deref().unwrap_or("").contains("PROJCRS"));
+    // Unknown units: no declaration, warning note.
+    let mut scene = points_scene();
+    scene.crs = None;
+    scene.declared_units = None;
+    let (las, notes) = write_las(&scene, None);
+    assert!(
+        notes.iter().any(|n| n.contains("no linear-units GeoKey")),
+        "{notes:?}"
+    );
+    let back = read_las(&las, "pts.las").unwrap();
+    assert_eq!(back.declared_units, None);
+}
+
+#[test]
+fn obj_synthesizes_mtl_materials_from_vertex_colors() {
+    // Two uniform-color faces, no materials: exact synthesized MTL.
+    let mut scene = Scene {
+        source_format: "PLY".to_string(),
+        declared_units: Some(Unit::Meter),
+        ..Scene::default()
+    };
+    let colors = [[255, 0, 0, 255], [0, 0, 255, 255]];
+    for (face, color) in colors.iter().enumerate() {
+        let base = scene.vertices.len() as u32;
+        for corner in 0..3 {
+            scene.vertices.push(SceneVertex {
+                pos: [face as f64 + corner as f64, corner as f64, 0.0],
+                color: Some(*color),
+                ..SceneVertex::default()
+            });
+        }
+        scene.faces.push(SceneFace {
+            indices: vec![base, base + 1, base + 2],
+            ..SceneFace::default()
+        });
+    }
+    let output = write_obj(&scene, "mesh");
+    assert_eq!(output.mtl_name.as_deref(), Some("mesh.mtl"));
+    let obj_text = String::from_utf8_lossy(&output.obj);
+    assert!(obj_text.contains("mtllib mesh.mtl"), "{obj_text}");
+    assert!(
+        obj_text.contains("usemtl scanforge_color_ff0000"),
+        "{obj_text}"
+    );
+    assert!(
+        obj_text.contains("usemtl scanforge_color_0000ff"),
+        "{obj_text}"
+    );
+    // Vertex colors stay in the v lines.
+    assert!(obj_text.contains("v 0 0 0 1 0 0"), "{obj_text}");
+    let mtl_text = String::from_utf8_lossy(output.mtl.as_ref().unwrap());
+    assert_eq!(mtl_text.matches("newmtl ").count(), 2, "{mtl_text}");
+    assert!(mtl_text.contains("Kd 1 0 0"), "{mtl_text}");
+    assert!(mtl_text.contains("Kd 0 0 1"), "{mtl_text}");
+    assert!(
+        output
+            .notes
+            .iter()
+            .any(|n| n.contains("synthesized 2 MTL materials") && n.contains("exact")),
+        "{:?}",
+        output.notes
+    );
+    let back = read_obj(&output.obj, "mesh.obj", output.mtl.as_deref()).unwrap();
+    assert_eq!(back.materials.len(), 2);
+    assert_eq!(
+        back.faces[0].material.as_deref(),
+        Some("scanforge_color_ff0000")
+    );
+
+    // Existing material/texture preserved, nothing synthesized.
+    let output = write_obj(&mesh_scene(), "mesh");
+    let mtl_text = String::from_utf8_lossy(output.mtl.as_ref().unwrap());
+    assert_eq!(mtl_text.matches("newmtl ").count(), 1, "{mtl_text}");
+    assert!(mtl_text.contains("newmtl wall"), "{mtl_text}");
+    assert!(mtl_text.contains("map_Kd texture.png"), "{mtl_text}");
+    assert!(output.notes.is_empty(), "{:?}", output.notes);
+
+    // Face color (no vertex color) also synthesizes.
+    let mut scene = feet_scene();
+    for vertex in &mut scene.vertices {
+        vertex.color = None;
+    }
+    scene.faces[0].color = Some([0, 128, 0, 255]);
+    let output = write_obj(&scene, "mesh");
+    let mtl_text = String::from_utf8_lossy(output.mtl.as_ref().unwrap());
+    assert!(mtl_text.contains("scanforge_color_008000"), "{mtl_text}");
+}
+
+#[test]
+fn obj_synthesized_materials_capped_with_quantization() {
+    // 300 distinct uniform face colors exceed the 256 cap.
+    let mut scene = Scene {
+        source_format: "PLY".to_string(),
+        declared_units: Some(Unit::Meter),
+        ..Scene::default()
+    };
+    for i in 0..300u32 {
+        let color = [
+            (i % 256) as u8,
+            (i / 256 * 200) as u8,
+            ((i * 37) % 256) as u8,
+            255,
+        ];
+        let base = scene.vertices.len() as u32;
+        for corner in 0..3 {
+            scene.vertices.push(SceneVertex {
+                pos: [i as f64, corner as f64, 0.0],
+                color: Some(color),
+                ..SceneVertex::default()
+            });
+        }
+        scene.faces.push(SceneFace {
+            indices: vec![base, base + 1, base + 2],
+            ..SceneFace::default()
+        });
+    }
+    let output = write_obj(&scene, "mesh");
+    let mtl_text = String::from_utf8_lossy(output.mtl.as_ref().unwrap());
+    let count = mtl_text.matches("newmtl ").count();
+    assert!(count <= 256, "material cap: {count}");
+    assert!(
+        output
+            .notes
+            .iter()
+            .any(|n| n.contains("quantized") && n.contains("bits per channel")),
+        "{:?}",
+        output.notes
+    );
+    let back = read_obj(&output.obj, "mesh.obj", output.mtl.as_deref()).unwrap();
+    assert_eq!(back.faces.len(), 300);
+    assert!(back.faces.iter().all(|f| f.material.is_some()));
+}
+
+#[test]
+fn points_to_3dsmax_package_is_glb_plus_las() {
+    let (zip, summary) = convert_hub_bytes(
+        POINTS_PLY.as_bytes(),
+        "pts.ply",
+        &hub_options(Some(Destination::Max3ds), vec![]),
+        &mut NullSink,
+    )
+    .unwrap();
+    assert_eq!(summary.formats, vec![OutFormat::Glb, OutFormat::Las]);
+    assert!(
+        summary.files.iter().any(|f| f == "pts.glb"),
+        "{:?}",
+        summary.files
+    );
+    assert!(
+        summary.files.iter().any(|f| f == "pts.las"),
+        "{:?}",
+        summary.files
+    );
+    assert!(
+        !summary.files.iter().any(|f| f.ends_with(".obj")),
+        "{:?}",
+        summary.files
+    );
+    assert!(
+        summary
+            .summary
+            .notes
+            .iter()
+            .any(|n| n.contains("OBJ is mesh-only") && n.contains("LAS included")),
+        "{:?}",
+        summary.summary.notes
+    );
+    let text = String::from_utf8_lossy(&zip);
+    assert!(text.contains("GLB + LAS"), "report package line");
+    assert!(text.contains("pts_scanforge/pts.las"), "zip entries");
+
+    // Explicit OBJ for points is honored but warned about.
+    let (_zip, summary) = convert_hub_bytes(
+        POINTS_PLY.as_bytes(),
+        "pts.ply",
+        &hub_options(None, vec![OutFormat::Obj]),
+        &mut NullSink,
+    )
+    .unwrap();
+    assert!(summary.files.iter().any(|f| f == "pts.obj"));
+    assert!(
+        summary
+            .summary
+            .notes
+            .iter()
+            .any(|n| n.contains("OBJ was requested for a point cloud")),
+        "{:?}",
+        summary.summary.notes
+    );
+}
+
+// --- Item #8: surface-sampling integration (hub) -------------------------
+
+#[test]
+fn sample_spacing_parsing() {
+    assert_eq!(SampleSpacing::parse("").unwrap(), SampleSpacing::Default);
+    assert_eq!(
+        SampleSpacing::parse("default").unwrap().spacing_m(),
+        Some(0.005)
+    );
+    assert_eq!(SampleSpacing::parse("off").unwrap(), SampleSpacing::Off);
+    assert_eq!(
+        SampleSpacing::parse("5mm").unwrap().spacing_m(),
+        Some(0.005)
+    );
+    assert_eq!(SampleSpacing::parse("50").unwrap().spacing_m(), Some(0.05));
+    assert_eq!(SampleSpacing::parse("1cm").unwrap().spacing_m(), Some(0.01));
+    assert_eq!(
+        SampleSpacing::parse("0.005m").unwrap().spacing_m(),
+        Some(0.005)
+    );
+    let inch = SampleSpacing::parse("0.25in").unwrap().spacing_m().unwrap();
+    assert!(approx(inch, 0.00635, 1e-12), "{inch}");
+    let foot = SampleSpacing::parse("0.1ft").unwrap().spacing_m().unwrap();
+    assert!(approx(foot, 0.03048, 1e-12), "{foot}");
+    // Bare 0.005 means 0.005 mm: below the floor, error explains.
+    let err = SampleSpacing::parse("0.005").unwrap_err();
+    assert!(err.message.contains("bare number means"), "{}", err.message);
+    assert!(SampleSpacing::parse("banana").is_err());
+    assert!(SampleSpacing::parse("-5mm").is_err());
+}
+
+#[test]
+fn mesh_to_point_formats_surface_samples_by_default() {
+    // Explicit 50 mm on the 2x3 m quad: ~2,800 points, far above
+    // the 4 mesh vertices, in both E57 and LAS, with report lines.
+    let mut options = hub_options(Some(Destination::ReCap), vec![]);
+    options.sample_spacing = SampleSpacing::parse("50mm").unwrap();
+    let dir = temp_dir("sample-recap");
+    std::fs::write(dir.join("mesh.ply"), EVERYTHING_MESH_PLY).unwrap();
+    let summary = convert_hub_file(&dir.join("mesh.ply"), None, &options, &mut NullSink).unwrap();
+    assert!(
+        summary.summary.sampled_points > 1_000,
+        "sampled {}",
+        summary.summary.sampled_points
+    );
+    assert_eq!(summary.summary.points_out, summary.summary.sampled_points);
+    assert_eq!(summary.summary.sample_spacing_m, Some(0.05));
+    assert!(
+        summary.summary.notes.iter().any(|n| n
+            .contains("surface sampling: mesh sampled at 50 mm spacing")
+            && n.contains("estimated point-format size")),
+        "{:?}",
+        summary.summary.notes
+    );
+    let las = read_las(
+        &std::fs::read(summary.folder.join("mesh.las")).unwrap(),
+        "mesh.las",
+    )
+    .unwrap();
+    assert_eq!(las.vertices.len() as u64, summary.summary.sampled_points);
+    // Sampled points carry color (vertex/face interpolation).
+    assert!(las.has_vertex_color());
+    let e57 = read_e57(
+        &std::fs::read(summary.folder.join("mesh.e57")).unwrap(),
+        "mesh.e57",
+    )
+    .unwrap();
+    assert_eq!(e57.vertices.len() as u64, summary.summary.sampled_points);
+    let report = std::fs::read_to_string(&summary.report).unwrap();
+    assert!(
+        report.contains("Surface sampling: 50 mm spacing"),
+        "{report}"
+    );
+    assert!(report.contains("surface-sampled at 50 mm"), "{report}");
+
+    // Default spacing (5 mm) on a 0.1 m plane: hundreds of points.
+    const TINY: &str = "ply\nformat ascii 1.0\ncomment units: meters\n\
+        element vertex 4\nproperty float x\nproperty float y\nproperty float z\n\
+        property uchar red\nproperty uchar green\nproperty uchar blue\n\
+        element face 2\nproperty list uchar int vertex_indices\nend_header\n\
+        0 0 0 255 0 0\n0.1 0 0 0 255 0\n0.1 0.1 0 0 0 255\n0 0.1 0 255 255 0\n\
+        3 0 1 2\n3 0 2 3\n";
+    let (_zip, summary) = convert_hub_bytes(
+        TINY.as_bytes(),
+        "tiny.ply",
+        &hub_options(Some(Destination::ReCap), vec![]),
+        &mut NullSink,
+    )
+    .unwrap();
+    assert_eq!(summary.summary.sample_spacing_m, Some(0.005));
+    assert!(
+        summary.summary.sampled_points > 100,
+        "default 5mm sampled {}",
+        summary.summary.sampled_points
+    );
+
+    // Off: vertices only, stated plainly.
+    let mut options = hub_options(Some(Destination::ReCap), vec![]);
+    options.sample_spacing = SampleSpacing::Off;
+    let (_zip, summary) = convert_hub_bytes(
+        EVERYTHING_MESH_PLY.as_bytes(),
+        "mesh.ply",
+        &options,
+        &mut NullSink,
+    )
+    .unwrap();
+    assert_eq!(summary.summary.sampled_points, 0);
+    assert_eq!(summary.summary.points_out, 4);
+    assert!(
+        summary
+            .summary
+            .notes
+            .iter()
+            .any(|n| n.contains("surface sampling is off")),
+        "{:?}",
+        summary.summary.notes
+    );
+
+    // Point-cloud input is never resampled.
+    let (_zip, summary) = convert_hub_bytes(
+        POINTS_PLY.as_bytes(),
+        "pts.ply",
+        &hub_options(Some(Destination::ReCap), vec![]),
+        &mut NullSink,
+    )
+    .unwrap();
+    assert_eq!(summary.summary.sampled_points, 0);
+    assert_eq!(summary.summary.points_out, 4);
+}
+
+#[test]
+fn sampling_spacing_is_physical_and_reduce_applies_after() {
+    // 1x1 ft plane, label-only feet, 50 mm spacing: physical area
+    // 0.0929 m2 -> ~43 points (not the ~462 a feet-as-meters bug
+    // would give). LAS bounds stay in feet; E57 bounds are meters.
+    const FEET_PLANE: &str = "ply\nformat ascii 1.0\ncomment units: feet\n\
+        element vertex 4\nproperty float x\nproperty float y\nproperty float z\n\
+        element face 2\nproperty list uchar int vertex_indices\nend_header\n\
+        0 0 0\n1 0 0\n1 1 0\n0 1 0\n3 0 1 2\n3 0 2 3\n";
+    let mut options = hub_options(Some(Destination::ReCap), vec![]);
+    options.convert.units = Units::parse("ft").unwrap();
+    options.sample_spacing = SampleSpacing::parse("50mm").unwrap();
+    let dir = temp_dir("sample-feet");
+    std::fs::write(dir.join("plane.ply"), FEET_PLANE).unwrap();
+    let summary = convert_hub_file(&dir.join("plane.ply"), None, &options, &mut NullSink).unwrap();
+    assert!(
+        (20..=80).contains(&summary.summary.sampled_points),
+        "feet-plane sampled {}",
+        summary.summary.sampled_points
+    );
+    let las = read_las(
+        &std::fs::read(summary.folder.join("plane.las")).unwrap(),
+        "plane.las",
+    )
+    .unwrap();
+    let las_dims = las.dims().unwrap();
+    // Sampled points sit inside the faces, inset from the edges.
+    assert!(approx(las_dims[0], 1.0, 0.2), "LAS feet dims {las_dims:?}");
+    assert_eq!(las.declared_units, Some(Unit::Foot));
+    let e57 = read_e57(
+        &std::fs::read(summary.folder.join("plane.e57")).unwrap(),
+        "plane.e57",
+    )
+    .unwrap();
+    let e57_dims = e57.dims().unwrap();
+    assert!(
+        approx(e57_dims[0], 0.3048, 0.06),
+        "E57 meter dims {e57_dims:?}"
+    );
+
+    // --reduce count above the face count but below the sampled
+    // count: applies after sampling, no too-large error.
+    let mut options = hub_options(Some(Destination::ReCap), vec![]);
+    options.sample_spacing = SampleSpacing::parse("50mm").unwrap();
+    options.convert.reduce = Some(Reduce::Count(500));
+    let (_zip, summary) = convert_hub_bytes(
+        EVERYTHING_MESH_PLY.as_bytes(),
+        "mesh.ply",
+        &options,
+        &mut NullSink,
+    )
+    .unwrap();
+    assert_eq!(summary.summary.sampled_points, 500);
+    assert_eq!(summary.summary.points_out, 500);
+    assert!(
+        summary
+            .summary
+            .notes
+            .iter()
+            .any(|n| n.contains("reduced sampled point cloud")),
+        "{:?}",
+        summary.summary.notes
+    );
+
+    // Absurd spacing refuses at the cap with the remedy named.
+    let mut options = hub_options(Some(Destination::ReCap), vec![]);
+    options.sample_spacing = SampleSpacing::parse("0.1mm").unwrap();
+    let err = convert_hub_bytes(
+        EVERYTHING_MESH_PLY.as_bytes(),
+        "mesh.ply",
+        &options,
+        &mut NullSink,
+    )
+    .unwrap_err();
+    assert!(err.message.contains("point cap"), "{}", err.message);
+    assert!(err.message.contains("--sample-spacing"), "{}", err.message);
 }

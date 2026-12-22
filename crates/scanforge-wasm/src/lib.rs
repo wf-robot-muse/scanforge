@@ -1,7 +1,7 @@
 //! WebAssembly bindings for the ScanForge web version.
 //!
-//! The browser reads the user's file locally (PLY, OBJ, E57, LAS, or
-//! GLB) and hands the bytes to [`convert_hub`]; a job-folder ZIP for
+//! The browser reads the user's file locally (PLY, OBJ, E57, LAS,
+//! LAZ, or GLB) and hands the bytes to [`convert_hub`]; a job-folder ZIP for
 //! the chosen destination package (AutoCAD / ReCap / 3ds Max) or
 //! explicit format list comes back for download. Nothing is uploaded
 //! anywhere — conversion happens entirely in the tab, using the same
@@ -12,8 +12,8 @@
 
 use scanforge_core::{
     convert_hub_bytes, help_topics_json, inspect_any_bytes, parse_formats, views_job_bytes,
-    ConvertOptions, Destination, HubBytesSummary, HubOptions, Metadata, Mode, Progress,
-    ProgressSink, Reduce, Unit, Units, VERSION,
+    Appearance, ConvertOptions, Destination, HubBytesSummary, HubOptions, Metadata, Mode,
+    PointSize, Progress, ProgressSink, Reduce, SampleSpacing, Unit, Units, VERSION,
 };
 use wasm_bindgen::prelude::*;
 
@@ -177,6 +177,7 @@ fn parse_hub_options(
     reduce_value: &str,
     destination: &str,
     formats_csv: &str,
+    sample_spacing: &str,
 ) -> Result<HubOptions, JsValue> {
     let err = |e: scanforge_core::PlyError| JsValue::from_str(&e.message);
     let units = resolve_units(bytes, label, units_source, units_target)?;
@@ -214,6 +215,7 @@ fn parse_hub_options(
             reduce,
             restart: false,
         },
+        sample_spacing: SampleSpacing::parse(sample_spacing).map_err(err)?,
     })
 }
 
@@ -354,6 +356,7 @@ fn hub_summary_json(summary: &HubBytesSummary) -> String {
          \"destination_label\":{},\"formats\":{},\"format_labels\":{},\
          \"metadata_description\":{},\"metadata\":{},\"vertices_in\":{},\
          \"faces_in\":{},\"vertices_out\":{},\"points_out\":{},\
+         \"sampled_points\":{},\"sample_spacing_mm\":{},\
          \"faces_out\":{},\"entities_out\":{},\"output_bytes\":{},\
          \"converted\":{},\"not_convertible\":{},\"notes\":{}}}",
         json_string(&summary.folder),
@@ -381,6 +384,8 @@ fn hub_summary_json(summary: &HubBytesSummary) -> String {
         counts.faces_in,
         counts.vertices_out,
         counts.points_out,
+        counts.sampled_points,
+        counts.sample_spacing_m.map(|m| m * 1000.0).unwrap_or(0.0),
         counts.faces_out,
         counts.entities_out,
         counts.output_bytes,
@@ -426,6 +431,13 @@ fn hub_summary_text(label: &str, options: &HubOptions, summary: &HubBytesSummary
             scanforge_core::thousands(counts.vertices_out),
             scanforge_core::thousands(counts.faces_out)
         );
+        if counts.sampled_points > 0 {
+            text += &format!(
+                ", {} sampled points ({} mm spacing)",
+                scanforge_core::thousands(counts.sampled_points),
+                counts.sample_spacing_m.unwrap_or(0.0) * 1000.0
+            );
+        }
     } else {
         text += &format!(
             ", {} points out",
@@ -467,6 +479,9 @@ fn hub_summary_text(label: &str, options: &HubOptions, summary: &HubBytesSummary
 /// * `destination` — ``, `autocad`, `recap`, or `3dsmax`.
 /// * `formats_csv` — `` or `dxf,obj,glb,e57,las` (subset).
 ///   Destination + formats together error; neither = AutoCAD package.
+/// * `sample_spacing` — mesh -> E57/LAS surface-sampling spacing:
+///   `` (5 mm default), `5mm`, `50mm`, `1cm`, bare number = mm, or
+///   `off` for mesh vertices only.
 /// * `progress` — optional JS callback `(stage, done, total, bytes)`.
 ///
 /// Throws the descriptive error message as a string on failure.
@@ -482,6 +497,7 @@ pub fn convert_hub(
     reduce_value: &str,
     destination: &str,
     formats_csv: &str,
+    sample_spacing: &str,
     progress: Option<js_sys::Function>,
 ) -> Result<ConvertResult, JsValue> {
     let options = parse_hub_options(
@@ -494,6 +510,7 @@ pub fn convert_hub(
         reduce_value,
         destination,
         formats_csv,
+        sample_spacing,
     )?;
     let mut sink = JsSink { callback: progress };
     let (zip, summary) = convert_hub_bytes(bytes, label, &options, &mut sink)
@@ -539,7 +556,9 @@ pub fn convert_ply(
             &scanforge_core::units::missing_units_error().message,
         ));
     }
-    convert_hub(bytes, label, units, "", mode, "", reduce, "", "", progress)
+    convert_hub(
+        bytes, label, units, "", mode, "", reduce, "", "", "", progress,
+    )
 }
 
 /// The shared help topics as JSON — the one help content source
@@ -605,21 +624,29 @@ impl ViewsResult {
     }
 }
 
-/// Generate the six orthogonal views from PLY bytes.
+/// Generate the six orthogonal views from input bytes in any hub
+/// format (PLY, OBJ, E57, LAS, LAZ, GLB). OBJ MTL/texture sidecars
+/// are unavailable from bytes alone and are noted in the summary.
 ///
-/// * `units` — `m` (label only) or `m:ft` (scale), required.
+/// * `units` — `m` (label only) or `m:ft` (scale) for explicit
+///   units; `` (empty) uses units declared in the file (E57/GLB
+///   meters by spec), `:ft` uses declared units scaled to feet.
 /// * `views` — `` (all six) or a comma list (`front,top`).
 /// * `format` — `png`, `dxf`, or `png,dxf`.
 /// * `section` — `` (none) or cut height in target units (`4`).
 /// * `size` — PNG long edge in pixels.
 /// * `dimensions` — annotate scale bar + overall dimensions.
 /// * `reduce` — `` (none), `25%`, or `500000`.
+/// * `appearance` — `color` (default), `plain`, or `line`.
+/// * `point_size` — `auto` (default), `small`, `medium`, `large`.
+/// * `section_thickness` — `` (default thin slab) or total slab
+///   thickness in target units.
 /// * `progress` — optional JS callback `(stage, done, total, bytes)`.
 ///
 /// Throws the descriptive error message as a string on failure.
 #[wasm_bindgen]
 #[allow(clippy::too_many_arguments)]
-pub fn views_ply(
+pub fn views_any(
     bytes: &[u8],
     label: &str,
     base_name: &str,
@@ -630,22 +657,29 @@ pub fn views_ply(
     size: u32,
     dimensions: bool,
     reduce: &str,
+    appearance: &str,
+    point_size: &str,
+    section_thickness: &str,
     progress: Option<js_sys::Function>,
 ) -> Result<ViewsResult, JsValue> {
     use scanforge_core::{parse_view_formats, ViewKind, ViewsOptions};
-    if units.trim().is_empty() {
-        return Err(JsValue::from_str(
-            &scanforge_core::units::missing_units_error().message,
-        ));
-    }
-    let units = Units::parse(units).map_err(|e| JsValue::from_str(&e.message))?;
-    let view_list = if views.trim().is_empty() {
+    let mut options = if units.trim().is_empty() {
+        ViewsOptions::declared(None)
+    } else if let Some(target) = units.trim().strip_prefix(':') {
+        let target = Unit::parse(target).map_err(|e| JsValue::from_str(&e.message))?;
+        ViewsOptions::declared(Some(target))
+    } else {
+        ViewsOptions::new(Units::parse(units).map_err(|e| JsValue::from_str(&e.message))?)
+    };
+    options.views = if views.trim().is_empty() {
         ViewKind::SIX.to_vec()
     } else {
         ViewKind::parse_list(views).map_err(|e| JsValue::from_str(&e.message))?
     };
     let (png, dxf) = parse_view_formats(format).map_err(|e| JsValue::from_str(&e.message))?;
-    let section = if section.trim().is_empty() {
+    options.png = png;
+    options.dxf = dxf;
+    options.section = if section.trim().is_empty() {
         None
     } else {
         Some(section.trim().parse::<f64>().map_err(|_| {
@@ -655,22 +689,34 @@ pub fn views_ply(
             ))
         })?)
     };
-    let reduce = if reduce.trim().is_empty() {
+    options.section_thickness = if section_thickness.trim().is_empty() {
+        None
+    } else {
+        Some(section_thickness.trim().parse::<f64>().map_err(|_| {
+            JsValue::from_str(&format!(
+                "Cannot read section thickness \"{section_thickness}\". Give the \
+                 total slab thickness in target units, e.g. 0.3."
+            ))
+        })?)
+    };
+    options.size = size;
+    options.dimensions = dimensions;
+    options.reduce = if reduce.trim().is_empty() {
         None
     } else {
         Some(Reduce::parse(reduce).map_err(|e| JsValue::from_str(&e.message))?)
     };
-    let options = ViewsOptions {
-        units,
-        views: view_list,
-        png,
-        dxf,
-        section,
-        size,
-        dimensions,
-        reduce,
-        previews: true,
+    options.appearance = if appearance.trim().is_empty() {
+        Appearance::Color
+    } else {
+        Appearance::parse(appearance).map_err(|e| JsValue::from_str(&e.message))?
     };
+    options.point_size = if point_size.trim().is_empty() {
+        PointSize::Auto
+    } else {
+        PointSize::parse(point_size).map_err(|e| JsValue::from_str(&e.message))?
+    };
+    options.previews = true;
     let mut sink = JsSink { callback: progress };
     let (zip, summary) = views_job_bytes(bytes, label, base_name, &options, &mut sink)
         .map_err(|e| JsValue::from_str(&e.message))?;
@@ -682,8 +728,8 @@ pub fn views_ply(
         "Views for {} ({}): overall dimensions {} (auto-aligned to principal axes). \
          {} files in the ZIP, {} bytes total.",
         label,
-        units.describe(),
-        summary.dimensions_line(units),
+        summary.units_used.describe(),
+        summary.dimensions_line(summary.units_used),
         file_count,
         scanforge_core::thousands(summary.output_bytes)
     );
@@ -705,6 +751,29 @@ pub fn views_ply(
         preview_names,
         previews: summary.previews.into_iter().map(|(_, png)| png).collect(),
     })
+}
+
+/// Legacy alias: views from PLY bytes with default appearance/point
+/// size. New code uses [`views_any`] (every hub format).
+#[wasm_bindgen]
+#[allow(clippy::too_many_arguments)]
+pub fn views_ply(
+    bytes: &[u8],
+    label: &str,
+    base_name: &str,
+    units: &str,
+    views: &str,
+    format: &str,
+    section: &str,
+    size: u32,
+    dimensions: bool,
+    reduce: &str,
+    progress: Option<js_sys::Function>,
+) -> Result<ViewsResult, JsValue> {
+    views_any(
+        bytes, label, base_name, units, views, format, section, size, dimensions, reduce, "color",
+        "auto", "", progress,
+    )
 }
 
 #[cfg(test)]

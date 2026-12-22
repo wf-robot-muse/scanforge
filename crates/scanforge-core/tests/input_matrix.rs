@@ -14,7 +14,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use scanforge_core::e57::write_e57;
 use scanforge_core::glb::write_glb;
-use scanforge_core::hub::{convert_hub_bytes, Destination, HubOptions, OutFormat};
+use scanforge_core::hub::{convert_hub_bytes, Destination, HubOptions, OutFormat, SampleSpacing};
 use scanforge_core::inspect::{inspect_any_bytes, inspect_any_file};
 use scanforge_core::las::{for_each_las_record, read_las, write_las};
 use scanforge_core::model::{Material, Scene, SceneFace, SceneVertex, Texture};
@@ -44,6 +44,10 @@ fn hub(destination: Option<Destination>, formats: Vec<OutFormat>) -> HubOptions 
             reduce: None,
             restart: false,
         },
+        // Test spacing: the matrix mesh is house-sized, so the
+        // 5 mm default would sample ~5M points per conversion.
+        // Sampling itself is covered in stage_b/sampling tests.
+        sample_spacing: SampleSpacing::parse("250mm").unwrap(),
     }
 }
 
@@ -135,6 +139,9 @@ property int classification\nproperty float intensity\nproperty double gps_time\
 /// Compress LAS bytes (format 6/7, as write_las produces) into a
 /// LAZ file: LASzip VLR inserted, format bit 7 set, records
 /// LASzip-compressed. Test-only use of the laz crate compressor.
+/// The standalone compression leaves the chunk-table offset
+/// relative to point-data start; laz_round_trip_is_exact_vs_las
+/// also patches it to the file-absolute form laspy writes.
 fn las_to_laz(las: &[u8]) -> Vec<u8> {
     let header_size = u16::from_le_bytes([las[94], las[95]]) as usize;
     let offset = u32::from_le_bytes([las[96], las[97], las[98], las[99]]) as usize;
@@ -247,7 +254,16 @@ fn every_input_every_destination_package() {
                 );
             }
             if destination == Destination::Max3ds {
-                assert!(files.iter().any(|f| f.ends_with(".obj")), "{label} max obj");
+                if is_mesh {
+                    assert!(files.iter().any(|f| f.ends_with(".obj")), "{label} max obj");
+                } else {
+                    // Points: OBJ dropped (mesh-only), LAS instead.
+                    assert!(files.iter().any(|f| f.ends_with(".las")), "{label} max las");
+                    assert!(
+                        !files.iter().any(|f| f.ends_with(".obj")),
+                        "{label} max points must not include obj: {files:?}"
+                    );
+                }
             }
         }
 
@@ -301,7 +317,23 @@ fn laz_round_trip_is_exact_vs_las() {
         assert_eq!(a.intensity, b.intensity);
         assert_eq!(a.gps_time, b.gps_time);
     }
+    // Absolute chunk-table offset (the laspy/lazrs form, measured
+    // from file start) reads identically to the relative form
+    // las_to_laz produces (measured from point-data start).
+    let point_offset = u32::from_le_bytes(laz[96..100].try_into().unwrap()) as usize;
+    let mut absolute = laz.clone();
+    let stored = u64::from_le_bytes(absolute[point_offset..point_offset + 8].try_into().unwrap());
+    absolute[point_offset..point_offset + 8]
+        .copy_from_slice(&(stored + point_offset as u64).to_le_bytes());
+    let from_absolute = read_las(&absolute, "cloud.laz").unwrap();
+    assert_eq!(from_absolute.vertices.len(), from_las.vertices.len());
+    for (a, b) in from_las.vertices.iter().zip(from_absolute.vertices.iter()) {
+        assert_eq!(a.pos, b.pos);
+        assert_eq!(a.color, b.color);
+    }
     assert_eq!(from_laz.crs, from_las.crs);
+    assert_eq!(from_laz.declared_units, from_las.declared_units);
+    assert_eq!(from_laz.declared_units, Some(Unit::Meter));
     // LASzip VLR under a .las name is detected too.
     let renamed = read_las(&laz, "cloud.las").unwrap();
     assert_eq!(renamed.vertices.len(), 5);

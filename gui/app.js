@@ -33,6 +33,8 @@ const els = {
   moreBody: document.getElementById("more-body"),
   mode: document.getElementById("mode"),
   modeField: document.getElementById("mode-field"),
+  sampleField: document.getElementById("sample-field"),
+  sampleSpacing: document.getElementById("sample-spacing"),
   reduceKind: document.getElementById("reduce-kind"),
   reduceValue: document.getElementById("reduce-value"),
   outputDir: document.getElementById("output-dir"),
@@ -42,7 +44,10 @@ const els = {
   viewsOptions: document.getElementById("views-options"),
   viewChips: document.getElementById("view-chips"),
   sectionHeight: document.getElementById("section-height"),
+  sectionThickness: document.getElementById("section-thickness"),
   imageSize: document.getElementById("image-size"),
+  appearance: document.getElementById("appearance"),
+  pointSize: document.getElementById("point-size"),
   fmtPng: document.getElementById("fmt-png"),
   fmtDxf: document.getElementById("fmt-dxf"),
   optDimensions: document.getElementById("opt-dimensions"),
@@ -163,10 +168,13 @@ function refreshConvertEnabled() {
     appMode !== "views" ||
     ((selectedViews().length > 0 || els.sectionHeight.value.trim() !== "") &&
       (els.fmtPng.checked || els.fmtDxf.checked));
+  const unitsReady =
+    els.unitsSource.value !== "" &&
+    !(appMode === "convert" && els.unitsSource.value === "declared");
   const ready =
     !converting &&
     files.some((f) => f.ok) &&
-    els.unitsSource.value !== "" &&
+    unitsReady &&
     destinationReady() &&
     viewsReady;
   els.convert.disabled = !ready;
@@ -175,7 +183,7 @@ function refreshConvertEnabled() {
     ? appMode === "views"
       ? "Generating views…"
       : "Converting…"
-    : els.unitsSource.value === ""
+    : !unitsReady
       ? `Select units to ${verb}`
       : files.length === 0
         ? `Add files to ${verb}`
@@ -238,6 +246,30 @@ function applyDeclaredUnits(info) {
 function descriptionWithUnits(description, code) {
   if (!code || /units:/i.test(description)) return description;
   return `${description} · Units: ${UNIT_NAMES[code]} (from file)`;
+}
+
+// Views metadata line: name the render type (shaded faces / textured
+// faces / points) and call out undeclared units (LAS/LAZ) so the
+// choice below is obviously required. Derived from the core inspect
+// description; the stored description itself is unchanged.
+function displayDescription(file) {
+  let text = String(file.description || "");
+  text = text.replace(
+    /units: not declared/i,
+    "units: not declared — choose below"
+  );
+  if (appMode === "views" && file.ok && !/views:/i.test(text)) {
+    let render = "points";
+    if (/\bmesh\b/i.test(text)) {
+      render =
+        /UV \+ texture/i.test(text) ||
+        (/\btexture\b/i.test(text) && !/no texture/i.test(text))
+          ? "textured faces"
+          : "shaded faces";
+    }
+    text = `${text} · views: ${render}`;
+  }
+  return text;
 }
 
 // --- Progress/output overlay + execution history (v0.5.0) ----------------
@@ -521,11 +553,13 @@ function setAppMode(mode) {
   els.viewsOptions.hidden = mode !== "views";
   els.destinationCard.hidden = mode === "views";
   els.modeField.hidden = mode === "views";
+  els.sampleField.hidden = mode === "views";
   els.restartRow.hidden = mode === "views";
   els.cancel.textContent =
     mode === "views"
       ? "Cancel"
       : "Cancel (progress is saved — converting again resumes)";
+  renderFiles();
   refreshConvertEnabled();
 }
 
@@ -539,7 +573,7 @@ els.viewChips.addEventListener("click", (event) => {
   chip.setAttribute("aria-pressed", String(chip.classList.contains("on")));
   refreshConvertEnabled();
 });
-for (const el of [els.fmtPng, els.fmtDxf, els.sectionHeight]) {
+for (const el of [els.fmtPng, els.fmtDxf, els.sectionHeight, els.sectionThickness]) {
   el.addEventListener("input", refreshConvertEnabled);
   el.addEventListener("change", refreshConvertEnabled);
 }
@@ -564,8 +598,8 @@ function renderFiles() {
     name.title = file.name;
     const desc = document.createElement("span");
     desc.className = file.ok ? "desc" : "desc bad";
-    desc.textContent = file.description;
-    desc.title = file.description;
+    desc.textContent = displayDescription(file);
+    desc.title = displayDescription(file);
     const remove = document.createElement("button");
     remove.className = "remove";
     remove.type = "button";
@@ -667,6 +701,9 @@ function unitsString() {
   const source = els.unitsSource.value;
   const target = els.unitsTarget.value;
   if (!source) return "";
+  // Declared-in-file source (Views): "" keeps the declared unit,
+  // ":ft" scales from the declared unit to the output unit.
+  if (source === "declared") return target ? `:${target}` : "";
   return target && target !== source ? `${source}:${target}` : source;
 }
 
@@ -788,6 +825,9 @@ els.convert.addEventListener("click", async () => {
             .filter(Boolean)
             .join(","),
           section: els.sectionHeight.value.trim(),
+          section_thickness: els.sectionThickness.value.trim(),
+          appearance: els.appearance.value,
+          point_size: els.pointSize.value,
           size: Number(els.imageSize.value),
           dimensions: els.optDimensions.checked,
           reduce: reduceString(),
@@ -817,6 +857,7 @@ els.convert.addEventListener("click", async () => {
           els.destination.value === "custom"
             ? selectedCustomFormats().join(",")
             : null,
+        sample_spacing: els.sampleSpacing.value.trim(),
       },
     });
     renderResults(batch);

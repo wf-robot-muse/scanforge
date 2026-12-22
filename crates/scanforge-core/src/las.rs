@@ -11,8 +11,15 @@
 //!
 //! Writer: LAS 1.4, format 7 (RGB) or 6, scale 0.001 (widened only
 //! when the coordinate range requires it to fit i32), offsets at
-//! the bounds minimum, classification/intensity/GPS preserved,
-//! GeoKey VLR when the CRS is an EPSG code, WKT VLR when it is WKT.
+//! the bounds minimum, classification/intensity/GPS preserved.
+//! Declared units are always written as a GeoTIFF GeoKeyDirectory
+//! VLR (record 34735, key 3076 ProjLinearUnitsGeoKey; units with
+//! no EPSG code that fits, e.g. inches, use 32767 user-defined
+//! plus key 3077 ProjLinearUnitSizeGeoKey in the GeoDoubleParams
+//! VLR, record 34736), with the EPSG CRS key 3072 when the CRS is
+//! an EPSG code, and a WKT VLR (record 2112) when it is WKT. The
+//! reader detects units from the GeoKeys (including 9003 US survey
+//! feet, reported as feet) and from a WKT LENGTHUNIT factor.
 //! Mesh input writes its vertices as points (the hub reports that
 //! faces cannot be carried by LAS).
 //!
@@ -175,6 +182,8 @@ fn parse_header(
     // bounds-checked against the prefix actually read.
     let mut crs: Option<String> = None;
     let mut declared_units: Option<Unit> = None;
+    let mut geokey_data: Option<Vec<u8>> = None;
+    let mut geodouble_data: Option<Vec<u8>> = None;
     let mut laz_vlr: Option<Vec<u8>> = None;
     let mut cursor = header_size;
     for _ in 0..vlr_count.min(10_000) {
@@ -194,21 +203,33 @@ fn parse_header(
             laz_vlr = Some(data.to_vec());
         }
         if user_id == "LASF_Projection" && record_id == 34735 {
-            let (epsg, units) = parse_geokeys(data);
-            if let Some(code) = epsg {
-                crs = Some(format!("EPSG:{code}"));
-            }
-            if units.is_some() {
-                declared_units = units;
-            }
+            geokey_data = Some(data.to_vec());
+        }
+        if user_id == "LASF_Projection" && record_id == 34736 {
+            geodouble_data = Some(data.to_vec());
         }
         if record_id == 2112 {
             let wkt = cstr(data);
             if !wkt.is_empty() {
+                if declared_units.is_none() {
+                    declared_units = units_from_wkt(&wkt);
+                }
                 crs = Some(wkt.chars().take(8192).collect());
             }
         }
         cursor = data_end;
+    }
+
+    if let Some(data) = &geokey_data {
+        let (epsg, units) = parse_geokeys(data, geodouble_data.as_deref());
+        if let Some(code) = epsg {
+            if crs.is_none() {
+                crs = Some(format!("EPSG:{code}"));
+            }
+        }
+        if units.is_some() {
+            declared_units = units;
+        }
     }
 
     let compressed = laz_vlr.is_some() || format_byte & 0x80 != 0 || is_laz_label(label);
@@ -342,13 +363,24 @@ pub fn for_each_las_record<R: Read + Seek + Send + Sync>(
         // streams are caught and turned into formatted errors.
         let mut record = vec![0u8; header.record_length];
         stats.peak_record_buffer_bytes = record.len();
-        // The decompressor seeks relative to the start of point
-        // data (chunk-table offsets), so present the file from
-        // that origin.
+        // Chunk-table offset origin: LASzip writers in the wild
+        // (laspy/lazrs, LASzip DLL) store the offset from the
+        // start of the FILE, while streams compressed standalone
+        // and appended after a header store it from the start of
+        // point data. Both forms occur, so decide from the file:
+        // peek the stored offset and check which candidate
+        // position holds a plausible chunk table (version 0 and
+        // a chunk count the point count can explain). Absolute
+        // wins ties; neither plausible falls through as absolute
+        // so the decompressor produces the formatted error.
+        let base = laz_chunk_offset_base(&mut reader, offset as u64, file_len, &header, &vlr);
+        reader
+            .seek(SeekFrom::Start(offset as u64))
+            .map_err(|e| input_io_error(label, &e))?;
         let origin = OffsetReader {
             inner: reader,
-            base: offset as u64,
-            pos: 0,
+            base,
+            pos: offset as u64 - base,
         };
         let created = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             laz::LasZipDecompressor::new(origin, vlr)
@@ -513,8 +545,80 @@ pub fn read_las_reader<R: Read + Seek + Send + Sync>(reader: R, label: &str) -> 
     Ok(scene)
 }
 
-/// Parse a GeoKeyDirectory VLR: returns (EPSG code, linear units).
-fn parse_geokeys(data: &[u8]) -> (Option<u32>, Option<Unit>) {
+/// EPSG linear-unit code for key 3076, when one exists and fits
+/// the u16 GeoKey value. Inches have no such EPSG code (the Esri
+/// WKID 109008 does not fit), so they use the user-defined form.
+fn epsg_linear_unit_code(unit: Unit) -> Option<u16> {
+    Some(match unit {
+        Unit::Millimeter => 1025,
+        Unit::Centimeter => 1033,
+        Unit::Meter => 9001,
+        Unit::Kilometer => 9036,
+        Unit::Foot => 9002,
+        Unit::Yard => 9096,
+        Unit::Mile => 9093,
+        Unit::Inch => return None,
+    })
+}
+
+fn unit_from_epsg_linear_code(code: u16) -> Option<Unit> {
+    Some(match code {
+        1025 => Unit::Millimeter,
+        1033 => Unit::Centimeter,
+        9001 => Unit::Meter,
+        9036 => Unit::Kilometer,
+        // 9002 international foot, 9003 US survey foot (reported
+        // as feet; the 2 ppm difference is named nowhere else).
+        9002 | 9003 => Unit::Foot,
+        9096 => Unit::Yard,
+        9093 => Unit::Mile,
+        _ => return None,
+    })
+}
+
+/// Unit whose meters-per-unit matches `factor` (relative tolerance
+/// 1e-9), for user-defined GeoKey sizes and WKT LENGTHUNIT factors.
+fn unit_from_meters_factor(factor: f64) -> Option<Unit> {
+    if !factor.is_finite() || factor <= 0.0 {
+        return None;
+    }
+    Unit::ALL
+        .iter()
+        .copied()
+        .find(|unit| (unit.meters() - factor).abs() <= factor * 1e-9)
+}
+
+/// Declared units from a WKT CRS `LENGTHUNIT["foot",0.3048]` (or
+/// WKT1 `UNIT["foot",0.3048]`) conversion factor, if it matches a
+/// known unit. Angular units are ignored: only the first
+/// LENGTHUNIT/UNIT inside a projected CRS is considered, and its
+/// factor must match a linear unit exactly.
+fn units_from_wkt(wkt: &str) -> Option<Unit> {
+    let lower = wkt.to_ascii_lowercase();
+    for keyword in ["lengthunit[", "unit["] {
+        if let Some(at) = lower.find(keyword) {
+            let rest = &wkt[at + keyword.len()..];
+            // Skip the quoted name, then read the numeric factor.
+            let after_name = rest.split_once(',').map(|(_, tail)| tail)?;
+            let token: String = after_name
+                .trim_start()
+                .chars()
+                .take_while(|c| c.is_ascii_digit() || matches!(c, '.' | 'e' | 'E' | '+' | '-'))
+                .collect();
+            if let Ok(factor) = token.parse::<f64>() {
+                if let Some(unit) = unit_from_meters_factor(factor) {
+                    return Some(unit);
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Parse a GeoKeyDirectory VLR (record 34735), resolving key 3077
+/// (ProjLinearUnitSizeGeoKey) against the GeoDoubleParams VLR
+/// (record 34736) when supplied: returns (EPSG code, linear units).
+fn parse_geokeys(data: &[u8], double_params: Option<&[u8]>) -> (Option<u32>, Option<Unit>) {
     let mut epsg = None;
     let mut units = None;
     if data.len() < 8 {
@@ -528,25 +632,31 @@ fn parse_geokeys(data: &[u8]) -> (Option<u32>, Option<Unit>) {
         }
         let key = u16_at(data, at);
         let location = u16_at(data, at + 2);
+        let count = u16_at(data, at + 4) as usize;
         let value = u16_at(data, at + 6);
-        if location != 0 {
-            continue; // value lives in another VLR; not resolved
-        }
         match key {
             // ProjectedCSTypeGeoKey / GeographicTypeGeoKey.
-            3072 | 2048 => {
+            3072 | 2048 if location == 0 => {
                 if value != 0 && value != 32767 {
                     epsg = Some(value as u32);
                 }
             }
-            // ProjLinearUnitsGeoKey: 9001 meter, 9002 foot,
-            // 9003 US survey foot (reported as feet).
-            3076 => {
-                units = match value {
-                    9001 => Some(Unit::Meter),
-                    9002 | 9003 => Some(Unit::Foot),
-                    _ => None,
-                };
+            // ProjLinearUnitsGeoKey (3076). 32767 = user-defined;
+            // the size then lives in key 3077.
+            3076 if location == 0 => {
+                if value != 32767 {
+                    units = unit_from_epsg_linear_code(value);
+                }
+            }
+            // ProjLinearUnitSizeGeoKey (3077): meters per unit,
+            // stored in the GeoDoubleParams VLR (34736).
+            3077 if location == 34736 && count >= 1 => {
+                if let Some(params) = double_params {
+                    let offset = value as usize * 8;
+                    if offset + 8 <= params.len() {
+                        units = unit_from_meters_factor(f64_at(params, offset));
+                    }
+                }
             }
             _ => {}
         }
@@ -555,9 +665,11 @@ fn parse_geokeys(data: &[u8]) -> (Option<u32>, Option<Unit>) {
 }
 
 /// Serialize a scene as LAS 1.4 (format 7 with RGB, else 6).
-/// `unit` is the coordinate unit after hub scaling, recorded in
-/// the GeoKey linear-units key when an EPSG CRS is written.
-/// Returns the bytes plus honest-limit notes.
+/// `unit` is the coordinate unit after hub scaling (falling back
+/// to the scene's declared units); it is always recorded in the
+/// GeoKeyDirectory VLR when known, CRS or not. Coordinates are
+/// never rescaled here — LAS declares its unit instead. Returns
+/// the bytes plus honest-limit notes.
 pub fn write_las(scene: &Scene, unit: Option<Unit>) -> (Vec<u8>, Vec<String>) {
     let mut notes = Vec::new();
     let has_color = scene.has_vertex_color();
@@ -582,44 +694,85 @@ pub fn write_las(scene: &Scene, unit: Option<Unit>) -> (Vec<u8>, Vec<String>) {
     let offsets = min;
     let count = scene.vertices.len() as u64;
 
-    // VLRs: GeoKey (EPSG) or WKT CRS.
+    // VLRs: GeoKeyDirectory (declared units always, EPSG CRS when
+    // known), GeoDoubleParams for a user-defined unit size, and a
+    // WKT CRS VLR when the CRS is WKT.
+    let unit = unit.or(scene.declared_units);
     let mut vlrs: Vec<u8> = Vec::new();
     let mut vlr_count = 0u32;
     let mut wkt_crs = false;
-    if let Some(crs) = &scene.crs {
-        if let Some(code) = epsg_code(crs) {
-            if code <= u16::MAX as u32 {
-                let linear_units: u16 = match unit {
-                    Some(Unit::Foot) => 9002,
-                    _ => 9001,
-                };
-                let mut data = Vec::new();
-                // Key directory header: version 1, revision 1.0,
-                // 3 keys (model type, projected CRS, linear units).
-                for value in [1u16, 1, 0, 3] {
-                    data.extend_from_slice(&value.to_le_bytes());
+    let epsg = scene.crs.as_deref().and_then(epsg_code);
+    if let (Some(crs), Some(code)) = (&scene.crs, epsg) {
+        if code > u16::MAX as u32 {
+            notes.push(format!(
+                "CRS {crs} does not fit the LAS GeoKey EPSG field and was not \
+                 written to the LAS file (it is in the report)"
+            ));
+        }
+    }
+    if unit.is_some() || epsg.is_some_and(|code| code <= u16::MAX as u32) {
+        // Keys in ascending ID order, as GeoTIFF requires:
+        // (key, tag location, count, value/offset).
+        let mut keys: Vec<(u16, u16, u16, u16)> = vec![(1024, 0, 1, 1)]; // GTModelType: projected
+        if let Some(code) = epsg.filter(|code| *code <= u16::MAX as u32) {
+            keys.push((3072, 0, 1, code as u16));
+        }
+        let mut double_params: Vec<f64> = Vec::new();
+        if let Some(unit) = unit {
+            match epsg_linear_unit_code(unit) {
+                Some(code) => keys.push((3076, 0, 1, code)),
+                None => {
+                    // User-defined linear unit: 3076 = 32767 and
+                    // 3077 = meters per unit in GeoDoubleParams.
+                    keys.push((3076, 0, 1, 32767));
+                    keys.push((3077, 34736, 1, double_params.len() as u16));
+                    double_params.push(unit.meters());
                 }
-                for (key, value) in [(1024u16, 1u16), (3072, code as u16), (3076, linear_units)] {
-                    data.extend_from_slice(&key.to_le_bytes());
-                    data.extend_from_slice(&0u16.to_le_bytes());
-                    data.extend_from_slice(&1u16.to_le_bytes());
-                    data.extend_from_slice(&value.to_le_bytes());
-                }
-                vlrs.extend_from_slice(&vlr("LASF_Projection", 34735, "GeoKeyDirectory", &data));
-                vlr_count += 1;
-            } else {
-                notes.push(format!(
-                    "CRS {crs} does not fit the LAS GeoKey EPSG field and was not \
-                     written to the LAS file (it is in the report)"
-                ));
             }
-        } else {
+        }
+        let mut data = Vec::new();
+        // Key directory header: version 1, revision 1.0, key count.
+        for value in [1u16, 1, 0, keys.len() as u16] {
+            data.extend_from_slice(&value.to_le_bytes());
+        }
+        for (key, location, count, value) in keys {
+            for part in [key, location, count, value] {
+                data.extend_from_slice(&part.to_le_bytes());
+            }
+        }
+        vlrs.extend_from_slice(&vlr("LASF_Projection", 34735, "GeoKeyDirectory", &data));
+        vlr_count += 1;
+        if !double_params.is_empty() {
+            let mut data = Vec::new();
+            for value in double_params {
+                data.extend_from_slice(&value.to_le_bytes());
+            }
+            vlrs.extend_from_slice(&vlr("LASF_Projection", 34736, "GeoDoubleParams", &data));
+            vlr_count += 1;
+        }
+    }
+    if let Some(crs) = &scene.crs {
+        if epsg.is_none() {
             let mut data = crs.as_bytes().to_vec();
             data.push(0);
             vlrs.extend_from_slice(&vlr("LASF_Projection", 2112, "WKT CRS", &data));
             vlr_count += 1;
             wkt_crs = true;
         }
+    }
+    match unit {
+        Some(unit) if unit != Unit::Meter => notes.push(format!(
+            "LAS coordinates are in {} (not scaled to meters), declared in the \
+             GeoKeyDirectory VLR (key 3076 ProjLinearUnitsGeoKey); readers that \
+             ignore GeoKeys may assume meters",
+            unit.name()
+        )),
+        Some(_) => {}
+        None => notes.push(
+            "warning: units were not declared, so the LAS file carries no \
+             linear-units GeoKey; readers may assume meters"
+                .to_string(),
+        ),
     }
 
     let offset_to_points = HEADER_14_SIZE + vlrs.len();
@@ -806,9 +959,64 @@ fn put_cstr(bytes: &mut [u8], at: usize, width: usize, text: &str) {
     bytes[at..at + len].copy_from_slice(&raw[..len]);
 }
 
-/// Seekable reader presenting `base` as position 0. The LASzip
-/// decompressor's chunk-table offsets are relative to the start
-/// of point data, not the start of file.
+/// Decide the origin the stored LASzip chunk-table offset is
+/// measured from: 0 for file-absolute (laspy/lazrs and the
+/// LASzip DLL), or the point-data offset for standalone-compressed
+/// streams appended after a header. Peeks at both candidate
+/// chunk-table positions; a plausible table starts with version
+/// 0 and a chunk count no larger than the point count can
+/// explain. Any peek failure returns 0 (absolute), leaving the
+/// decompressor to report the malformed stream.
+fn laz_chunk_offset_base<R: Read + Seek>(
+    reader: &mut R,
+    offset: u64,
+    file_len: u64,
+    header: &LasHeader,
+    vlr: &laz::LazVlr,
+) -> u64 {
+    let mut raw = [0u8; 8];
+    if reader.seek(SeekFrom::Start(offset)).is_err() || reader.read_exact(&mut raw).is_err() {
+        return 0;
+    }
+    let stored = i64::from_le_bytes(raw);
+    if stored <= 0 {
+        // Un-updated offset (writer could not seek back): the
+        // decompressor falls back to the trailer at end of file,
+        // which only works in file coordinates.
+        return 0;
+    }
+    let stored = stored as u64;
+    let max_chunks = if vlr.uses_variable_size_chunks() || vlr.chunk_size() == 0 {
+        header.count.max(1)
+    } else {
+        header.count.div_ceil(u64::from(vlr.chunk_size())).max(1)
+    };
+    let plausible = |reader: &mut R, at: u64| -> bool {
+        if at + 8 > file_len || reader.seek(SeekFrom::Start(at)).is_err() {
+            return false;
+        }
+        let mut head = [0u8; 8];
+        if reader.read_exact(&mut head).is_err() {
+            return false;
+        }
+        let version = u32::from_le_bytes(head[0..4].try_into().unwrap());
+        let chunks = u64::from(u32::from_le_bytes(head[4..8].try_into().unwrap()));
+        version == 0 && chunks >= 1 && chunks <= max_chunks
+    };
+    let absolute_ok = plausible(reader, stored);
+    let relative_ok = stored
+        .checked_add(offset)
+        .is_some_and(|at| plausible(reader, at));
+    if relative_ok && !absolute_ok {
+        offset
+    } else {
+        0
+    }
+}
+
+/// Seekable reader presenting `base` as position 0, so the LASzip
+/// decompressor sees chunk-table offsets in whichever origin
+/// [`laz_chunk_offset_base`] determined the file uses.
 struct OffsetReader<R> {
     inner: R,
     base: u64,

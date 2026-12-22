@@ -20,9 +20,9 @@ use std::time::{Duration, Instant};
 
 use scanforge_core::{
     convert_hub_file, convert_job_folder, help_topics_json, inspect_any_file, parse_formats,
-    parse_view_formats, thousands, views_job_file, views_job_folder, ConvertOptions, Destination,
-    HubOptions, InputFormat, Mode, OutFormat, Progress, ProgressSink, Reduce, Units, ViewKind,
-    ViewsOptions, VERSION,
+    parse_view_formats, thousands, views_job_file, views_job_folder, Appearance, ConvertOptions,
+    Destination, HubOptions, Mode, OutFormat, PointSize, Progress, ProgressSink, Reduce,
+    SampleSpacing, Unit, Units, ViewKind, ViewsOptions, VERSION,
 };
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, Manager, State};
@@ -107,6 +107,8 @@ struct FileResultDto {
     faces_in: u64,
     vertices_out: u64,
     points_out: u64,
+    /// Points surface-sampled from a mesh for E57/LAS (0 = none).
+    sampled_points: u64,
     faces_out: u64,
     entities_out: u64,
     output_bytes: u64,
@@ -139,6 +141,10 @@ struct ConvertRequest {
     destination: Option<String>,
     #[serde(default, alias = "format")]
     formats: Option<String>,
+    /// Mesh -> E57/LAS surface-sampling spacing (`5mm`, `50mm`,
+    /// `1cm`, bare number = mm, `off`); absent/empty = 5 mm default.
+    #[serde(default)]
+    sample_spacing: Option<String>,
 }
 
 /// Progress event payload for the GUI bar + numbers.
@@ -307,6 +313,8 @@ async fn convert_files(
     };
     let (destination, formats) =
         resolve_destination(request.destination.as_deref(), request.formats.as_deref())?;
+    let sample_spacing = SampleSpacing::parse(request.sample_spacing.as_deref().unwrap_or(""))
+        .map_err(|e| e.message)?;
     if request.paths.is_empty() {
         return Err(
             "No files selected. Drop PLY, OBJ, E57, LAS, or GLB files onto the \
@@ -330,6 +338,7 @@ async fn convert_files(
                 reduce,
                 restart: request.restart,
             },
+            sample_spacing,
         };
         let total = request.paths.len();
         let mut results = Vec::new();
@@ -390,6 +399,13 @@ async fn convert_files(
                     } else {
                         message += &format!(", {} points out", thousands(counts.points_out));
                     }
+                    if counts.sampled_points > 0 {
+                        message += &format!(
+                            ", {} sampled points ({} mm spacing)",
+                            thousands(counts.sampled_points),
+                            counts.sample_spacing_m.unwrap_or(0.0) * 1000.0
+                        );
+                    }
                     if counts.entities_out > 0 {
                         message += &format!(
                             " in {} {}",
@@ -437,6 +453,7 @@ async fn convert_files(
                         faces_in: counts.faces_in,
                         vertices_out: counts.vertices_out,
                         points_out: counts.points_out,
+                        sampled_points: counts.sampled_points,
                         faces_out: counts.faces_out,
                         entities_out: counts.entities_out,
                         output_bytes: counts.output_bytes,
@@ -463,6 +480,7 @@ async fn convert_files(
                         faces_in: 0,
                         vertices_out: 0,
                         points_out: 0,
+                        sampled_points: 0,
                         faces_out: 0,
                         entities_out: 0,
                         output_bytes: 0,
@@ -577,7 +595,12 @@ pub fn run() {
 /// Views request from the frontend. Option strings are parsed by the
 /// same core parsers the CLI uses (`views`: comma list or empty for
 /// all six; `format`: `png`, `dxf`, or `png,dxf`; `section`: empty or
-/// a height in target units).
+/// a height in target units; `section_thickness`: empty or the total
+/// slab thickness; `appearance`: `color`/`plain`/`line`;
+/// `point_size`: `auto`/`small`/`medium`/`large`). Units protocol:
+/// `m` / `m:ft` explicit, empty = units declared in each file
+/// (E57/GLB meters by spec), `:ft` = declared units scaled to feet.
+/// The newer fields are optional for older frontends.
 #[derive(Deserialize)]
 struct ViewsRequest {
     paths: Vec<String>,
@@ -586,6 +609,12 @@ struct ViewsRequest {
     views: String,
     format: String,
     section: String,
+    #[serde(default)]
+    section_thickness: Option<String>,
+    #[serde(default)]
+    appearance: Option<String>,
+    #[serde(default)]
+    point_size: Option<String>,
     size: u32,
     dimensions: bool,
     reduce: String,
@@ -656,10 +685,18 @@ async fn generate_views(
     state: State<'_, CancelFlag>,
     request: ViewsRequest,
 ) -> Result<ViewsBatchDto, String> {
-    if request.units.trim().is_empty() {
-        return Err(scanforge_core::units::missing_units_error().message);
-    }
-    let units = Units::parse(&request.units).map_err(|e| e.message)?;
+    // Declared-units protocol (see ViewsRequest): empty keeps each
+    // file's declared unit, `:ft` scales declared -> feet, anything
+    // else is an explicit units choice that wins over declarations.
+    let units_text = request.units.trim();
+    let mut options = if units_text.is_empty() {
+        ViewsOptions::declared(None)
+    } else if let Some(target) = units_text.strip_prefix(':') {
+        let target = Unit::parse(target).map_err(|e| e.message)?;
+        ViewsOptions::declared(Some(target))
+    } else {
+        ViewsOptions::new(Units::parse(units_text).map_err(|e| e.message)?)
+    };
     let views = if request.views.trim().is_empty() {
         ViewKind::SIX.to_vec()
     } else {
@@ -682,9 +719,42 @@ async fn generate_views(
     } else {
         Some(Reduce::parse(&request.reduce).map_err(|e| e.message)?)
     };
+    let section_thickness = match request
+        .section_thickness
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        None => None,
+        Some(value) => Some(value.parse::<f64>().map_err(|_| {
+            format!(
+                "Cannot read section slab thickness \"{value}\". Give the total \
+                 thickness in target units, e.g. 0.3."
+            )
+        })?),
+    };
+    let appearance = match request
+        .appearance
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        None => Appearance::Color,
+        Some(value) => Appearance::parse(value).map_err(|e| e.message)?,
+    };
+    let point_size = match request
+        .point_size
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        None => PointSize::Auto,
+        Some(value) => PointSize::parse(value).map_err(|e| e.message)?,
+    };
     if request.paths.is_empty() {
         return Err(
-            "No files selected. Drop PLY files onto the window or use Add files… first."
+            "No files selected. Drop PLY, OBJ, E57, LAS, LAZ, or GLB files onto \
+             the window or use Add files… first."
                 .to_string(),
         );
     }
@@ -692,18 +762,19 @@ async fn generate_views(
     let cancel = state.0.clone();
     cancel.store(false, Ordering::SeqCst);
 
+    options.views = views;
+    options.png = png;
+    options.dxf = dxf;
+    options.section = section;
+    options.section_thickness = section_thickness;
+    options.size = request.size;
+    options.dimensions = request.dimensions;
+    options.reduce = reduce;
+    options.appearance = appearance;
+    options.point_size = point_size;
+    options.previews = true;
+
     let batch = tauri::async_runtime::spawn_blocking(move || {
-        let options = ViewsOptions {
-            units,
-            views,
-            png,
-            dxf,
-            section,
-            size: request.size,
-            dimensions: request.dimensions,
-            reduce,
-            previews: true,
-        };
         let total = request.paths.len();
         let mut results = Vec::new();
         let mut done = 0usize;
@@ -727,27 +798,17 @@ async fn generate_views(
                 file_name,
                 last_emit: Instant::now() - Duration::from_secs(1),
             };
-            // Views are PLY-only; name that limit per file instead of
-            // failing inside the PLY parser.
-            let views_result = match InputFormat::from_label(input) {
-                Some(format) if format != InputFormat::Ply => {
-                    Err(scanforge_core::PlyError::unsupported_input(format!(
-                        "Views are generated from PLY files only, and {input} is {}. \
-                         Convert it for its destination, or export a PLY from the \
-                         source application (Metashape, Geomagic, Blender, ZBrush) \
-                         and generate views from the PLY.",
-                        format.label()
-                    )))
-                }
-                _ => views_job_file(&input_path, output_root.as_deref(), &options, &mut sink),
-            };
+            // Views accept every hub input format (PLY, OBJ, E57,
+            // LAS, LAZ, GLB); units resolve per file in the core.
+            let views_result =
+                views_job_file(&input_path, output_root.as_deref(), &options, &mut sink);
             match views_result {
                 Ok((output_dir, summary)) => {
                     done += 1;
                     let message = format!(
                         "Overall dimensions: {} (auto-aligned to principal axes). \
                          Wrote {} files, {} bytes in {:.2}s.",
-                        summary.dimensions_line(units),
+                        summary.dimensions_line(summary.units_used),
                         summary.files.len(),
                         thousands(summary.output_bytes),
                         summary.elapsed_secs

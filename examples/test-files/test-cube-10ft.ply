@@ -1,6 +1,6 @@
 ply
 format ascii 1.0
-comment PlyForge calibration cube, units: feet, 10 x 10 x 10
+comment ScanForge calibration cube, units: feet, 10 x 10 x 10
 comment Convert ft:m should give 3.048 x 3.048 x 3.048 m
 element vertex 24
 property float x

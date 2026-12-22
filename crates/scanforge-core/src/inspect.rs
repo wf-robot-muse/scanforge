@@ -460,8 +460,9 @@ pub fn load_scene_bytes(bytes: &[u8], label: &str) -> Result<Scene> {
 fn unknown_format(label: &str) -> PlyError {
     PlyError::unsupported_input(format!(
         "{label} is not a format ScanForge converts. Supported inputs: PLY \
-         (.ply), OBJ+MTL (.obj), E57 (.e57), LAS (.las), and GLB (.glb) — \
-         export one of those from Metashape, Geomagic, Blender, or ZBrush."
+         (.ply), OBJ+MTL (.obj), E57 (.e57), LAS (.las), LAZ (.laz), and \
+         GLB (.glb) — export one of those from Metashape, Geomagic, Blender, \
+         or ZBrush."
     ))
 }
 

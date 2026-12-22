@@ -1,7 +1,10 @@
 //! glTF 2.0 binary (GLB) read/write (hand-written, zero
 //! dependencies, including the capped JSON parser).
 //!
-//! Writer: positions (f32 — the report names the precision limit
+//! Writer: coordinates scaled to true meters when the declared
+//! units are a known non-meter unit (glTF is meters by
+//! specification; unknown units warn and pass through), positions
+//! (f32 — the report names the precision limit
 //! when coordinates are large), normals, UVs, `COLOR_0`, u32
 //! indices, one primitive per material group, PBR
 //! `baseColorFactor` + embedded `baseColorTexture` (PNG/JPEG bytes
@@ -335,8 +338,20 @@ fn json_num(value: f64) -> String {
 // Writer
 // ---------------------------------------------------------------------------
 
-/// Serialize a scene as GLB. Returns bytes plus honest-limit notes.
+/// Serialize a scene as GLB. Coordinates are scaled to true
+/// meters when the declared units are a known non-meter unit
+/// (glTF is meters by specification). Returns bytes plus
+/// honest-limit notes.
 pub fn write_glb(scene: &Scene) -> (Vec<u8>, Vec<String>) {
+    let (scene, scale_note) = scene.meters_cow("GLB");
+    let (bytes, mut notes) = write_glb_meters(&scene);
+    if let Some(note) = scale_note {
+        notes.insert(0, note);
+    }
+    (bytes, notes)
+}
+
+fn write_glb_meters(scene: &Scene) -> (Vec<u8>, Vec<String>) {
     let mut notes = Vec::new();
     let materials = effective_materials(scene);
     let vertex_count = scene.vertices.len();

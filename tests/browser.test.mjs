@@ -67,10 +67,13 @@ const TOPICS = [
   ["convert", "Convert"], ["views", "Views"],
   ["destination", "Destination / package"], ["file", "File / type"],
   ["units", "Units in file / output units"], ["reduce", "Reduce"],
+  ["sample-spacing", "Sample spacing (mesh to points)"],
   ["output", "Output folder"], ["resume", "Resume / restart"],
   ["views-which", "Views: which views"], ["views-format", "Views: formats"],
   ["views-section", "Views: section cut"], ["views-size", "Views: image size"],
-  ["views-dimensions", "Views: scale + dimensions"], ["progress", "Progress"],
+  ["views-dimensions", "Views: scale + dimensions"],
+  ["views-appearance", "Views: appearance"],
+  ["views-point-size", "Views: point size"], ["progress", "Progress"],
   ["output-history", "Output history"], ["errors", "Errors"],
   ["cli", "All switches"], ["examples", "Examples"], ["about", "Version / license"],
 ].map(([id, title]) => ({ id, group: "Help", title, body: `Body of ${id}.` }));
@@ -108,8 +111,19 @@ for (const side of ["web", "gui"]) {
             if (cmd === "plugin:dialog|open") return ["/tmp/house.e57"];
             if (cmd === "inspect") return {
               name: "house.e57",
-              description: "E57 · 1,234 points · 2.0 × 3.0 × 1.0",
+              description: "point cloud · 1,234 vertices · 2.0 × 3.0 × 1.0 m · units: meters",
               declared_units: "m", declared_units_name: "meters",
+            };
+            if (cmd === "generate_views") return {
+              done: args.request.paths.length, failed: 0,
+              results: args.request.paths.map((path) => ({
+                input: path, output_dir: "/tmp/house_views", ok: true,
+                message: "Overall dimensions: 2 m wide.",
+                notes: ["Views rendered from: E57 point cloud, RGB points."],
+                files: ["house_front.png", "house_front.dxf"],
+                previews: [{ name: "front",
+                  data_url: "data:image/png;base64,iVBORw==" }],
+              })),
             };
             if (cmd === "convert_files") return {
               converted: 1, failed: 0,
@@ -149,10 +163,20 @@ for (const side of ["web", "gui"]) {
           };
           export const inspect_any = (bytes, label) => JSON.stringify({
             name: label,
-            description: "E57 · 1,234 points · 2.0 × 3.0 × 1.0",
+            description: "point cloud · 1,234 vertices · 2.0 × 3.0 × 1.0 m · units: meters",
             declared_units: "m", declared_units_name: "meters",
           });
-          export const views_ply = () => {}; export const version = () => "test";
+          export const views_any = (...args) => {
+            globalThis.__viewsAnyArgs = args;
+            return {
+              zip: new Uint8Array([4, 5, 6]),
+              summary: "Views for house.e57: overall dimensions 2 m wide.",
+              preview_names: '["front"]',
+              preview: () => new Uint8Array([137, 80, 78, 71]),
+              free: () => {},
+            };
+          };
+          export const version = () => "test";
           export const help_topics = () => ${JSON.stringify(TOPICS_JSON)};`,
       }));
     }
@@ -261,7 +285,7 @@ for (const side of ["web", "gui"]) {
     const descBox = await descLoc.boundingBox();
     check(`${tag}: metadata line visible after file add`,
       !!descBox && descBox.width > 50 && descBox.height > 0 &&
-      (await descLoc.textContent()).includes("E57 · 1,234 points"));
+      (await descLoc.textContent()).includes("point cloud · 1,234 vertices"));
     check(`${tag}: preview uses house base name`,
       previewVisible(await previewState(), "→ house_scanforge/"));
     check(`${tag}: no custom format disables Convert`,
@@ -272,6 +296,19 @@ for (const side of ["web", "gui"]) {
       (await page.locator("#convert").isEnabled()) &&
       (await page.locator("#convert").textContent()).trim() === "Convert" &&
       previewVisible(await previewState(), "house.e57"));
+
+    // Sample spacing: More options was expanded above; control
+    // visibly rendered with the 5mm default, set 50mm for the
+    // request contract.
+    check(`${tag}: More options still expanded`,
+      (await page.locator("#more-toggle").getAttribute("aria-expanded")) === "true");
+    const spacingLoc = page.locator("#sample-spacing");
+    await spacingLoc.scrollIntoViewIfNeeded();
+    const spacingBox = await spacingLoc.boundingBox();
+    check(`${tag}: sample-spacing visibly rendered, default 5mm`,
+      !!spacingBox && spacingBox.width > 50 && spacingBox.height > 0 &&
+      (await spacingLoc.inputValue()) === "5mm");
+    await spacingLoc.fill("50mm");
 
     // Convert for real (stubbed engine): results + request contract.
     const downloadPromise = side === "web"
@@ -287,12 +324,16 @@ for (const side of ["web", "gui"]) {
       const args = await page.evaluate(() => window.__convertHubArgs);
       check(`${tag}: convert_hub got destination "" + formats e57`,
         !!args && args[7] === "" && args[8] === "e57");
+      check(`${tag}: convert_hub got sample spacing 50mm`,
+        !!args && args[9] === "50mm");
     } else {
       const request = await page.evaluate(() =>
         (window.__invokeCalls.find(([c]) => c === "convert_files") || [])[1]);
       check(`${tag}: convert_files got destination null + formats e57`,
         !!request && request.request.destination === null &&
         request.request.formats === "e57");
+      check(`${tag}: convert_files got sample_spacing 50mm`,
+        !!request && request.request.sample_spacing === "50mm");
     }
     const filesLoc = page.locator("#results .files").first();
     const filesBox = await filesLoc.boundingBox();
@@ -309,6 +350,8 @@ for (const side of ["web", "gui"]) {
     await page.waitForTimeout(200);
     check(`${tag}: destination card hidden in Views mode`,
       !(await page.locator("#destination-card").isVisible()));
+    check(`${tag}: sample spacing hidden in Views mode`,
+      !(await page.locator("#sample-field").isVisible()));
     let viewsClicked = 0;
     for (let i = 0; i < count; i += 1) {
       const btn = infos.nth(i);
@@ -324,6 +367,70 @@ for (const side of ["web", "gui"]) {
       await page.waitForTimeout(150);
     }
     check(`${tag}: clicked views info buttons (got ${viewsClicked})`, viewsClicked >= 3);
+
+    // Item #7 views controls: visibly rendered, real select/fill,
+    // metadata render type, Generate request contract.
+    for (const sel of ["#appearance", "#point-size", "#section-thickness"]) {
+      const loc = page.locator(sel);
+      await loc.scrollIntoViewIfNeeded();
+      const box = await loc.boundingBox();
+      check(`${tag}: ${sel} visibly rendered`,
+        !!box && box.width > 50 && box.height > 0 && (await loc.isVisible()));
+    }
+    check(`${tag}: appearance defaults to color/texture`,
+      (await page.locator("#appearance").inputValue()) === "color");
+    check(`${tag}: point size defaults to auto`,
+      (await page.locator("#point-size").inputValue()) === "auto");
+    await page.selectOption("#appearance", "line");
+    await page.selectOption("#point-size", "large");
+    await page.locator("#section-height").fill("1.2");
+    await page.locator("#section-thickness").fill("0.3");
+    check(`${tag}: new control values stick`,
+      (await page.locator("#appearance").inputValue()) === "line" &&
+      (await page.locator("#point-size").inputValue()) === "large" &&
+      (await page.locator("#section-thickness").inputValue()) === "0.3");
+    // Re-add the file (cleared after convert) for metadata + generate.
+    if (side === "gui") {
+      await page.locator("#dropzone").click();
+    } else {
+      await page.locator("#file-input").setInputFiles({
+        name: "house.e57", mimeType: "application/octet-stream",
+        buffer: Buffer.from("scan"),
+      });
+    }
+    await page.waitForTimeout(500);
+    const viewsDesc = page.locator("#files .desc").first();
+    const viewsDescBox = await viewsDesc.boundingBox();
+    check(`${tag}: metadata line shows views: points in Views mode`,
+      !!viewsDescBox && viewsDescBox.height > 0 &&
+      (await viewsDesc.textContent()).includes("views: points"));
+    const viewsDownload = side === "web"
+      ? page.waitForEvent("download", { timeout: 5000 }).catch(() => null)
+      : null;
+    await page.locator("#convert").scrollIntoViewIfNeeded();
+    check(`${tag}: Generate Views enabled + labeled`,
+      (await page.locator("#convert").isEnabled()) &&
+      (await page.locator("#convert").textContent()).trim() === "Generate Views");
+    await page.locator("#convert").click();
+    await page.waitForTimeout(600);
+    if (viewsDownload) {
+      const download = await viewsDownload;
+      check(`${tag}: views ZIP named house_views.zip`,
+        !!download && download.suggestedFilename() === "house_views.zip");
+      const args = await page.evaluate(() => window.__viewsAnyArgs);
+      check(`${tag}: views_any got line/large/0.3`,
+        !!args && args[10] === "line" && args[11] === "large" && args[12] === "0.3");
+    } else {
+      const request = await page.evaluate(() =>
+        (window.__invokeCalls.find(([c]) => c === "generate_views") || [])[1]);
+      check(`${tag}: generate_views got line/large/0.3`,
+        !!request && request.request.appearance === "line" &&
+        request.request.point_size === "large" &&
+        request.request.section_thickness === "0.3");
+    }
+    check(`${tag}: views result files visible`,
+      (await page.locator("#results").textContent()).includes("house_front.png") ||
+      (await page.locator("#results").textContent()).includes("Views for house.e57"));
     await page.close();
   }
 }

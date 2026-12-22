@@ -547,3 +547,330 @@ fn view_dxf_declares_layer_zero_and_text_subclasses() {
         );
     }
 }
+
+// --- Item #7: views from every hub format -----------------------------------
+
+use scanforge_core::views::{generate_views_file, Appearance, PointSize};
+use scanforge_core::{ErrorKind, Unit};
+
+fn test_files_dir() -> std::path::PathBuf {
+    std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/test-files")
+}
+
+fn small_options(units: &str) -> ViewsOptions {
+    let mut opts = options(units);
+    opts.size = 256;
+    opts.views = vec![ViewKind::Front, ViewKind::Top];
+    opts
+}
+
+#[test]
+fn every_format_produces_views_with_correct_dims() {
+    // (file, explicit units or None for declared, render description part)
+    let cases: [(&str, Option<&str>, &str); 7] = [
+        ("test-house-mesh-meters.ply", None, "PLY mesh, shaded faces"),
+        ("test-house-mesh-meters.obj", None, "OBJ mesh, shaded faces"),
+        (
+            "test-house-points-meters.e57",
+            None,
+            "E57 point cloud, RGB points",
+        ),
+        (
+            "test-house-points-meters.las",
+            None,
+            "LAS point cloud, RGB points",
+        ),
+        (
+            "test-house-points-meters.laz",
+            None,
+            "LAZ point cloud, RGB points",
+        ),
+        ("test-house-mesh-meters.glb", None, "GLB mesh, shaded faces"),
+        (
+            "test-textured-box-meters.obj",
+            None,
+            "OBJ mesh, textured faces",
+        ),
+    ];
+    for (file, explicit, description) in cases {
+        let path = test_files_dir().join(file);
+        let out_dir = std::env::temp_dir().join(format!(
+            "scanforge-views-test-{}-{}",
+            std::process::id(),
+            file.replace('.', "-")
+        ));
+        let _ = std::fs::remove_dir_all(&out_dir);
+        let mut opts = match explicit {
+            Some(units) => small_options(units),
+            None => {
+                let mut opts = ViewsOptions::declared(None);
+                opts.size = 256;
+                opts.views = vec![ViewKind::Front, ViewKind::Top];
+                opts
+            }
+        };
+        opts.section = Some(0.5);
+        let summary = generate_views_file(&path, &out_dir, &opts, &mut NullSink)
+            .unwrap_or_else(|e| panic!("{file}: {}", e.message));
+        // Front/top/section x PNG+DXF.
+        assert_eq!(summary.files.len(), 6, "{file} files");
+        for written in &summary.files {
+            let bytes = std::fs::read(written).unwrap();
+            assert!(!bytes.is_empty(), "{file} {} empty", written.display());
+            if written.extension().is_some_and(|e| e == "png") {
+                assert_eq!(
+                    &bytes[..8],
+                    &[137, 80, 78, 71, 13, 10, 26, 10],
+                    "{file} png"
+                );
+            } else {
+                let dxf = String::from_utf8(bytes).unwrap();
+                assert!(
+                    dxf.contains("\nLINE\n") || dxf.contains("\nPOINT\n"),
+                    "{file} dxf geometry"
+                );
+            }
+        }
+        let expected = if file.contains("textured") {
+            [2.0, 1.0, 1.0]
+        } else {
+            [12.0, 8.0, 5.8]
+        };
+        for (got, want) in summary.dimensions.iter().zip(expected) {
+            assert!((got - want).abs() < 0.01, "{file}: {got} != {want}");
+        }
+        assert!(
+            summary.render_description.contains(description),
+            "{file}: {}",
+            summary.render_description
+        );
+        assert_eq!(summary.units_used.target, Unit::Meter, "{file} units");
+        assert!(
+            summary
+                .notes
+                .iter()
+                .any(|n| n.starts_with("Views rendered from:")),
+            "{file} report line"
+        );
+        let _ = std::fs::remove_dir_all(&out_dir);
+    }
+}
+
+#[test]
+fn declared_units_and_missing_units_per_format() {
+    let dir = test_files_dir();
+    // E57/GLB declare meters by spec: no explicit units needed, and
+    // declared+target scales.
+    for file in ["test-house-points-meters.e57", "test-house-mesh-meters.glb"] {
+        let bytes = std::fs::read(dir.join(file)).unwrap();
+        let mut opts = ViewsOptions::declared(Some(Unit::Foot));
+        opts.size = 128;
+        opts.views = vec![ViewKind::Front];
+        let (_, summary) =
+            generate_views_bytes(&bytes, file, "house", &opts, &mut NullSink).unwrap();
+        assert!(
+            (summary.dimensions[0] - 39.3701).abs() < 0.01,
+            "{file} scaled"
+        );
+        assert!(
+            summary.notes.iter().any(|n| n.contains("declared in file")),
+            "{file} declared note: {:?}",
+            summary.notes
+        );
+    }
+    // No declaration anywhere: formatted missing-units error per file.
+    // (House LAS/LAZ declare meters via GeoKeys; bare PLY/OBJ do not.)
+    for (label, bytes) in [
+        ("cloud.ply", cloud_ply()),
+        ("box.obj", b"v 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\n".to_vec()),
+    ] {
+        let opts = ViewsOptions::declared(None);
+        let err = match generate_views_bytes(&bytes, label, "x", &opts, &mut NullSink) {
+            Ok(_) => panic!("{label} without units must error"),
+            Err(err) => err,
+        };
+        assert_eq!(err.kind, ErrorKind::MissingUnits, "{label}");
+        assert!(
+            err.message.contains("not declared"),
+            "{label}: {}",
+            err.message
+        );
+        assert!(err.message.contains("-u m"), "{label}: {}", err.message);
+    }
+    // Explicit units win over a declaration.
+    let bytes = std::fs::read(dir.join("test-house-mesh-meters.ply")).unwrap();
+    let mut opts = small_options("ft");
+    opts.views = vec![ViewKind::Front];
+    let (_, summary) =
+        generate_views_bytes(&bytes, "house.ply", "house", &opts, &mut NullSink).unwrap();
+    assert_eq!(summary.units_used.source, Unit::Foot);
+    assert!(
+        summary
+            .notes
+            .iter()
+            .any(|n| n.contains("explicit choice wins")),
+        "{:?}",
+        summary.notes
+    );
+}
+
+#[test]
+fn appearance_point_size_section_thickness_effects() {
+    let dir = test_files_dir();
+    let obj = std::fs::read(dir.join("test-house-mesh-meters.obj")).unwrap();
+    let render = |appearance: Appearance| {
+        let mut opts = small_options("m");
+        opts.appearance = appearance;
+        let (outputs, summary) =
+            generate_views_bytes(&obj, "house.obj", "house", &opts, &mut NullSink).unwrap();
+        (outputs[0].png.clone().unwrap(), summary)
+    };
+    let (color_png, _) = render(Appearance::Color);
+    let (plain_png, plain_summary) = render(Appearance::Plain);
+    let (line_png, line_summary) = render(Appearance::Line);
+    assert_ne!(color_png, plain_png, "plain differs from color");
+    assert_ne!(color_png, line_png, "line differs from color");
+    assert_ne!(plain_png, line_png);
+    assert!(plain_summary.render_description.contains("plain"));
+    assert!(line_summary.render_description.contains("linework"));
+
+    // Point size changes the rendered splats.
+    let e57 = std::fs::read(dir.join("test-house-points-meters.e57")).unwrap();
+    let render_points = |point_size: PointSize| {
+        let mut opts = small_options("m");
+        opts.size = 1024;
+        opts.views = vec![ViewKind::Front];
+        opts.png = true;
+        opts.dxf = false;
+        opts.point_size = point_size;
+        let (outputs, _) =
+            generate_views_bytes(&e57, "scan.e57", "scan", &opts, &mut NullSink).unwrap();
+        outputs[0].png.clone().unwrap()
+    };
+    assert_ne!(
+        render_points(PointSize::Small),
+        render_points(PointSize::Large),
+        "point size affects PNG"
+    );
+
+    // Section thickness gathers more slab points (DXF POINT count).
+    let cloud = cloud_ply();
+    let section_points = |thickness: Option<f64>| {
+        let mut opts = small_options("m");
+        opts.views = vec![];
+        opts.section = Some(2.0);
+        opts.section_thickness = thickness;
+        opts.png = false;
+        let (outputs, _) =
+            generate_views_bytes(&cloud, "cloud.ply", "cloud", &opts, &mut NullSink).unwrap();
+        let dxf = String::from_utf8(outputs[0].dxf.clone().unwrap()).unwrap();
+        dxf.matches("\nPOINT\n").count()
+    };
+    let thin = section_points(Some(0.01));
+    let thick = section_points(Some(2.5));
+    assert!(thick > thin, "thick slab {thick} > thin slab {thin}");
+    // Thickness without a section, and non-positive thickness, error.
+    let mut bad = small_options("m");
+    bad.section_thickness = Some(0.3);
+    let err = generate_views_bytes(&cloud, "cloud.ply", "cloud", &bad, &mut NullSink).unwrap_err();
+    assert!(
+        err.message.contains("--section-thickness needs"),
+        "{}",
+        err.message
+    );
+    let mut bad = small_options("m");
+    bad.section = Some(2.0);
+    bad.section_thickness = Some(0.0);
+    assert!(generate_views_bytes(&cloud, "cloud.ply", "cloud", &bad, &mut NullSink).is_err());
+}
+
+#[test]
+fn classification_and_intensity_coloring() {
+    // No RGB: classification colors automatically.
+    let mut text = String::from(
+        "ply\nformat ascii 1.0\nelement vertex 4\nproperty float x\nproperty float y\n\
+         property float z\nproperty int classification\nend_header\n",
+    );
+    for (x, class) in [(0.0, 2), (4.0, 6), (0.0, 9), (4.0, 5)] {
+        text += &format!(
+            "{x} {} {} {class}\n",
+            if class == 9 || class == 5 { 3.0 } else { 0.0 },
+            if class == 5 { 2.0 } else { 0.0 }
+        );
+    }
+    let mut opts = small_options("m");
+    opts.views = vec![ViewKind::Front];
+    let (outputs, summary) =
+        generate_views_bytes(text.as_bytes(), "cloud.ply", "cloud", &opts, &mut NullSink).unwrap();
+    assert!(
+        summary
+            .render_description
+            .contains("classification-colored"),
+        "{}",
+        summary.render_description
+    );
+    let dxf = String::from_utf8(outputs[0].dxf.clone().unwrap()).unwrap();
+    // True-color group 420 carries the class colors into the DXF.
+    assert!(dxf.contains("\n420\n"), "classification true color in DXF");
+
+    // No RGB/classification: intensity shading.
+    let text = text.replace("classification", "intensity");
+    let (_, summary) =
+        generate_views_bytes(text.as_bytes(), "cloud.ply", "cloud", &opts, &mut NullSink).unwrap();
+    assert!(
+        summary.render_description.contains("intensity-shaded"),
+        "{}",
+        summary.render_description
+    );
+
+    // Neither: plain.
+    let (_, summary) =
+        generate_views_bytes(&cloud_ply(), "cloud.ply", "cloud", &opts, &mut NullSink).unwrap();
+    assert!(
+        summary.render_description.contains("plain depth-shaded"),
+        "{}",
+        summary.render_description
+    );
+}
+
+#[test]
+fn malformed_and_unknown_inputs_error_formatted() {
+    let opts = small_options("m");
+    // Unknown format names the accepted list.
+    let err = generate_views_bytes(b"hello", "scan.xyz", "scan", &opts, &mut NullSink).unwrap_err();
+    assert_eq!(err.kind, ErrorKind::UnsupportedInput);
+    assert!(err.message.contains(".ply, .obj, .e57"), "{}", err.message);
+    // Malformed inputs of each scene format error (never panic).
+    for (label, bytes) in [
+        ("bad.glb", b"glTFgarbagegarbage".as_slice()),
+        ("bad.e57", b"ASTM-E57garbage".as_slice()),
+        ("bad.las", b"LASFgarbage".as_slice()),
+        ("bad.laz", b"LASFgarbage".as_slice()),
+        ("bad.obj", b"v not numbers here\nf 1 2 3\n".as_slice()),
+        (
+            "bad.ply",
+            b"ply\nformat ascii 1.0\nelement vertex 1\n".as_slice(),
+        ),
+    ] {
+        assert!(
+            generate_views_bytes(bytes, label, "bad", &opts, &mut NullSink).is_err(),
+            "{label} malformed must error"
+        );
+    }
+    // OBJ without MTL beside it (bytes path): views still generate,
+    // plain shading noted — not an error.
+    let obj = b"# units: meters\nv 0 0 0\nv 2 0 0\nv 2 1 0\nv 0 1 0\n\
+                v 0 0 1\nv 2 0 1\nv 2 1 1\nv 0 1 1\nmtllib missing.mtl\n\
+                usemtl wall\nf 1 2 3 4\nf 5 8 7 6\nf 1 5 6 2\nf 2 6 7 3\n\
+                f 3 7 8 4\nf 4 8 5 1\n";
+    let mut declared = ViewsOptions::declared(None);
+    declared.size = 128;
+    declared.views = vec![ViewKind::Front];
+    let (_, summary) =
+        generate_views_bytes(obj, "box.obj", "box", &declared, &mut NullSink).unwrap();
+    assert!(
+        summary.notes.iter().any(|n| n.contains("missing.mtl")),
+        "{:?}",
+        summary.notes
+    );
+}

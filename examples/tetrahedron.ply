@@ -1,6 +1,6 @@
 ply
 format ascii 1.0
-comment PlyForge example mesh (tetrahedron, vertex colors)
+comment ScanForge example mesh (tetrahedron, vertex colors)
 element vertex 4
 property float x
 property float y

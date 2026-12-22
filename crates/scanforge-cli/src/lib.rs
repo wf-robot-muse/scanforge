@@ -35,9 +35,9 @@ use std::time::Instant;
 
 use scanforge_core::{
     convert_hub_file, help_text, inspect_any_file, parse_formats, parse_view_formats, thousands,
-    views_job_file, ConvertOptions, Destination, ErrorKind, HubOptions, HubSummary, InputFormat,
-    Mode, OutFormat, PlyError, Progress, ProgressSink, Reduce, Unit, Units, ViewKind, ViewsOptions,
-    VERSION,
+    views_job_file, Appearance, ConvertOptions, Destination, ErrorKind, HubOptions, HubSummary,
+    Mode, OutFormat, PlyError, PointSize, Progress, ProgressSink, Reduce, SampleSpacing, Unit,
+    Units, ViewKind, ViewsOptions, VERSION,
 };
 
 /// Which face of the single dual-mode ScanForge file to run.
@@ -80,7 +80,7 @@ impl Command {
                 "scanforge [convert] [OPTIONS] <input> [more ...] -u <units> \
                  [--to autocad|recap|3dsmax | -f dxf,obj,glb,e57,las]"
             }
-            Command::Views => "scanforge views <input.ply> [more.ply ...] -u <units> [OPTIONS]",
+            Command::Views => "scanforge views [OPTIONS] <input> [...]  (PLY/OBJ/E57/LAS/LAZ/GLB; -u unless the file declares units)",
             Command::Inspect => "scanforge inspect <file> [more ...] [-q]",
         }
     }
@@ -102,6 +102,7 @@ impl Command {
                 "--format",
                 "--mode",
                 "--reduce",
+                "--sample-spacing",
                 "--units",
                 "--restart",
                 "--quiet",
@@ -113,7 +114,10 @@ impl Command {
                 "--format",
                 "--views",
                 "--section",
+                "--section-thickness",
                 "--size",
+                "--appearance",
+                "--point-size",
                 "--no-dimensions",
                 "--reduce",
                 "--units",
@@ -128,7 +132,7 @@ impl Command {
     fn short_forms(self) -> &'static str {
         match self {
             Command::Convert => "-u -o -f -m -r -q -h -? -V",
-            Command::Views => "-u -o -f -r -q -h -? -V",
+            Command::Views => "-u -o -f -r -a -p -q -h -? -V",
             Command::Inspect => "-q -h -? -V",
         }
     }
@@ -227,6 +231,7 @@ struct Args {
     formats: Option<Vec<OutFormat>>,
     mode: Mode,
     reduce: Option<Reduce>,
+    sample_spacing: SampleSpacing,
     units: Option<Units>,
     restart: bool,
     quiet: bool,
@@ -246,8 +251,11 @@ struct ViewsArgs {
     png: bool,
     dxf: bool,
     section: Option<f64>,
+    section_thickness: Option<f64>,
     size: u32,
     dimensions: bool,
+    appearance: Appearance,
+    point_size: PointSize,
     reduce: Option<Reduce>,
     units: Option<Units>,
     quiet: bool,
@@ -333,6 +341,7 @@ fn parse_args(argv: &[String]) -> Result<Parsed, PlyError> {
         formats: None,
         mode: Mode::Auto,
         reduce: None,
+        sample_spacing: SampleSpacing::Default,
         units: None,
         restart: false,
         quiet: false,
@@ -404,6 +413,11 @@ fn parse_args(argv: &[String]) -> Result<Parsed, PlyError> {
                 args.reduce =
                     Some(Reduce::parse(&value).map_err(|e| option_error(Command::Convert, e))?);
             }
+            "--sample-spacing" => {
+                let value = take_value("--sample-spacing")?;
+                args.sample_spacing =
+                    SampleSpacing::parse(&value).map_err(|e| option_error(Command::Convert, e))?;
+            }
             "-u" | "--units" => {
                 let value = take_value("--units")?;
                 args.units =
@@ -459,6 +473,7 @@ fn example_value(switch: &str) -> &'static str {
         "--format" => "dxf,e57",
         "--mode" => "auto",
         "--reduce" => "25%",
+        "--sample-spacing" => "5mm",
         "--units" => "m",
         _ => "value",
     }
@@ -477,24 +492,6 @@ fn resolve_units(
     explicit: Option<Units>,
     input: &Path,
 ) -> Result<(Units, Option<Unit>), PlyError> {
-    // Views are PLY-only (the views engine loads PLY); name that
-    // limit plainly instead of failing inside the PLY parser.
-    if command == Command::Views {
-        if let Some(format) = InputFormat::from_label(&input.display().to_string()) {
-            if format != InputFormat::Ply {
-                return Err(PlyError::unsupported_input(format!(
-                    "Views are generated from PLY files only, and {} is {}. \
-                     Convert it for its destination with 'scanforge convert {} \
-                     --to autocad -u <units>', or export a PLY from the source \
-                     application (Metashape, Geomagic, Blender, ZBrush) and run \
-                     views on the PLY.",
-                    input.display(),
-                    format.label(),
-                    input.display()
-                )));
-            }
-        }
-    }
     if let Some(units) = explicit {
         return Ok((units, None));
     }
@@ -526,7 +523,7 @@ fn run(args: &Args) -> i32 {
         let error = usage_error(
             Command::Convert,
             "No input files given. Name at least one input file to convert \
-             (.ply, .obj, .e57, .las, or .glb).",
+             (.ply, .obj, .e57, .las, .laz, or .glb).",
         );
         eprintln!("Error: {}", error.message);
         return error.kind.exit_code();
@@ -590,6 +587,7 @@ fn run(args: &Args) -> i32 {
                 reduce: args.reduce,
                 restart: args.restart,
             },
+            sample_spacing: args.sample_spacing,
         };
         let mut bar = ProgressBar::new(args.quiet, index + 1, total, input);
         let started = Instant::now();
@@ -822,6 +820,13 @@ fn summary_line(input: &Path, options: &HubOptions, job: &HubSummary, elapsed_se
             thousands(counts.vertices_out),
             thousands(counts.faces_out)
         );
+        if counts.sampled_points > 0 {
+            text += &format!(
+                ", {} sampled points ({} mm spacing)",
+                thousands(counts.sampled_points),
+                counts.sample_spacing_m.unwrap_or(0.0) * 1000.0
+            );
+        }
     } else {
         text += &format!(", {} points out", thousands(counts.points_out));
     }
@@ -1016,7 +1021,7 @@ fn run_inspect(args: &InspectArgs) -> i32 {
         let error = usage_error(
             Command::Inspect,
             "No input files given. Name at least one file to inspect \
-             (.ply, .obj, .e57, .las, or .glb).",
+             (.ply, .obj, .e57, .las, .laz, or .glb).",
         );
         eprintln!("Error: {}", error.message);
         return error.kind.exit_code();
@@ -1061,8 +1066,11 @@ fn parse_views_args(argv: &[String]) -> Result<Parsed, PlyError> {
         png: true,
         dxf: true,
         section: None,
+        section_thickness: None,
         size: 2048,
         dimensions: true,
+        appearance: Appearance::Color,
+        point_size: PointSize::Auto,
         reduce: None,
         units: None,
         quiet: false,
@@ -1143,6 +1151,29 @@ fn parse_views_args(argv: &[String]) -> Result<Parsed, PlyError> {
                     )
                 })?;
             }
+            "--section-thickness" => {
+                let value = take_value("--section-thickness", "0.3")?;
+                args.section_thickness = Some(value.trim().parse::<f64>().map_err(|_| {
+                    option_error(
+                        Command::Views,
+                        PlyError::invalid_option(format!(
+                            "Cannot read --section-thickness value \"{value}\". \
+                                 Give the total slab thickness in target units, e.g. \
+                                 --section 1.2 --section-thickness 0.3."
+                        )),
+                    )
+                })?);
+            }
+            "-a" | "--appearance" => {
+                let value = take_value("--appearance", "color")?;
+                args.appearance =
+                    Appearance::parse(&value).map_err(|e| option_error(Command::Views, e))?;
+            }
+            "-p" | "--point-size" => {
+                let value = take_value("--point-size", "auto")?;
+                args.point_size =
+                    PointSize::parse(&value).map_err(|e| option_error(Command::Views, e))?;
+            }
             "--no-dimensions" => args.dimensions = false,
             "-r" | "--reduce" => {
                 let value = take_value("--reduce", "25%")?;
@@ -1169,7 +1200,7 @@ fn run_views(args: &ViewsArgs) -> i32 {
     if args.inputs.is_empty() {
         let error = usage_error(
             Command::Views,
-            "No input files given. Name at least one .ply file to generate views from.",
+            "No input files given. Name at least one input file (.ply, .obj, .e57, .las, .laz, or .glb) to generate views from.",
         );
         eprintln!("Error: {}", error.message);
         return error.kind.exit_code();
@@ -1182,36 +1213,29 @@ fn run_views(args: &ViewsArgs) -> i32 {
         }
     };
 
-    // Units gate, per file: explicit -u, else the file's declared
-    // units, else the missing-units error for that file.
-    let units_per_file: Vec<Result<(Units, Option<Unit>), PlyError>> = inputs
-        .iter()
-        .map(|input| resolve_units(Command::Views, args.units, input))
-        .collect();
-
+    // Units resolve per file inside the core views engine: explicit
+    // -u wins, else units declared in the file (E57/GLB meters by
+    // spec), else a formatted missing-units error for that file only.
+    // One bad file does not stop the batch.
     let total = inputs.len();
     let mut failures: Vec<(PathBuf, PlyError)> = Vec::new();
     let mut done = 0usize;
-    for (index, (input, units_result)) in inputs.iter().zip(units_per_file.iter()).enumerate() {
-        let (units, declared) = match units_result {
-            Ok(pair) => *pair,
-            Err(error) => {
-                print_file_error(Command::Views, error);
-                failures.push((input.clone(), error.clone()));
-                continue;
-            }
+    for (index, input) in inputs.iter().enumerate() {
+        let mut options = match args.units {
+            Some(units) => ViewsOptions::new(units),
+            None => ViewsOptions::declared(None),
         };
-        let options = ViewsOptions {
-            units,
-            views: args.views.clone(),
-            png: args.png,
-            dxf: args.dxf,
-            section: args.section,
-            size: args.size,
-            dimensions: args.dimensions,
-            reduce: args.reduce,
-            previews: false,
-        };
+        options.views = args.views.clone();
+        options.png = args.png;
+        options.dxf = args.dxf;
+        options.section = args.section;
+        options.section_thickness = args.section_thickness;
+        options.size = args.size;
+        options.dimensions = args.dimensions;
+        options.appearance = args.appearance;
+        options.point_size = args.point_size;
+        options.reduce = args.reduce;
+        options.previews = false;
         let output_root = args.output.as_ref().map(PathBuf::from);
         let mut bar = ProgressBar::new(args.quiet, index + 1, total, input);
         match views_job_file(input, output_root.as_deref(), &options, &mut bar) {
@@ -1219,9 +1243,6 @@ fn run_views(args: &ViewsArgs) -> i32 {
                 bar.finish();
                 done += 1;
                 if !args.quiet {
-                    if let Some(unit) = declared {
-                        println!("{}", declared_units_notice(unit));
-                    }
                     let kind = match summary.mode_used {
                         Mode::Mesh => format!("mesh, {} faces", thousands(summary.faces_in)),
                         _ => format!("point cloud, {} points", thousands(summary.vertices_in)),
@@ -1231,11 +1252,11 @@ fn run_views(args: &ViewsArgs) -> i32 {
                         input.display(),
                         kind,
                         thousands(summary.vertices_in),
-                        units.describe()
+                        summary.units_used.describe()
                     );
                     println!(
                         "Overall dimensions: {} (auto-aligned to principal axes).",
-                        summary.dimensions_line(units)
+                        summary.dimensions_line(summary.units_used)
                     );
                     println!(
                         "Wrote {} files in {} ({} total, {:.2}s):",
@@ -1487,5 +1508,117 @@ mod tests {
         assert_eq!(edit_distance("--units", "--units"), 0);
         assert_eq!(edit_distance("--unit", "--units"), 1);
         assert!(edit_distance("--bogus", "--units") > 3);
+    }
+    #[test]
+    fn views_new_switches_parse() {
+        let parsed = parse_args(&argv(&[
+            "views",
+            "house.obj",
+            "scan.e57",
+            "cloud.laz",
+            "model.glb",
+            "--appearance",
+            "line",
+            "-p",
+            "large",
+            "--section",
+            "1.2",
+            "--section-thickness=0.3",
+        ]))
+        .unwrap();
+        match parsed {
+            Parsed::Views(args) => {
+                assert_eq!(args.inputs.len(), 4);
+                assert_eq!(args.appearance, Appearance::Line);
+                assert_eq!(args.point_size, PointSize::Large);
+                assert_eq!(args.section, Some(1.2));
+                assert_eq!(args.section_thickness, Some(0.3));
+                assert!(args.units.is_none(), "no -u: declared units per file");
+            }
+            _ => panic!("expected views"),
+        }
+        // Short aliases + invalid values are formatted errors.
+        let parsed = parse_args(&argv(&[
+            "views",
+            "a.las",
+            "-a",
+            "plain",
+            "--point-size",
+            "small",
+        ]))
+        .unwrap();
+        match parsed {
+            Parsed::Views(args) => {
+                assert_eq!(args.appearance, Appearance::Plain);
+                assert_eq!(args.point_size, PointSize::Small);
+            }
+            _ => panic!("expected views"),
+        }
+        let err = parse_args(&argv(&["views", "a.ply", "--appearance", "sparkly"]))
+            .err()
+            .unwrap();
+        assert!(
+            err.message.contains("--appearance color"),
+            "{}",
+            err.message
+        );
+        let err = parse_args(&argv(&["views", "a.ply", "--point-size", "huge"]))
+            .err()
+            .unwrap();
+        assert!(err.message.contains("--point-size auto"), "{}", err.message);
+        let err = parse_args(&argv(&["views", "a.ply", "--section-thickness", "thick"]))
+            .err()
+            .unwrap();
+        assert!(
+            err.message.contains("--section-thickness"),
+            "{}",
+            err.message
+        );
+    }
+
+    #[test]
+    fn sample_spacing_switch_parses() {
+        for (value, want) in [
+            ("5mm", Some(0.005)),
+            ("50", Some(0.05)),
+            ("1cm", Some(0.01)),
+            ("off", None),
+        ] {
+            let parsed = parse_args(&argv(&[
+                "house.ply",
+                "--to",
+                "recap",
+                "-u",
+                "m",
+                "--sample-spacing",
+                value,
+            ]))
+            .unwrap();
+            match parsed {
+                Parsed::Run(args) => assert_eq!(args.sample_spacing.spacing_m(), want),
+                _ => panic!("expected convert"),
+            }
+        }
+        // Default when absent; invalid value is a formatted error;
+        // typo suggests the real switch.
+        match parse_args(&argv(&["house.ply", "-u", "m"])).unwrap() {
+            Parsed::Run(args) => {
+                assert_eq!(args.sample_spacing, SampleSpacing::Default)
+            }
+            _ => panic!("expected convert"),
+        }
+        let err = parse_args(&argv(&["house.ply", "--sample-spacing", "banana"]))
+            .err()
+            .unwrap();
+        assert_eq!(err.kind, ErrorKind::InvalidOption);
+        assert!(err.message.contains("--sample-spacing"), "{}", err.message);
+        let err = parse_args(&argv(&["house.ply", "--sample-spacign", "5mm"]))
+            .err()
+            .unwrap();
+        assert!(
+            err.message.contains("Did you mean --sample-spacing?"),
+            "{}",
+            err.message
+        );
     }
 }

@@ -21,7 +21,7 @@
 // Engine loaded dynamically: if the WASM module fails to load, the UI
 // (including every help button) must still work — a static import
 // failure would kill the whole script before any handler registers.
-let init, convert_hub, inspect_any, views_ply, help_topics, version;
+let init, convert_hub, inspect_any, views_any, help_topics, version;
 
 const els = {
   dropzone: document.getElementById("dropzone"),
@@ -39,12 +39,17 @@ const els = {
   moreBody: document.getElementById("more-body"),
   mode: document.getElementById("mode"),
   modeField: document.getElementById("mode-field"),
+  sampleField: document.getElementById("sample-field"),
+  sampleSpacing: document.getElementById("sample-spacing"),
   reduceKind: document.getElementById("reduce-kind"),
   reduceValue: document.getElementById("reduce-value"),
   viewsOptions: document.getElementById("views-options"),
   viewChips: document.getElementById("view-chips"),
   sectionHeight: document.getElementById("section-height"),
+  sectionThickness: document.getElementById("section-thickness"),
   imageSize: document.getElementById("image-size"),
+  appearance: document.getElementById("appearance"),
+  pointSize: document.getElementById("point-size"),
   fmtPng: document.getElementById("fmt-png"),
   fmtDxf: document.getElementById("fmt-dxf"),
   optDimensions: document.getElementById("opt-dimensions"),
@@ -245,6 +250,30 @@ function applyDeclaredUnits(info) {
 function descriptionWithUnits(description, code) {
   if (!code || /units:/i.test(description)) return description;
   return `${description} · Units: ${UNIT_NAMES[code]} (from file)`;
+}
+
+// Views metadata line: name the render type (shaded faces / textured
+// faces / points) and call out undeclared units (LAS/LAZ) so the
+// choice below is obviously required. Derived from the core inspect
+// description; the stored description itself is unchanged.
+function displayDescription(file) {
+  let text = String(file.description || "");
+  text = text.replace(
+    /units: not declared/i,
+    "units: not declared — choose below"
+  );
+  if (appMode === "views" && file.ok && !/views:/i.test(text)) {
+    let render = "points";
+    if (/\bmesh\b/i.test(text)) {
+      render =
+        /UV \+ texture/i.test(text) ||
+        (/\btexture\b/i.test(text) && !/no texture/i.test(text))
+          ? "textured faces"
+          : "shaded faces";
+    }
+    text = `${text} · views: ${render}`;
+  }
+  return text;
 }
 
 // --- Progress/output overlay + execution history (v0.5.0) ----------------
@@ -530,6 +559,8 @@ function setAppMode(mode) {
   els.viewsOptions.hidden = mode !== "views";
   els.destinationCard.hidden = mode === "views";
   els.modeField.hidden = mode === "views";
+  els.sampleField.hidden = mode === "views";
+  renderFiles();
   refreshConvertEnabled();
 }
 
@@ -543,7 +574,7 @@ els.viewChips.addEventListener("click", (event) => {
   chip.setAttribute("aria-pressed", String(chip.classList.contains("on")));
   refreshConvertEnabled();
 });
-for (const el of [els.fmtPng, els.fmtDxf, els.sectionHeight]) {
+for (const el of [els.fmtPng, els.fmtDxf, els.sectionHeight, els.sectionThickness]) {
   el.addEventListener("input", refreshConvertEnabled);
   el.addEventListener("change", refreshConvertEnabled);
 }
@@ -568,8 +599,8 @@ function renderFiles() {
     name.title = entry.name;
     const desc = document.createElement("span");
     desc.className = entry.ok ? "desc" : "desc bad";
-    desc.textContent = entry.description;
-    desc.title = entry.description;
+    desc.textContent = displayDescription(entry);
+    desc.title = displayDescription(entry);
     const remove = document.createElement("button");
     remove.className = "remove";
     remove.type = "button";
@@ -668,6 +699,9 @@ function unitsString() {
   const source = els.unitsSource.value;
   const target = els.unitsTarget.value;
   if (!source) return "";
+  // Declared-in-file source (Views): "" keeps the declared unit,
+  // ":ft" scales from the declared unit to the output unit.
+  if (source === "declared") return target ? `:${target}` : "";
   return target && target !== source ? `${source}:${target}` : source;
 }
 
@@ -793,7 +827,7 @@ els.convert.addEventListener("click", async () => {
       };
       if (appMode === "views") {
         const base = entry.name.replace(/\.[^.]+$/, "");
-        const result = views_ply(
+        const result = views_any(
           bytes,
           entry.name,
           base,
@@ -806,6 +840,9 @@ els.convert.addEventListener("click", async () => {
           Number(els.imageSize.value),
           els.optDimensions.checked,
           reduceString(),
+          els.appearance.value,
+          els.pointSize.value,
+          els.sectionThickness.value.trim(),
           onProgress,
         );
         download(`${base}_views.zip`, result.zip, "application/zip");
@@ -835,6 +872,7 @@ els.convert.addEventListener("click", async () => {
         els.destination.value === "custom"
           ? selectedCustomFormats().join(",")
           : "",
+        els.sampleSpacing.value.trim(),
         onProgress,
       );
       const base = entry.name.replace(/\.[^.]+$/, "");
@@ -1038,7 +1076,7 @@ initPromise = (async () => {
   try {
     const wasm = await import("./pkg/scanforge_wasm.js");
     init = wasm.default;
-    ({ convert_hub, inspect_any, views_ply, help_topics, version } = wasm);
+    ({ convert_hub, inspect_any, views_any, help_topics, version } = wasm);
     await init();
     wasmReady = true;
     els.about.textContent =

@@ -1,5 +1,14 @@
 //! Six principal orthogonal views (front/back/left/right/top/bottom)
-//! plus an optional section cut, from a PLY mesh or point cloud.
+//! plus an optional section cut, from any hub input — PLY, OBJ+MTL,
+//! E57, LAS, LAZ, or GLB, mesh or point cloud. PLY loads through the
+//! streaming reader; the other formats load through the hub scene
+//! loaders ([`crate::inspect::load_scene_file`] /
+//! [`crate::inspect::load_scene_bytes`]), which already combine
+//! multi-scan E57 and multi-mesh GLB into one scene, so one combined
+//! view set is produced. Meshes render shaded faces (full texture by
+//! default, else material/face/vertex color); point clouds render
+//! colored points (RGB, else classification colors, else intensity
+//! shading, else plain depth shading).
 //!
 //! The model is auto-aligned to its principal axes (PCA of the vertex
 //! distribution), then each view is an orthographic projection at a
@@ -37,8 +46,10 @@ use crate::convert::{thousands, Mode, Progress, ProgressSink, Reduce, Stage};
 use crate::dxf::{self, CountingWriter, TextAlign};
 use crate::error::{input_io_error, output_io_error, ErrorKind, PlyError, Result};
 use crate::image::{Canvas, Rgb};
+use crate::inspect::{load_scene_bytes, load_scene_file, InputFormat};
+use crate::model::Scene;
 use crate::ply::{PlyReader, Source};
-use crate::units::Units;
+use crate::units::{Unit, Units};
 
 /// Records read per chunk while loading.
 const CHUNK: usize = 8192;
@@ -185,13 +196,128 @@ impl ViewKind {
     }
 }
 
-/// Options for one views run. Units are required, exactly as for
-/// conversion — dimensions are meaningless without them.
+/// How PNG views are colored (`--appearance`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Appearance {
+    /// Color/texture as in the file (default): full texture, else
+    /// material/face/vertex color; points RGB, else classification
+    /// colors, else intensity shading.
+    #[default]
+    Color,
+    /// Plain shading only: flat-shaded faces / depth-shaded points,
+    /// ignoring file color and texture.
+    Plain,
+    /// Linework only: visible mesh edges / ink points on white.
+    /// (DXF views are always linework.)
+    Line,
+}
+
+impl Appearance {
+    /// CLI/GUI name (`color`, `plain`, `line`).
+    pub fn name(self) -> &'static str {
+        match self {
+            Appearance::Color => "color",
+            Appearance::Plain => "plain",
+            Appearance::Line => "line",
+        }
+    }
+
+    /// Parse `--appearance` (aliases: `colour`, `texture`, `shaded`,
+    /// `lines`, `wireframe`).
+    pub fn parse(text: &str) -> Result<Appearance> {
+        match text.trim().to_ascii_lowercase().as_str() {
+            "color" | "colour" | "texture" | "textured" => Ok(Appearance::Color),
+            "plain" | "shaded" | "shading" => Ok(Appearance::Plain),
+            "line" | "lines" | "linework" | "wireframe" => Ok(Appearance::Line),
+            other => Err(PlyError::invalid_option(format!(
+                "Unknown appearance \"{other}\". Use --appearance color (color/texture \
+                 as in the file, the default), --appearance plain (plain shading), or \
+                 --appearance line (linework only)."
+            ))),
+        }
+    }
+}
+
+/// Point rendering size (`--point-size`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PointSize {
+    /// Sized by density (default): sparse clouds get large points,
+    /// dense clouds single pixels.
+    #[default]
+    Auto,
+    /// Single pixels.
+    Small,
+    /// Medium splats.
+    Medium,
+    /// Large splats.
+    Large,
+}
+
+impl PointSize {
+    /// CLI/GUI name (`auto`, `small`, `medium`, `large`).
+    pub fn name(self) -> &'static str {
+        match self {
+            PointSize::Auto => "auto",
+            PointSize::Small => "small",
+            PointSize::Medium => "medium",
+            PointSize::Large => "large",
+        }
+    }
+
+    /// Parse `--point-size`.
+    pub fn parse(text: &str) -> Result<PointSize> {
+        match text.trim().to_ascii_lowercase().as_str() {
+            "auto" => Ok(PointSize::Auto),
+            "small" | "s" => Ok(PointSize::Small),
+            "medium" | "med" | "m" => Ok(PointSize::Medium),
+            "large" | "l" => Ok(PointSize::Large),
+            other => Err(PlyError::invalid_option(format!(
+                "Unknown point size \"{other}\". Use --point-size auto (by density, \
+                 the default), small, medium, or large."
+            ))),
+        }
+    }
+
+    /// Splat radius in pixels for a cloud of `count` points rendered
+    /// at PNG long edge `size`.
+    fn radius(self, count: usize, size: u32) -> i32 {
+        match self {
+            PointSize::Small => 0,
+            PointSize::Medium => ((size / 1024) as i32).max(1),
+            PointSize::Large => ((size / 600) as i32).max(2),
+            PointSize::Auto => {
+                if size < 1024 {
+                    0
+                } else if count < 5_000 {
+                    2
+                } else if count < 50_000 {
+                    1
+                } else {
+                    0
+                }
+            }
+        }
+    }
+}
+
+/// Options for one views run. Units follow the conversion rule:
+/// an explicit choice wins, else units declared in the file (E57/GLB
+/// declare meters by spec), else a formatted missing-units error for
+/// that file — dimensions are meaningless without them.
 #[derive(Debug, Clone)]
 pub struct ViewsOptions {
-    /// Declared units (required). Label-only keeps coordinates and
-    /// labels dimensions in that unit; `source:target` scales first.
+    /// Explicit units, when `units_explicit` is true. Label-only
+    /// keeps coordinates and labels dimensions in that unit;
+    /// `source:target` scales first. When `units_explicit` is false
+    /// the file's declared units are the source, and `units.target`
+    /// is the output unit only when `scale_to_target` is true
+    /// (otherwise output stays in the declared unit, unchanged).
     pub units: Units,
+    /// True when the user explicitly chose units (CLI `-u`, GUI
+    /// dropdowns); explicit units always win over the file's.
+    pub units_explicit: bool,
+    /// With declared source units, scale output to `units.target`.
+    pub scale_to_target: bool,
     /// Which of the six views to generate (default: all six).
     pub views: Vec<ViewKind>,
     /// Write PNG renders.
@@ -209,6 +335,16 @@ pub struct ViewsOptions {
     pub reduce: Option<Reduce>,
     /// Also render small preview PNGs into the summary (GUI thumbnails).
     pub previews: bool,
+    /// PNG coloring (`--appearance`, default color/texture).
+    pub appearance: Appearance,
+    /// Point splat size (`--point-size`, default auto).
+    pub point_size: PointSize,
+    /// Section slab thickness in target units (`--section-thickness`):
+    /// total thickness centered on the cut. Point clouds gather slab
+    /// points; meshes also draw the slab-bound cuts faintly. `None`
+    /// keeps the default thin slab (2% of height, points only).
+    /// Requires `section`.
+    pub section_thickness: Option<f64>,
 }
 
 impl ViewsOptions {
@@ -217,6 +353,8 @@ impl ViewsOptions {
     pub fn new(units: Units) -> Self {
         ViewsOptions {
             units,
+            units_explicit: true,
+            scale_to_target: false,
             views: ViewKind::SIX.to_vec(),
             png: true,
             dxf: true,
@@ -225,6 +363,80 @@ impl ViewsOptions {
             dimensions: true,
             reduce: None,
             previews: false,
+            appearance: Appearance::Color,
+            point_size: PointSize::Auto,
+            section_thickness: None,
+        }
+    }
+
+    /// Defaults using each file's declared units (E57/GLB meters by
+    /// spec; PLY/OBJ header declaration; LAS/LAZ only when carried).
+    /// `target` scales the output to that unit; `None` keeps the
+    /// declared unit unchanged. A file declaring no units is a
+    /// formatted missing-units error.
+    pub fn declared(target: Option<Unit>) -> Self {
+        let mut options = ViewsOptions::new(Units::label_only(target.unwrap_or(Unit::Meter)));
+        options.units_explicit = false;
+        options.scale_to_target = target.is_some();
+        options
+    }
+
+    /// Resolve the units for one file: explicit wins, else the
+    /// file's declaration, else the formatted missing-units error
+    /// naming the file and the remedy. Returns the units to render
+    /// with plus a report note when the declaration was used (or
+    /// overridden).
+    pub fn resolve_units(
+        &self,
+        declared: Option<Unit>,
+        label: &str,
+    ) -> Result<(Units, Option<String>)> {
+        if self.units_explicit {
+            let note = match declared {
+                Some(unit) if unit != self.units.source => Some(format!(
+                    "Units: {} (explicit choice wins over the {} declared in the file).",
+                    self.units.describe(),
+                    unit.name()
+                )),
+                _ => None,
+            };
+            return Ok((self.units, note));
+        }
+        match declared {
+            Some(unit) => {
+                if self.scale_to_target {
+                    Ok((
+                        Units {
+                            source: unit,
+                            target: self.units.target,
+                        },
+                        Some(format!(
+                            "Units: {} (declared in file) scaled to {}.",
+                            unit.name(),
+                            self.units.target.name()
+                        )),
+                    ))
+                } else {
+                    Ok((
+                        Units::label_only(unit),
+                        Some(format!(
+                            "Units: {} (declared in file) — output unchanged.",
+                            unit.name()
+                        )),
+                    ))
+                }
+            }
+            None => Err(PlyError::new(
+                ErrorKind::MissingUnits,
+                format!(
+                    "Units are not declared in {label}, and no -u was given. \
+                     ScanForge never guesses units. Re-run with the units the file \
+                     was written in, for example:\n    scanforge views {label} -u m\n\
+                     (E57 and GLB declare meters by spec and need no -u; PLY/OBJ \
+                     declare units in a header comment, LAS/LAZ only when the file \
+                     carries them.) Run scanforge views -? for all switches."
+                ),
+            )),
         }
     }
 
@@ -250,6 +462,24 @@ impl ViewsOptions {
                  long edge). The default is 2048.",
                 self.size
             )));
+        }
+        if let Some(t) = self.section_thickness {
+            if self.section.is_none() {
+                return Err(PlyError::invalid_option(
+                    "--section-thickness needs a section cut to thicken: add \
+                     --section <height> (the slab is centered on that cut), or drop \
+                     --section-thickness."
+                        .to_string(),
+                ));
+            }
+            if !t.is_finite() || t <= 0.0 {
+                return Err(PlyError::invalid_option(format!(
+                    "--section-thickness {t} is not a valid slab thickness. Give the \
+                     total thickness in target units, e.g. --section 1.2 \
+                     --section-thickness 0.3 gathers points within 0.15 either side \
+                     of the 1.2 cut."
+                )));
+            }
         }
         if let Some(h) = self.section {
             if !h.is_finite() || h < 0.0 {
@@ -335,8 +565,16 @@ pub struct ViewsSummary {
     /// Small preview PNGs `(view name, bytes)` when requested.
     pub previews: Vec<(String, Vec<u8>)>,
     /// Honest-limits notes (front ambiguity, achieved reduction,
-    /// empty section, ...).
+    /// empty section, ...). Includes the units-resolution and
+    /// "Views rendered from:" lines, so job reports carry them.
     pub notes: Vec<String>,
+    /// Units actually rendered with (explicit or declared-resolved).
+    pub units_used: Units,
+    /// Source format label (`PLY`, `OBJ`, `E57`, `LAS`, `LAZ`, `GLB`).
+    pub source_format: String,
+    /// What was rendered, e.g. `OBJ mesh, textured faces` or
+    /// `LAZ point cloud, classification-colored points, point size auto`.
+    pub render_description: String,
     /// Wall-clock seconds.
     pub elapsed_secs: f64,
 }
@@ -406,6 +644,21 @@ struct Model {
     vertices_in: u64,
     faces_in: u64,
     notes: Vec<String>,
+    /// Source format label (`PLY`, `OBJ`, ...).
+    source_format: String,
+    /// Per-triangle texture coordinates (empty when untextured).
+    face_uvs: Vec<[[f32; 2]; 3]>,
+    /// Per-triangle index into `textures`, when textured.
+    face_texture: Vec<Option<usize>>,
+    /// Decoded texture images (full texture rendering).
+    textures: Vec<DecodedTexture>,
+    /// How point/face color was sourced, for the render description:
+    /// `vertex color`, `material color`, `texture`, `RGB`,
+    /// `classification`, `intensity`, or `plain`.
+    color_source: &'static str,
+    /// Vertices not referenced by any face (combined mesh+points
+    /// scenes render these as points alongside the faces).
+    loose_points: Vec<u32>,
 }
 
 fn pack_color(color: Option<[u8; 3]>) -> u32 {
@@ -672,6 +925,7 @@ fn refine_alignment(positions: &mut [[f32; 3]]) {
 fn load_model<R: Read + Seek>(
     reader: &mut PlyReader<R>,
     options: &ViewsOptions,
+    texture_bytes: Option<&[u8]>,
     sink: &mut dyn ProgressSink,
 ) -> Result<Model> {
     let header = reader.header.clone();
@@ -745,6 +999,15 @@ fn load_model<R: Read + Seek>(
     let mut chunk = Vec::with_capacity(CHUNK);
     let mut positions: Vec<[f32; 3]> = Vec::new();
     let mut colors: Vec<u32> = Vec::new();
+    // Point color fallback data, collected only when needed: a point
+    // cloud with no RGB colors by classification, else intensity.
+    let want_point_fallback =
+        !is_mesh && !header.has_vertex_color() && options.appearance == Appearance::Color;
+    let mut classifications: Vec<Option<i64>> = Vec::new();
+    let mut intensities: Vec<Option<f64>> = Vec::new();
+    // Vertex UVs by original index, only for a textured mesh.
+    let want_uv = is_mesh && header.has_uv() && options.appearance == Appearance::Color;
+    let mut vertex_uvs: Vec<Option<[f32; 2]>> = Vec::new();
     // Mesh-reduce clustering state.
     let mut cluster_of: Vec<u32> = Vec::new();
     let mut cluster_sums: Vec<([f64; 3], [f64; 3], u64)> = Vec::new();
@@ -807,11 +1070,22 @@ fn load_model<R: Read + Seek>(
                 if vertex_index as f64 >= next_keep {
                     positions.push(p);
                     colors.push(pack_color(v.color));
+                    if want_point_fallback {
+                        classifications.push(extra_classification(&v.extras));
+                        intensities.push(extra_intensity(&v.extras));
+                    }
                     next_keep += stride;
                 }
             } else {
                 positions.push(p);
                 colors.push(pack_color(v.color));
+                if want_point_fallback {
+                    classifications.push(extra_classification(&v.extras));
+                    intensities.push(extra_intensity(&v.extras));
+                }
+            }
+            if want_uv {
+                vertex_uvs.push(v.uv.map(|uv| [uv[0] as f32, uv[1] as f32]));
             }
             vertex_index += 1;
         }
@@ -864,6 +1138,7 @@ fn load_model<R: Read + Seek>(
     // vertex count (untrusted input rule).
     let mut faces: Vec<[u32; 3]> = Vec::new();
     let mut face_colors: Vec<u32> = Vec::new();
+    let mut face_uvs: Vec<[[f32; 2]; 3]> = Vec::new();
     if is_mesh {
         let face_element = header.face_element.expect("mesh has face element");
         reader.seek_element(face_element, 0)?;
@@ -910,6 +1185,23 @@ fn load_model<R: Read + Seek>(
                     }
                     faces.push(tri);
                     face_colors.push(pack_color(face.color));
+                    if want_uv {
+                        let corner = |k: usize| -> [f32; 2] {
+                            if face.texcoords.len() == face.indices.len() * 2 {
+                                [
+                                    face.texcoords[k * 2] as f32,
+                                    face.texcoords[k * 2 + 1] as f32,
+                                ]
+                            } else {
+                                vertex_uvs
+                                    .get(face.indices[k] as usize)
+                                    .copied()
+                                    .flatten()
+                                    .unwrap_or([0.0, 0.0])
+                            }
+                        };
+                        face_uvs.push([corner(0), corner(i), corner(i + 1)]);
+                    }
                 }
             }
         }
@@ -940,52 +1232,7 @@ fn load_model<R: Read + Seek>(
         )));
     }
 
-    // Snap the PCA frame to the model's faces (see refine_alignment):
-    // sparse-vertex meshes otherwise tilt and overstate dimensions.
-    refine_alignment(&mut positions);
-
-    // Exact extents; if depth ended up wider than width (variance is
-    // only an estimate), swap X/Y so front is the long facade. The
-    // A 90° rotation about Z (not a mirror swap) keeps the frame
-    // right-handed.
-    let (mut min, mut max) = ([f32::INFINITY; 3], [f32::NEG_INFINITY; 3]);
-    for p in &positions {
-        for i in 0..3 {
-            min[i] = min[i].min(p[i]);
-            max[i] = max[i].max(p[i]);
-        }
-    }
-    if (max[1] - min[1]) > (max[0] - min[0]) {
-        for p in &mut positions {
-            let (x, y) = (p[0], p[1]);
-            p[0] = y;
-            p[1] = -x;
-        }
-        let (min_x, max_x, min_y, max_y) = (min[0], max[0], min[1], max[1]);
-        min[0] = min_y;
-        max[0] = max_y;
-        min[1] = -max_x;
-        max[1] = -min_x;
-    }
-    // Shift minimum corner to the origin: section height and DXF
-    // coordinates are then measured from the model's bottom-left.
-    for p in &mut positions {
-        for i in 0..3 {
-            p[i] -= min[i];
-        }
-    }
-    let extents = [
-        (max[0] - min[0]) as f64,
-        (max[1] - min[1]) as f64,
-        (max[2] - min[2]) as f64,
-    ];
-    if extents.iter().all(|e| *e <= 0.0) {
-        return Err(PlyError::invalid_ply(format!(
-            "{} has all vertices at one point, so it has no size to draw views of. \
-             Check the export — a real model spans some extent.",
-            reader.label()
-        )));
-    }
+    let extents = finalize_positions(&mut positions, reader.label())?;
     notes.push(
         "Auto-aligned to principal axes (bounding-box refined): up follows the \
          file's +Z and front is the long facade. PCA cannot know which long side \
@@ -994,6 +1241,63 @@ fn load_model<R: Read + Seek>(
             .to_string(),
     );
 
+    // Point color fallback + texture decode + color source naming.
+    let mut color_source: &'static str = if is_mesh {
+        if header.has_face_color() {
+            "face color"
+        } else if header.has_vertex_color() {
+            "vertex color"
+        } else {
+            "plain"
+        }
+    } else if header.has_vertex_color() {
+        "RGB"
+    } else {
+        "plain"
+    };
+    if want_point_fallback {
+        color_source = resolve_point_colors(&mut colors, &classifications, &intensities);
+    }
+    let mut textures: Vec<DecodedTexture> = Vec::new();
+    let mut face_texture: Vec<Option<usize>> = Vec::new();
+    if is_mesh && options.appearance == Appearance::Color {
+        match (header.texture_file(), texture_bytes, face_uvs.is_empty()) {
+            (Some(name), Some(bytes), false) => match decode_texture(bytes) {
+                Ok(texture) => {
+                    textures.push(texture);
+                    face_texture = vec![Some(0); faces.len()];
+                    color_source = "texture";
+                    notes.push(format!(
+                        "Texture {name} rendered in full on the faces (UV-mapped)."
+                    ));
+                }
+                Err(why) => notes.push(format!(
+                    "Texture {name} could not be decoded for views ({why}); faces \
+                     render with {} instead.",
+                    if color_source == "plain" {
+                        "plain shading"
+                    } else {
+                        color_source
+                    }
+                )),
+            },
+            (Some(name), _, _) => notes.push(format!(
+                "Texture {name} is declared in the PLY header but its image was not \
+                 available beside the input; faces render with {} instead. Keep the \
+                 texture image beside the .ply for full texture views.",
+                if color_source == "plain" {
+                    "plain shading"
+                } else {
+                    color_source
+                }
+            )),
+            _ => {}
+        }
+    }
+    if face_texture.is_empty() {
+        face_texture = vec![None; faces.len()];
+    }
+    let loose_points = loose_points(&positions, &faces);
     Ok(Model {
         is_mesh,
         positions,
@@ -1004,6 +1308,648 @@ fn load_model<R: Read + Seek>(
         vertices_in,
         faces_in,
         notes,
+        source_format: "PLY".to_string(),
+        face_uvs,
+        face_texture,
+        textures,
+        color_source,
+        loose_points,
+    })
+}
+
+/// Classification from PLY extras (`classification` / `class`).
+fn extra_classification(extras: &[(String, crate::ply::ScalarValue)]) -> Option<i64> {
+    extras
+        .iter()
+        .find(|(name, _)| name == "classification" || name == "class")
+        .map(|(_, value)| value.as_i64())
+}
+
+/// Intensity from PLY extras.
+fn extra_intensity(extras: &[(String, crate::ply::ScalarValue)]) -> Option<f64> {
+    extras
+        .iter()
+        .find(|(name, _)| name == "intensity")
+        .map(|(_, value)| value.as_f64())
+        .filter(|v| v.is_finite())
+}
+
+/// Vertices no face references (combined mesh+points scenes).
+fn loose_points(positions: &[[f32; 3]], faces: &[[u32; 3]]) -> Vec<u32> {
+    if faces.is_empty() {
+        return Vec::new();
+    }
+    let mut used = vec![false; positions.len()];
+    for face in faces {
+        for &index in face {
+            if let Some(slot) = used.get_mut(index as usize) {
+                *slot = true;
+            }
+        }
+    }
+    used.iter()
+        .enumerate()
+        .filter(|(_, u)| !**u)
+        .map(|(i, _)| i as u32)
+        .collect()
+}
+
+/// Snap the PCA frame to the model's faces, swap width/depth so
+/// front is the long facade, shift the minimum corner to the origin,
+/// and return exact extents. Shared by the PLY and scene loaders.
+fn finalize_positions(positions: &mut [[f32; 3]], label: &str) -> Result<[f64; 3]> {
+    refine_alignment(positions);
+    let (mut min, mut max) = ([f32::INFINITY; 3], [f32::NEG_INFINITY; 3]);
+    for p in positions.iter() {
+        for i in 0..3 {
+            min[i] = min[i].min(p[i]);
+            max[i] = max[i].max(p[i]);
+        }
+    }
+    if (max[1] - min[1]) > (max[0] - min[0]) {
+        for p in positions.iter_mut() {
+            let (x, y) = (p[0], p[1]);
+            p[0] = y;
+            p[1] = -x;
+        }
+        let (min_x, max_x, min_y, max_y) = (min[0], max[0], min[1], max[1]);
+        min[0] = min_y;
+        max[0] = max_y;
+        min[1] = -max_x;
+        max[1] = -min_x;
+    }
+    for p in positions.iter_mut() {
+        for i in 0..3 {
+            p[i] -= min[i];
+        }
+    }
+    let extents = [
+        (max[0] - min[0]) as f64,
+        (max[1] - min[1]) as f64,
+        (max[2] - min[2]) as f64,
+    ];
+    if extents.iter().all(|e| *e <= 0.0) {
+        return Err(PlyError::invalid_input(format!(
+            "{label} has all vertices at one point, so it has no size to draw views \
+             of. Check the export — a real model spans some extent."
+        )));
+    }
+    Ok(extents)
+}
+
+/// ASPRS-style classification colors (LAS classes 0-18 named; other
+/// values get a deterministic golden-angle hue so distinct classes
+/// stay distinct).
+fn classification_color(class: i64) -> Rgb {
+    match class {
+        0 => [160, 160, 160],  // never classified
+        1 => [200, 200, 200],  // unclassified
+        2 => [165, 113, 78],   // ground
+        3 => [144, 238, 144],  // low vegetation
+        4 => [60, 179, 113],   // medium vegetation
+        5 => [0, 100, 0],      // high vegetation
+        6 => [220, 20, 60],    // building
+        7 => [255, 0, 255],    // low point / noise
+        8 => [128, 128, 0],    // reserved / model key-point
+        9 => [30, 144, 255],   // water
+        10 => [255, 215, 0],   // rail
+        11 => [105, 105, 105], // road surface
+        12 => [255, 165, 0],   // overlap
+        13 => [0, 206, 209],   // wire guard
+        14 => [255, 255, 0],   // wire conductor
+        15 => [255, 69, 0],    // transmission tower
+        16 => [255, 20, 147],  // wire connector
+        17 => [139, 69, 19],   // bridge deck
+        18 => [148, 0, 211],   // high noise
+        other => {
+            let hue = ((other.unsigned_abs() as f64) * 137.508) % 360.0;
+            hsl_to_rgb(hue, 0.65, 0.55)
+        }
+    }
+}
+
+fn hsl_to_rgb(hue: f64, saturation: f64, lightness: f64) -> Rgb {
+    let c = (1.0 - (2.0 * lightness - 1.0).abs()) * saturation;
+    let x = c * (1.0 - ((hue / 60.0) % 2.0 - 1.0).abs());
+    let m = lightness - c / 2.0;
+    let (r, g, b) = match hue {
+        h if h < 60.0 => (c, x, 0.0),
+        h if h < 120.0 => (x, c, 0.0),
+        h if h < 180.0 => (0.0, c, x),
+        h if h < 240.0 => (0.0, x, c),
+        h if h < 300.0 => (x, 0.0, c),
+        _ => (c, 0.0, x),
+    };
+    [
+        ((r + m) * 255.0).round().clamp(0.0, 255.0) as u8,
+        ((g + m) * 255.0).round().clamp(0.0, 255.0) as u8,
+        ((b + m) * 255.0).round().clamp(0.0, 255.0) as u8,
+    ]
+}
+
+/// Intensity ramp (viridis-like stops), `t` in 0..=1.
+fn intensity_color(t: f64) -> Rgb {
+    const STOPS: [(f64, [f64; 3]); 5] = [
+        (0.0, [68.0, 1.0, 84.0]),
+        (0.25, [59.0, 82.0, 139.0]),
+        (0.5, [33.0, 145.0, 140.0]),
+        (0.75, [94.0, 201.0, 98.0]),
+        (1.0, [253.0, 231.0, 37.0]),
+    ];
+    let t = t.clamp(0.0, 1.0);
+    for pair in STOPS.windows(2) {
+        let (t0, c0) = pair[0];
+        let (t1, c1) = pair[1];
+        if t <= t1 {
+            let f = if t1 > t0 { (t - t0) / (t1 - t0) } else { 0.0 };
+            return [
+                (c0[0] + f * (c1[0] - c0[0])).round() as u8,
+                (c0[1] + f * (c1[1] - c0[1])).round() as u8,
+                (c0[2] + f * (c1[2] - c0[2])).round() as u8,
+            ];
+        }
+    }
+    [253, 231, 37]
+}
+
+/// Color points that have no RGB: classification colors when any
+/// classification is present, else intensity shading (normalized to
+/// the cloud's intensity range), else leave plain. Returns the
+/// color-source name for the render description.
+fn resolve_point_colors(
+    colors: &mut [u32],
+    classifications: &[Option<i64>],
+    intensities: &[Option<f64>],
+) -> &'static str {
+    if classifications.iter().any(|c| c.is_some()) {
+        for (color, class) in colors.iter_mut().zip(classifications) {
+            if *color == 0 {
+                if let Some(class) = class {
+                    *color = pack_color(Some(classification_color(*class)));
+                }
+            }
+        }
+        return "classification";
+    }
+    let mut range: Option<(f64, f64)> = None;
+    for value in intensities.iter().flatten() {
+        range = Some(match range {
+            None => (*value, *value),
+            Some((lo, hi)) => (lo.min(*value), hi.max(*value)),
+        });
+    }
+    if let Some((lo, hi)) = range {
+        for (color, value) in colors.iter_mut().zip(intensities) {
+            if *color == 0 {
+                if let Some(value) = value {
+                    let t = if hi > lo {
+                        (value - lo) / (hi - lo)
+                    } else {
+                        0.5
+                    };
+                    *color = pack_color(Some(intensity_color(t)));
+                }
+            }
+        }
+        return "intensity";
+    }
+    "plain"
+}
+
+/// Load and align a hub scene (OBJ/E57/LAS/LAZ/GLB; multi-scan and
+/// multi-mesh sources already combined by their readers) into the
+/// render model. Same alignment, reduction, and honest-notes rules
+/// as the PLY loader.
+fn model_from_scene(
+    scene: &Scene,
+    label: &str,
+    options: &ViewsOptions,
+    sink: &mut dyn ProgressSink,
+) -> Result<Model> {
+    let is_mesh = scene.is_mesh();
+    let vertices_in = scene.vertices.len() as u64;
+    let faces_in = scene.faces.len() as u64;
+    let mut notes: Vec<String> = scene.notes.clone();
+    if scene.vertices.is_empty() {
+        return Err(PlyError::invalid_input(format!(
+            "{label} contains no {} to render. The file read correctly but holds \
+             0 {}; check the export in the source application.",
+            if is_mesh { "vertices" } else { "points" },
+            if is_mesh { "vertices" } else { "points" }
+        )));
+    }
+    scene.validate(label)?;
+    let reduce_total = if is_mesh { faces_in } else { vertices_in };
+    let reduce_target = match options.reduce {
+        Some(reduce) => {
+            let target = reduce.target_for(reduce_total);
+            if target >= reduce_total && reduce_total > 0 {
+                return Err(PlyError::new(
+                    ErrorKind::ReduceTargetTooLarge,
+                    format!(
+                        "--reduce {} asks to keep {} {}, but {label} only has {} — \
+                         there is nothing to reduce. Give a smaller percentage or \
+                         count, or drop --reduce to render everything.",
+                        reduce.describe(),
+                        thousands(target),
+                        if is_mesh { "faces" } else { "points" },
+                        thousands(reduce_total)
+                    ),
+                ));
+            }
+            Some(target)
+        }
+        None => None,
+    };
+    if reduce_target.is_none() && (vertices_in > MAX_VIEW_VERTICES || faces_in > MAX_VIEW_FACES) {
+        return Err(PlyError::invalid_option(format!(
+            "{label} has {} vertices and {} faces; views hold geometry in memory \
+             to project it six times, and this model is beyond the safe limit. \
+             Add --reduce (e.g. -r 2000000) to render a reduced model.",
+            thousands(vertices_in),
+            thousands(faces_in)
+        )));
+    }
+
+    sink.progress(&Progress {
+        stage: Stage::Aligning,
+        done: 0,
+        total: vertices_in,
+        output_bytes: 0,
+        resumed: false,
+    });
+    // Centroid + covariance over all vertices (combined scans/meshes).
+    let n = scene.vertices.len() as f64;
+    let (mut sum, mut sums) = ([0.0f64; 3], [[0.0f64; 3]; 3]);
+    for v in &scene.vertices {
+        for i in 0..3 {
+            sum[i] += v.pos[i];
+            for j in 0..3 {
+                sums[i][j] += v.pos[i] * v.pos[j];
+            }
+        }
+    }
+    let centroid = [sum[0] / n, sum[1] / n, sum[2] / n];
+    let mut covariance = [[0.0; 3]; 3];
+    for i in 0..3 {
+        for j in 0..3 {
+            covariance[i][j] = sums[i][j] / n - centroid[i] * centroid[j];
+        }
+    }
+    let (eigenvalues, vectors) = jacobi_eigen(covariance);
+    let frame = choose_frame(eigenvalues, vectors);
+    let scale = options.units.scale_factor();
+    let aligned: Vec<[f32; 3]> = scene
+        .vertices
+        .iter()
+        .map(|v| {
+            let d = [
+                v.pos[0] - centroid[0],
+                v.pos[1] - centroid[1],
+                v.pos[2] - centroid[2],
+            ];
+            [
+                (dot(d, frame[0]) * scale) as f32,
+                (dot(d, frame[1]) * scale) as f32,
+                (dot(d, frame[2]) * scale) as f32,
+            ]
+        })
+        .collect();
+    if sink.cancelled() {
+        return Err(PlyError::new(
+            ErrorKind::Cancelled,
+            "Views generation cancelled while loading the model. No view files \
+             were finalized; run again to generate them."
+                .to_string(),
+        ));
+    }
+
+    // Vertex colors: RGB as stored; point fallback resolved below.
+    let has_rgb = scene.has_vertex_color();
+    let mut all_colors: Vec<u32> = scene
+        .vertices
+        .iter()
+        .map(|v| pack_color(v.color.map(|c| [c[0], c[1], c[2]])))
+        .collect();
+    let mut color_source: &'static str = if has_rgb {
+        if is_mesh {
+            "vertex color"
+        } else {
+            "RGB"
+        }
+    } else {
+        "plain"
+    };
+    if !is_mesh && !has_rgb && options.appearance == Appearance::Color {
+        let classifications: Vec<Option<i64>> =
+            scene.vertices.iter().map(|v| v.classification).collect();
+        let intensities: Vec<Option<f64>> = scene
+            .vertices
+            .iter()
+            .map(|v| v.intensity.filter(|x| x.is_finite()))
+            .collect();
+        color_source = resolve_point_colors(&mut all_colors, &classifications, &intensities);
+        match color_source {
+            "classification" => notes.push(
+                "No RGB in the file: points are colored by classification \
+                 (ASPRS-style class colors)."
+                    .to_string(),
+            ),
+            "intensity" => notes.push(
+                "No RGB or classification in the file: points are shaded by \
+                 intensity (normalized to the cloud's intensity range)."
+                    .to_string(),
+            ),
+            _ => {}
+        }
+    }
+
+    // Reduction: point stride-thin; mesh vertex clustering (same
+    // surface-area cell estimate as the PLY loader).
+    let mut positions: Vec<[f32; 3]> = Vec::new();
+    let mut colors: Vec<u32> = Vec::new();
+    let mut remap: Vec<u32> = vec![0; scene.vertices.len()];
+    if is_mesh {
+        if let Some(target) = reduce_target {
+            let ext: Vec<f64> = eigenvalues
+                .iter()
+                .map(|e| e.max(0.0).sqrt() * 4.0 * scale)
+                .collect();
+            let area = 2.0 * (ext[0] * ext[1] + ext[1] * ext[2] + ext[0] * ext[2]);
+            let clusters = (target as f64 / 2.0).max(1.0);
+            let cell = (area / clusters).sqrt().max(1e-12);
+            let mut index: HashMap<(i64, i64, i64), u32> = HashMap::new();
+            let mut sums: Vec<([f64; 3], [f64; 3], u64)> = Vec::new();
+            for (i, p) in aligned.iter().enumerate() {
+                let key = (
+                    (p[0] as f64 / cell).floor() as i64,
+                    (p[1] as f64 / cell).floor() as i64,
+                    (p[2] as f64 / cell).floor() as i64,
+                );
+                let id = *index.entry(key).or_insert_with(|| {
+                    sums.push(([0.0; 3], [0.0; 3], 0));
+                    (sums.len() - 1) as u32
+                });
+                let entry = &mut sums[id as usize];
+                for axis in 0..3 {
+                    entry.0[axis] += p[axis] as f64;
+                }
+                if let Some(c) = unpack_color(all_colors[i]) {
+                    for axis in 0..3 {
+                        entry.1[axis] += c[axis] as f64;
+                    }
+                }
+                entry.2 += 1;
+                remap[i] = id;
+            }
+            positions = sums
+                .iter()
+                .map(|(sum, _, count)| {
+                    [
+                        (sum[0] / *count as f64) as f32,
+                        (sum[1] / *count as f64) as f32,
+                        (sum[2] / *count as f64) as f32,
+                    ]
+                })
+                .collect();
+            colors = sums
+                .iter()
+                .map(|(_, color_sum, count)| {
+                    if color_sum.iter().all(|c| *c == 0.0) {
+                        0
+                    } else {
+                        pack_color(Some([
+                            (color_sum[0] / *count as f64).round().clamp(0.0, 255.0) as u8,
+                            (color_sum[1] / *count as f64).round().clamp(0.0, 255.0) as u8,
+                            (color_sum[2] / *count as f64).round().clamp(0.0, 255.0) as u8,
+                        ]))
+                    }
+                })
+                .collect();
+        } else {
+            positions = aligned.clone();
+            colors = all_colors.clone();
+            for (i, slot) in remap.iter_mut().enumerate() {
+                *slot = i as u32;
+            }
+        }
+    } else if let Some(target) = reduce_target {
+        let stride = (vertices_in as f64 / target as f64).max(1.0);
+        let mut next_keep = 0.0f64;
+        for (i, p) in aligned.iter().enumerate() {
+            if i as f64 >= next_keep {
+                remap[i] = positions.len() as u32;
+                positions.push(*p);
+                colors.push(all_colors[i]);
+                next_keep += stride;
+            }
+        }
+        notes.push(format!(
+            "Point cloud thinned before rendering: {} points in, {} rendered \
+             (target {}).",
+            thousands(vertices_in),
+            thousands(positions.len() as u64),
+            thousands(target)
+        ));
+    } else {
+        positions = aligned.clone();
+        colors = all_colors.clone();
+        for (i, slot) in remap.iter_mut().enumerate() {
+            *slot = i as u32;
+        }
+    }
+
+    // Materials: diffuse color + texture image by name.
+    let material_by_name: HashMap<&str, &crate::model::Material> = scene
+        .materials
+        .iter()
+        .map(|m| (m.name.as_str(), m))
+        .collect();
+    let mut textures: Vec<DecodedTexture> = Vec::new();
+    let mut texture_index: HashMap<String, usize> = HashMap::new();
+    let mut texture_failed: Vec<String> = Vec::new();
+    if options.appearance == Appearance::Color {
+        for texture in &scene.textures {
+            match decode_texture(&texture.bytes) {
+                Ok(decoded) => {
+                    texture_index.insert(crate::model::basename(&texture.name), textures.len());
+                    textures.push(decoded);
+                }
+                Err(why) => texture_failed.push(format!("{} ({why})", texture.name)),
+            }
+        }
+        if !texture_failed.is_empty() {
+            notes.push(format!(
+                "Texture image(s) could not be decoded for views: {}; affected \
+                 faces render with material/vertex color or plain shading.",
+                texture_failed.join(", ")
+            ));
+        }
+    }
+    let declared_texture = scene
+        .texture_name
+        .clone()
+        .or_else(|| scene.materials.iter().find_map(|m| m.texture.clone()));
+
+    // Faces: fan-triangulate, face/material color, per-corner UVs,
+    // texture assignment (material texture, else the scene texture).
+    let mut faces: Vec<[u32; 3]> = Vec::new();
+    let mut face_colors: Vec<u32> = Vec::new();
+    let mut face_uvs: Vec<[[f32; 2]; 3]> = Vec::new();
+    let mut face_texture: Vec<Option<usize>> = Vec::new();
+    let mut any_material_color = false;
+    let mut any_texture = false;
+    let dedupe = is_mesh && reduce_target.is_some();
+    let mut seen: HashSet<[u32; 3]> = HashSet::new();
+    for face in &scene.faces {
+        if face.indices.len() < 3 {
+            continue;
+        }
+        let material = face
+            .material
+            .as_deref()
+            .and_then(|name| material_by_name.get(name).copied());
+        let material_color = material.and_then(|m| m.diffuse).map(|d| {
+            [
+                (d[0].clamp(0.0, 1.0) * 255.0).round() as u8,
+                (d[1].clamp(0.0, 1.0) * 255.0).round() as u8,
+                (d[2].clamp(0.0, 1.0) * 255.0).round() as u8,
+            ]
+        });
+        if material_color.is_some() {
+            any_material_color = true;
+        }
+        let face_color = face.color.map(|c| [c[0], c[1], c[2]]).or(material_color);
+        let texture_name = material
+            .and_then(|m| m.texture.clone())
+            .or_else(|| declared_texture.clone());
+        let tex_idx = texture_name
+            .as_ref()
+            .and_then(|name| texture_index.get(&crate::model::basename(name)).copied());
+        let has_uv = face.texcoords.len() == face.indices.len()
+            || face
+                .indices
+                .iter()
+                .all(|&i| scene.vertices[i as usize].uv.is_some());
+        for i in 1..face.indices.len() - 1 {
+            let corners = [0usize, i, i + 1];
+            let mut tri = [
+                remap[face.indices[0] as usize],
+                remap[face.indices[i] as usize],
+                remap[face.indices[i + 1] as usize],
+            ];
+            if dedupe {
+                if tri[0] == tri[1] || tri[1] == tri[2] || tri[0] == tri[2] {
+                    continue;
+                }
+                let mut key = tri;
+                key.sort_unstable();
+                if !seen.insert(key) {
+                    continue;
+                }
+            }
+            let _ = &mut tri;
+            faces.push(tri);
+            face_colors.push(pack_color(face_color));
+            face_uvs.push(corners.map(|k| {
+                if face.texcoords.len() == face.indices.len() {
+                    let uv = face.texcoords[k];
+                    [uv[0] as f32, uv[1] as f32]
+                } else {
+                    scene.vertices[face.indices[k] as usize]
+                        .uv
+                        .map(|uv| [uv[0] as f32, uv[1] as f32])
+                        .unwrap_or([0.0, 0.0])
+                }
+            }));
+            let assigned = if has_uv { tex_idx } else { None };
+            if assigned.is_some() {
+                any_texture = true;
+            }
+            face_texture.push(assigned);
+        }
+    }
+    if dedupe {
+        notes.push(format!(
+            "Mesh reduced by vertex clustering before rendering: {} faces in, {} \
+             triangles rendered (clustering is approximate; the count achieved is \
+             what is reported).",
+            thousands(faces_in),
+            thousands(faces.len() as u64)
+        ));
+    }
+    if is_mesh && options.appearance == Appearance::Color {
+        if any_texture {
+            color_source = "texture";
+            notes.push("Texture rendered in full on the faces (UV-mapped).".to_string());
+        } else if scene.mtl_name.is_some()
+            && scene.materials.is_empty()
+            && scene.source_format == "OBJ"
+            && !notes.iter().any(|n| n.contains("mtl") || n.contains("MTL"))
+        {
+            notes.push(format!(
+                "{} not found beside {label} — rendered plain shading. Put the \
+                 .mtl (and its textures) beside the .obj for color/texture.",
+                scene.mtl_name.as_deref().unwrap_or("The .mtl file")
+            ));
+        } else if let Some(name) = &declared_texture {
+            if !texture_index.contains_key(&crate::model::basename(name))
+                && texture_failed.is_empty()
+            {
+                notes.push(format!(
+                    "Texture {name} is declared but its image was not available; \
+                     faces render with material/vertex color or plain shading. \
+                     Keep the texture image beside the input for full texture views."
+                ));
+            }
+        }
+        if any_material_color
+            && (color_source == "plain" || (color_source == "vertex color" && !has_rgb))
+        {
+            color_source = "material color";
+        }
+        if scene.has_face_color() && color_source == "plain" {
+            color_source = "face color";
+        }
+    }
+    if positions.is_empty() {
+        return Err(PlyError::invalid_input(format!(
+            "{label} produced no geometry to draw. Check that the export actually \
+             wrote vertices."
+        )));
+    }
+    let extents = finalize_positions(&mut positions, label)?;
+    notes.push(
+        "Auto-aligned to principal axes (bounding-box refined): up follows the \
+         file's +Z and front is the long facade. PCA cannot know which long side \
+         is the building's real front, so front/back (and left/right) may be \
+         swapped versus intent."
+            .to_string(),
+    );
+    let loose = loose_points(&positions, &faces);
+    if is_mesh && !loose.is_empty() {
+        notes.push(format!(
+            "Combined mesh + points: {} vertices belong to no face and render as \
+             points alongside the shaded faces (one combined view set).",
+            thousands(loose.len() as u64)
+        ));
+    }
+    Ok(Model {
+        is_mesh,
+        positions,
+        colors,
+        faces,
+        face_colors,
+        extents,
+        vertices_in,
+        faces_in,
+        notes,
+        source_format: scene.source_format.clone(),
+        face_uvs,
+        face_texture,
+        textures,
+        color_source,
+        loose_points: loose,
     })
 }
 
@@ -1056,55 +2002,1100 @@ fn face_normal(model: &Model, face: [u32; 3]) -> [f64; 3] {
 
 /// Section geometry at `height` above the model bottom: line segments
 /// for meshes (triangle/plane intersections), projected points for
-/// point clouds (a thin slab around the cut). Coordinates are plan
-/// `(x, y)` in target units. Returns `(segments, points)`.
-/// Section output: line segments (mesh) and slab points (point cloud),
-/// in plan coordinates.
-type SectionGeometry = (Vec<[(f64, f64); 2]>, Vec<(f64, f64)>);
+/// point clouds (a slab around the cut). Coordinates are plan
+/// `(x, y)` in target units. `thickness` is the total slab thickness
+/// (`--section-thickness`); `None` keeps the default thin slab
+/// (half-thickness 1% of height). Meshes with an explicit thickness
+/// also return the slab-bound cuts (at height ± thickness/2) as faint
+/// segments. Points carry their vertex index for coloring.
+type SectionGeometry = (
+    Vec<[(f64, f64); 2]>,
+    Vec<[(f64, f64); 2]>,
+    Vec<(f64, f64, usize)>,
+);
 
-fn section_geometry(model: &Model, height: f64) -> SectionGeometry {
+fn section_segments_at(model: &Model, height: f64) -> Vec<[(f64, f64); 2]> {
     let mut segments = Vec::new();
+    for face in &model.faces {
+        let pts = [
+            model.positions[face[0] as usize],
+            model.positions[face[1] as usize],
+            model.positions[face[2] as usize],
+        ];
+        let mut hits: Vec<(f64, f64)> = Vec::with_capacity(2);
+        for i in 0..3 {
+            let a = pts[i];
+            let b = pts[(i + 1) % 3];
+            let (za, zb) = (a[2] as f64 - height, b[2] as f64 - height);
+            if (za < 0.0 && zb > 0.0) || (za > 0.0 && zb < 0.0) {
+                let t = za / (za - zb);
+                hits.push((
+                    a[0] as f64 + t * (b[0] - a[0]) as f64,
+                    a[1] as f64 + t * (b[1] - a[1]) as f64,
+                ));
+            } else if za == 0.0 {
+                hits.push((a[0] as f64, a[1] as f64));
+            }
+        }
+        hits.dedup_by(|a, b| (a.0 - b.0).abs() < 1e-12 && (a.1 - b.1).abs() < 1e-12);
+        if hits.len() >= 2 {
+            segments.push([hits[0], hits[1]]);
+        }
+    }
+    segments
+}
+
+fn section_geometry(model: &Model, height: f64, thickness: Option<f64>) -> SectionGeometry {
+    let mut segments = Vec::new();
+    let mut slab_segments = Vec::new();
     let mut points = Vec::new();
     if model.is_mesh {
-        for face in &model.faces {
-            let pts = [
-                model.positions[face[0] as usize],
-                model.positions[face[1] as usize],
-                model.positions[face[2] as usize],
-            ];
-            // Intersect the triangle's edges with the plane z = height.
-            let mut hits: Vec<(f64, f64)> = Vec::with_capacity(2);
-            for i in 0..3 {
-                let a = pts[i];
-                let b = pts[(i + 1) % 3];
-                let (za, zb) = (a[2] as f64 - height, b[2] as f64 - height);
-                if (za < 0.0 && zb > 0.0) || (za > 0.0 && zb < 0.0) {
-                    let t = za / (za - zb);
-                    hits.push((
-                        a[0] as f64 + t * (b[0] - a[0]) as f64,
-                        a[1] as f64 + t * (b[1] - a[1]) as f64,
-                    ));
-                } else if za == 0.0 {
-                    hits.push((a[0] as f64, a[1] as f64));
-                }
-            }
-            hits.dedup_by(|a, b| (a.0 - b.0).abs() < 1e-12 && (a.1 - b.1).abs() < 1e-12);
-            if hits.len() >= 2 {
-                segments.push([hits[0], hits[1]]);
+        segments = section_segments_at(model, height);
+        if let Some(thickness) = thickness {
+            slab_segments = section_segments_at(model, height - thickness / 2.0);
+            slab_segments.extend(section_segments_at(model, height + thickness / 2.0));
+        }
+        // Loose points in a combined scene gather in the slab too.
+        let half = thickness
+            .map(|t| t / 2.0)
+            .unwrap_or_else(|| (model.extents[2] * 0.01).max(1e-9));
+        for &index in &model.loose_points {
+            let p = model.positions[index as usize];
+            if (p[2] as f64 - height).abs() <= half {
+                points.push((p[0] as f64, p[1] as f64, index as usize));
             }
         }
     } else {
-        // Slab thickness: 1% of height extent, at least a hair, so a
-        // floor plan gathers wall points near the cut without turning
-        // into a roof plan.
-        let slab = (model.extents[2] * 0.01).max(1e-9);
-        for p in &model.positions {
-            if (p[2] as f64 - height).abs() <= slab {
-                points.push((p[0] as f64, p[1] as f64));
+        let half = thickness
+            .map(|t| t / 2.0)
+            .unwrap_or_else(|| (model.extents[2] * 0.01).max(1e-9));
+        for (i, p) in model.positions.iter().enumerate() {
+            if (p[2] as f64 - height).abs() <= half {
+                points.push((p[0] as f64, p[1] as f64, i));
             }
         }
     }
-    (segments, points)
+    (segments, slab_segments, points)
+}
+
+// ---------------------------------------------------------------------------
+// Texture decoding (full texture rendering, zero dependencies).
+//
+// PNG (inflate + unfilter, all color types, Adam7) and baseline JPEG
+// (Huffman DCT, common chroma subsampling) are decoded here; anything
+// else (progressive JPEG, CMYK, ...) returns a named reason and the
+// caller falls back to material/vertex color with a report note.
+// Input is untrusted: dimensions and pixel counts are capped before
+// allocation, and every read is bounds-checked.
+// ---------------------------------------------------------------------------
+
+/// A decoded texture image, RGB8 row-major from the top row.
+struct DecodedTexture {
+    width: u32,
+    height: u32,
+    pixels: Vec<Rgb>,
+}
+
+impl DecodedTexture {
+    /// Nearest-neighbour sample with repeat wrapping. `v` is measured
+    /// from the bottom for OBJ/PLY UVs and from the top for GLB UVs;
+    /// the caller passes `flip_v` accordingly.
+    fn sample(&self, u: f32, v: f32, flip_v: bool) -> Rgb {
+        let u = u - u.floor();
+        let v = v - v.floor();
+        let v = if flip_v { 1.0 - v } else { v };
+        let x = ((u * self.width as f32) as u32).min(self.width - 1);
+        let y = ((v * self.height as f32) as u32).min(self.height - 1);
+        self.pixels[(y * self.width + x) as usize]
+    }
+}
+
+const MAX_TEXTURE_DIM: u32 = 16_384;
+const MAX_TEXTURE_PIXELS: u64 = 64_000_000;
+
+fn check_texture_dims(width: u32, height: u32) -> std::result::Result<(), String> {
+    if width == 0 || height == 0 || width > MAX_TEXTURE_DIM || height > MAX_TEXTURE_DIM {
+        return Err(format!("image dimensions {width}x{height} are unsupported"));
+    }
+    if width as u64 * height as u64 > MAX_TEXTURE_PIXELS {
+        return Err(format!(
+            "image {width}x{height} exceeds the {MAX_TEXTURE_PIXELS}-pixel texture cap"
+        ));
+    }
+    Ok(())
+}
+
+/// Decode a PNG or JPEG texture image.
+fn decode_texture(bytes: &[u8]) -> std::result::Result<DecodedTexture, String> {
+    if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        decode_png(bytes)
+    } else if bytes.starts_with(&[0xFF, 0xD8]) {
+        decode_jpeg(bytes)
+    } else {
+        Err("not a PNG or JPEG image".to_string())
+    }
+}
+
+// --- DEFLATE (RFC 1951) -----------------------------------------------------
+
+struct BitReader<'a> {
+    data: &'a [u8],
+    pos: usize,
+    bit: u32,
+}
+
+impl<'a> BitReader<'a> {
+    fn new(data: &'a [u8]) -> Self {
+        BitReader {
+            data,
+            pos: 0,
+            bit: 0,
+        }
+    }
+
+    fn bits(&mut self, count: u32) -> std::result::Result<u32, String> {
+        let mut value = 0u32;
+        for i in 0..count {
+            let byte = *self
+                .data
+                .get(self.pos)
+                .ok_or_else(|| "compressed data ends early".to_string())?;
+            value |= (((byte >> self.bit) & 1) as u32) << i;
+            self.bit += 1;
+            if self.bit == 8 {
+                self.bit = 0;
+                self.pos += 1;
+            }
+        }
+        Ok(value)
+    }
+
+    fn align_byte(&mut self) {
+        if self.bit != 0 {
+            self.bit = 0;
+            self.pos += 1;
+        }
+    }
+}
+
+/// Canonical Huffman decoder built from code lengths.
+struct Huffman {
+    /// `(code, length, symbol)` sorted for linear-scan decode; code
+    /// sizes here are small (<= 288 symbols) and texture rows are
+    /// short, so clarity beats a table.
+    entries: Vec<(u32, u8, u16)>,
+    max_len: u8,
+}
+
+impl Huffman {
+    fn new(lengths: &[u8]) -> std::result::Result<Huffman, String> {
+        let max_len = *lengths.iter().max().unwrap_or(&0);
+        // DEFLATE codes cap at 15 bits, JPEG at 16.
+        if max_len > 16 {
+            return Err("invalid Huffman code lengths".to_string());
+        }
+        let mut bl_count = [0u32; 17];
+        for &len in lengths {
+            if len > 0 {
+                bl_count[len as usize] += 1;
+            }
+        }
+        let mut next_code = [0u32; 17];
+        let mut code = 0u32;
+        for bits in 1..17 {
+            code = (code + bl_count[bits - 1]) << 1;
+            next_code[bits] = code;
+        }
+        let mut entries = Vec::new();
+        for (symbol, &len) in lengths.iter().enumerate() {
+            if len > 0 {
+                entries.push((next_code[len as usize], len, symbol as u16));
+                next_code[len as usize] += 1;
+            }
+        }
+        if entries.is_empty() {
+            return Err("empty Huffman code".to_string());
+        }
+        Ok(Huffman { entries, max_len })
+    }
+
+    fn decode(&self, reader: &mut BitReader) -> std::result::Result<u16, String> {
+        let mut code = 0u32;
+        for len in 1..=self.max_len {
+            code = (code << 1) | reader.bits(1)?;
+            for &(entry_code, entry_len, symbol) in &self.entries {
+                if entry_len == len && entry_code == code {
+                    return Ok(symbol);
+                }
+            }
+        }
+        Err("invalid Huffman code in compressed data".to_string())
+    }
+}
+
+const LENGTH_BASE: [u32; 29] = [
+    3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115, 131,
+    163, 195, 227, 258,
+];
+const LENGTH_EXTRA: [u32; 29] = [
+    0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0,
+];
+const DIST_BASE: [u32; 30] = [
+    1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193, 257, 385, 513, 769, 1025, 1537,
+    2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577,
+];
+const DIST_EXTRA: [u32; 30] = [
+    0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13,
+    13,
+];
+
+/// Inflate a raw DEFLATE stream, capping output at `max_output`.
+fn inflate(data: &[u8], max_output: usize) -> std::result::Result<Vec<u8>, String> {
+    let mut reader = BitReader::new(data);
+    let mut out: Vec<u8> = Vec::new();
+    loop {
+        let last = reader.bits(1)?;
+        let block_type = reader.bits(2)?;
+        match block_type {
+            0 => {
+                reader.align_byte();
+                let len_bytes = data
+                    .get(reader.pos..reader.pos + 4)
+                    .ok_or_else(|| "stored block header truncated".to_string())?;
+                let len = u16::from_le_bytes([len_bytes[0], len_bytes[1]]) as usize;
+                let nlen = u16::from_le_bytes([len_bytes[2], len_bytes[3]]);
+                if len as u16 != !nlen {
+                    return Err("stored block length check failed".to_string());
+                }
+                reader.pos += 4;
+                let block = data
+                    .get(reader.pos..reader.pos + len)
+                    .ok_or_else(|| "stored block truncated".to_string())?;
+                if out.len() + len > max_output {
+                    return Err("decompressed image exceeds its declared size".to_string());
+                }
+                out.extend_from_slice(block);
+                reader.pos += len;
+            }
+            1 | 2 => {
+                let (literal, distance) = if block_type == 1 {
+                    let mut lit_lengths = [0u8; 288];
+                    lit_lengths[..144].fill(8);
+                    lit_lengths[144..256].fill(9);
+                    lit_lengths[256..280].fill(7);
+                    lit_lengths[280..288].fill(8);
+                    (Huffman::new(&lit_lengths)?, Huffman::new(&[5u8; 30])?)
+                } else {
+                    let hlit = reader.bits(5)? as usize + 257;
+                    let hdist = reader.bits(5)? as usize + 1;
+                    let hclen = reader.bits(4)? as usize + 4;
+                    if hlit > 288 || hdist > 32 {
+                        return Err("invalid dynamic Huffman header".to_string());
+                    }
+                    const ORDER: [usize; 19] = [
+                        16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15,
+                    ];
+                    let mut code_lengths = [0u8; 19];
+                    for &slot in ORDER.iter().take(hclen) {
+                        code_lengths[slot] = reader.bits(3)? as u8;
+                    }
+                    let code_huffman = Huffman::new(&code_lengths)?;
+                    let mut lengths = vec![0u8; hlit + hdist];
+                    let mut i = 0;
+                    while i < lengths.len() {
+                        let symbol = code_huffman.decode(&mut reader)?;
+                        match symbol {
+                            0..=15 => {
+                                lengths[i] = symbol as u8;
+                                i += 1;
+                            }
+                            16 => {
+                                if i == 0 {
+                                    return Err("repeat code with no previous length".into());
+                                }
+                                let previous = lengths[i - 1];
+                                let repeat = 3 + reader.bits(2)? as usize;
+                                if i + repeat > lengths.len() {
+                                    return Err("code length repeat overruns".into());
+                                }
+                                for _ in 0..repeat {
+                                    lengths[i] = previous;
+                                    i += 1;
+                                }
+                            }
+                            17 => {
+                                let repeat = 3 + reader.bits(3)? as usize;
+                                if i + repeat > lengths.len() {
+                                    return Err("code length repeat overruns".into());
+                                }
+                                i += repeat;
+                            }
+                            18 => {
+                                let repeat = 11 + reader.bits(7)? as usize;
+                                if i + repeat > lengths.len() {
+                                    return Err("code length repeat overruns".into());
+                                }
+                                i += repeat;
+                            }
+                            _ => return Err("invalid code length symbol".into()),
+                        }
+                    }
+                    (
+                        Huffman::new(&lengths[..hlit])?,
+                        Huffman::new(&lengths[hlit..])?,
+                    )
+                };
+                loop {
+                    let symbol = literal.decode(&mut reader)?;
+                    match symbol {
+                        0..=255 => {
+                            if out.len() >= max_output {
+                                return Err("decompressed image exceeds its declared size".into());
+                            }
+                            out.push(symbol as u8);
+                        }
+                        256 => break,
+                        257..=285 => {
+                            let index = (symbol - 257) as usize;
+                            let length = LENGTH_BASE[index] as usize
+                                + reader.bits(LENGTH_EXTRA[index])? as usize;
+                            let dist_symbol = distance.decode(&mut reader)? as usize;
+                            if dist_symbol >= 30 {
+                                return Err("invalid distance code".into());
+                            }
+                            let dist = DIST_BASE[dist_symbol] as usize
+                                + reader.bits(DIST_EXTRA[dist_symbol])? as usize;
+                            if dist > out.len() {
+                                return Err("distance reaches before output start".into());
+                            }
+                            if out.len() + length > max_output {
+                                return Err("decompressed image exceeds its declared size".into());
+                            }
+                            let start = out.len() - dist;
+                            for k in 0..length {
+                                let byte = out[start + k];
+                                out.push(byte);
+                            }
+                        }
+                        _ => return Err("invalid literal/length symbol".into()),
+                    }
+                }
+            }
+            _ => return Err("invalid DEFLATE block type".into()),
+        }
+        if last == 1 {
+            break;
+        }
+    }
+    Ok(out)
+}
+
+// --- PNG --------------------------------------------------------------------
+
+fn decode_png(bytes: &[u8]) -> std::result::Result<DecodedTexture, String> {
+    let mut pos = 8usize;
+    let (mut width, mut height, mut bit_depth, mut color_type, mut interlace) =
+        (0u32, 0u32, 0u8, 0u8, 0u8);
+    let mut palette: Vec<Rgb> = Vec::new();
+    let mut idat: Vec<u8> = Vec::new();
+    let mut seen_ihdr = false;
+    while pos + 8 <= bytes.len() {
+        let len = u32::from_be_bytes(bytes[pos..pos + 4].try_into().unwrap()) as usize;
+        let kind = &bytes[pos + 4..pos + 8];
+        let data = bytes
+            .get(pos + 8..pos + 8 + len)
+            .ok_or_else(|| "PNG chunk truncated".to_string())?;
+        match kind {
+            b"IHDR" => {
+                if data.len() < 13 {
+                    return Err("PNG IHDR truncated".into());
+                }
+                width = u32::from_be_bytes(data[0..4].try_into().unwrap());
+                height = u32::from_be_bytes(data[4..8].try_into().unwrap());
+                bit_depth = data[8];
+                color_type = data[9];
+                interlace = data[12];
+                seen_ihdr = true;
+                check_texture_dims(width, height)?;
+            }
+            b"PLTE" => {
+                palette = data.as_chunks::<3>().0.to_vec();
+            }
+            b"IDAT" => {
+                if idat.len() + len > 512_000_000 {
+                    return Err("PNG compressed data too large".into());
+                }
+                idat.extend_from_slice(data);
+            }
+            b"IEND" => break,
+            _ => {}
+        }
+        pos += 8 + len + 4; // length + kind + data + CRC (CRC not verified)
+    }
+    if !seen_ihdr {
+        return Err("PNG has no IHDR".into());
+    }
+    let channels: usize = match color_type {
+        0 => 1,
+        2 => 3,
+        3 => 1,
+        4 => 2,
+        6 => 4,
+        other => return Err(format!("unsupported PNG color type {other}")),
+    };
+    if !matches!(bit_depth, 1 | 2 | 4 | 8 | 16) {
+        return Err(format!("unsupported PNG bit depth {bit_depth}"));
+    }
+    if bit_depth < 8 && !matches!(color_type, 0 | 3) {
+        return Err("unsupported PNG bit depth for its color type".into());
+    }
+    if color_type == 3 && palette.is_empty() {
+        return Err("palette PNG has no PLTE chunk".into());
+    }
+    // zlib stream: 2-byte header, DEFLATE, Adler-32 (not verified).
+    if idat.len() < 2 {
+        return Err("PNG has no image data".into());
+    }
+    let bits_per_pixel = channels * bit_depth as usize;
+    let row_bytes = |w: u32| (w as usize * bits_per_pixel).div_ceil(8);
+    let max_output = (row_bytes(width) + 1) * height as usize * 2 + 1024;
+    let raw = inflate(&idat[2..], max_output)?;
+
+    let mut pixels = vec![[0u8; 3]; (width * height) as usize];
+    // Adam7 pass origins/steps; non-interlaced is one full pass.
+    let passes: &[(u32, u32, u32, u32)] = if interlace == 1 {
+        &[
+            (0, 0, 8, 8),
+            (4, 0, 8, 8),
+            (0, 4, 4, 8),
+            (2, 0, 4, 4),
+            (0, 2, 2, 4),
+            (1, 0, 2, 2),
+            (0, 1, 1, 2),
+        ]
+    } else if interlace == 0 {
+        &[(0, 0, 1, 1)]
+    } else {
+        return Err(format!("unsupported PNG interlace method {interlace}"));
+    };
+    let bpp = bits_per_pixel.div_ceil(8).max(1);
+    let mut offset = 0usize;
+    for &(x0, y0, dx, dy) in passes {
+        if width <= x0 || height <= y0 {
+            continue;
+        }
+        let pass_w = (width - x0).div_ceil(dx);
+        let pass_h = (height - y0).div_ceil(dy);
+        let stride = row_bytes(pass_w);
+        let mut previous = vec![0u8; stride];
+        for row in 0..pass_h {
+            let filter = *raw
+                .get(offset)
+                .ok_or_else(|| "PNG image data truncated".to_string())?;
+            let line = raw
+                .get(offset + 1..offset + 1 + stride)
+                .ok_or_else(|| "PNG image data truncated".to_string())?;
+            offset += 1 + stride;
+            let mut recon = vec![0u8; stride];
+            for i in 0..stride {
+                let left = if i >= bpp { recon[i - bpp] } else { 0 };
+                let up = previous[i];
+                let up_left = if i >= bpp { previous[i - bpp] } else { 0 };
+                let predictor = match filter {
+                    0 => 0,
+                    1 => left,
+                    2 => up,
+                    3 => ((left as u16 + up as u16) / 2) as u8,
+                    4 => paeth(left, up, up_left),
+                    other => return Err(format!("unknown PNG filter {other}")),
+                };
+                recon[i] = line[i].wrapping_add(predictor);
+            }
+            for col in 0..pass_w {
+                let samples =
+                    png_samples(&recon, col as usize, channels, bit_depth, color_type == 3);
+                let rgb = match color_type {
+                    0 | 4 => [samples[0], samples[0], samples[0]],
+                    3 => *palette
+                        .get(samples[0] as usize)
+                        .ok_or_else(|| "PNG palette index out of range".to_string())?,
+                    _ => [samples[0], samples[1], samples[2]],
+                };
+                let x = x0 + col * dx;
+                let y = y0 + row * dy;
+                pixels[(y * width + x) as usize] = rgb;
+            }
+            previous = recon;
+        }
+    }
+    Ok(DecodedTexture {
+        width,
+        height,
+        pixels,
+    })
+}
+
+fn paeth(a: u8, b: u8, c: u8) -> u8 {
+    let (a, b, c) = (a as i32, b as i32, c as i32);
+    let p = a + b - c;
+    let (pa, pb, pc) = ((p - a).abs(), (p - b).abs(), (p - c).abs());
+    if pa <= pb && pa <= pc {
+        a as u8
+    } else if pb <= pc {
+        b as u8
+    } else {
+        c as u8
+    }
+}
+
+/// Extract one pixel's samples scaled to 8 bits (palette indices are
+/// returned unscaled).
+fn png_samples(row: &[u8], col: usize, channels: usize, bit_depth: u8, palette: bool) -> [u8; 4] {
+    let mut out = [0u8; 4];
+    match bit_depth {
+        8 => {
+            for (i, slot) in out.iter_mut().enumerate().take(channels) {
+                *slot = row.get(col * channels + i).copied().unwrap_or(0);
+            }
+        }
+        16 => {
+            for (i, slot) in out.iter_mut().enumerate().take(channels) {
+                *slot = row.get((col * channels + i) * 2).copied().unwrap_or(0);
+            }
+        }
+        depth => {
+            // Sub-byte gray/palette: unpack and scale gray to 8 bits.
+            let per_byte = 8 / depth as usize;
+            let byte = row.get(col / per_byte).copied().unwrap_or(0);
+            let shift = 8 - depth as usize * (col % per_byte + 1);
+            let mask = ((1u16 << depth) - 1) as u8;
+            let value = (byte >> shift) & mask;
+            out[0] = if palette {
+                value // palette index, unscaled
+            } else {
+                // Gray: scale to 8 bits by bit repetition.
+                let max = (1u16 << depth) - 1;
+                ((value as u16 * 255) / max) as u8
+            };
+        }
+    }
+    out
+}
+
+// --- Baseline JPEG ------------------------------------------------------------
+
+struct JpegComponent {
+    id: u8,
+    h: usize,
+    v: usize,
+    quant_table: usize,
+    dc_table: usize,
+    ac_table: usize,
+    dc_pred: i32,
+    width: usize,
+    height: usize,
+    data: Vec<u8>,
+}
+
+struct JpegBits<'a> {
+    data: &'a [u8],
+    pos: usize,
+    accumulator: u32,
+    count: u32,
+}
+
+impl<'a> JpegBits<'a> {
+    fn new(data: &'a [u8]) -> Self {
+        JpegBits {
+            data,
+            pos: 0,
+            accumulator: 0,
+            count: 0,
+        }
+    }
+
+    fn bit(&mut self) -> std::result::Result<u32, String> {
+        if self.count == 0 {
+            let byte = *self
+                .data
+                .get(self.pos)
+                .ok_or_else(|| "JPEG scan data ends early".to_string())?;
+            self.pos += 1;
+            if byte == 0xFF {
+                // Stuffed 0xFF00, or a marker (restart handled by caller
+                // alignment; anything else ends the scan).
+                match self.data.get(self.pos) {
+                    Some(0x00) => self.pos += 1,
+                    _ => return Err("unexpected marker inside JPEG scan".into()),
+                }
+            }
+            self.accumulator = byte as u32;
+            self.count = 8;
+        }
+        self.count -= 1;
+        Ok((self.accumulator >> self.count) & 1)
+    }
+
+    fn bits(&mut self, count: u32) -> std::result::Result<u32, String> {
+        let mut value = 0;
+        for _ in 0..count {
+            value = (value << 1) | self.bit()?;
+        }
+        Ok(value)
+    }
+
+    fn receive_extend(&mut self, count: u32) -> std::result::Result<i32, String> {
+        if count == 0 {
+            return Ok(0);
+        }
+        let value = self.bits(count)? as i32;
+        if value < (1 << (count - 1)) {
+            Ok(value - ((1 << count) - 1))
+        } else {
+            Ok(value)
+        }
+    }
+
+    /// Skip to the next restart marker and consume it.
+    fn restart(&mut self) -> std::result::Result<(), String> {
+        self.count = 0;
+        // Scan forward for FF Dn (entropy data may end mid-byte; the
+        // marker is byte-aligned after padding bits).
+        while self.pos + 1 < self.data.len() {
+            if self.data[self.pos] == 0xFF && (0xD0..=0xD7).contains(&self.data[self.pos + 1]) {
+                self.pos += 2;
+                return Ok(());
+            }
+            self.pos += 1;
+        }
+        Err("JPEG restart marker not found".into())
+    }
+}
+
+const ZIGZAG: [usize; 64] = [
+    0, 1, 8, 16, 9, 2, 3, 10, 17, 24, 32, 25, 18, 11, 4, 5, 12, 19, 26, 33, 40, 48, 41, 34, 27, 20,
+    13, 6, 7, 14, 21, 28, 35, 42, 49, 56, 57, 50, 43, 36, 29, 22, 15, 23, 30, 37, 44, 51, 58, 59,
+    52, 45, 38, 31, 39, 46, 53, 60, 61, 54, 47, 55, 62, 63,
+];
+
+fn jpeg_huffman(counts: &[u8], symbols: &[u8]) -> std::result::Result<Huffman, String> {
+    if counts.len() != 16 {
+        return Err("bad JPEG Huffman table".into());
+    }
+    let mut lengths = vec![0u8; symbols.len()];
+    let mut at = 0usize;
+    for (len, &count) in counts.iter().enumerate() {
+        for _ in 0..count {
+            if at >= lengths.len() {
+                return Err("JPEG Huffman table overruns its symbols".into());
+            }
+            lengths[at] = (len + 1) as u8;
+            at += 1;
+        }
+    }
+    // Huffman::new assigns codes by symbol order; JPEG symbols are the
+    // values, so build entries directly instead.
+    let mut huffman = Huffman::new(&lengths)?;
+    for (entry, &symbol) in huffman.entries.iter_mut().zip(symbols.iter()) {
+        entry.2 = symbol as u16;
+    }
+    Ok(huffman)
+}
+
+fn jpeg_decode_symbol(table: &Huffman, bits: &mut JpegBits) -> std::result::Result<u16, String> {
+    let mut code = 0u32;
+    for len in 1..=table.max_len {
+        code = (code << 1) | bits.bit()?;
+        for &(entry_code, entry_len, symbol) in &table.entries {
+            if entry_len == len && entry_code == code {
+                return Ok(symbol);
+            }
+        }
+    }
+    Err("invalid JPEG Huffman code".into())
+}
+
+fn decode_jpeg(bytes: &[u8]) -> std::result::Result<DecodedTexture, String> {
+    let mut pos = 2usize; // past SOI
+    let mut quant: Vec<Option<[i32; 64]>> = vec![None, None, None, None];
+    let mut dc_tables: Vec<Option<Huffman>> = (0..4).map(|_| None).collect();
+    let mut ac_tables: Vec<Option<Huffman>> = (0..4).map(|_| None).collect();
+    let (mut width, mut height) = (0u32, 0u32);
+    let mut components: Vec<JpegComponent> = Vec::new();
+    let mut restart_interval = 0usize;
+    let mut adobe_transform: Option<u8> = None;
+    loop {
+        // Find marker.
+        while pos < bytes.len() && bytes[pos] != 0xFF {
+            pos += 1;
+        }
+        while pos < bytes.len() && bytes[pos] == 0xFF {
+            pos += 1;
+        }
+        let marker = *bytes
+            .get(pos)
+            .ok_or_else(|| "JPEG ends before a scan".to_string())?;
+        pos += 1;
+        match marker {
+            0xD8 | 0x01 | 0xD0..=0xD7 => continue,
+            0xD9 => return Err("JPEG has no scan data".into()),
+            0xC2 => {
+                return Err("progressive JPEG texture (re-export as baseline JPEG or PNG)".into())
+            }
+            0xC0 | 0xC1 | 0xC3 | 0xC5..=0xC7 | 0xC9..=0xCB | 0xCD..=0xCF => {
+                if marker != 0xC0 && marker != 0xC1 {
+                    return Err(format!("unsupported JPEG frame type 0xFF{marker:02X}"));
+                }
+                let len = jpeg_segment_len(bytes, pos)?;
+                let seg = &bytes[pos + 2..pos + len];
+                if seg.len() < 6 {
+                    return Err("JPEG frame header truncated".into());
+                }
+                if seg[0] != 8 {
+                    return Err(format!("unsupported JPEG precision {}", seg[0]));
+                }
+                height = u16::from_be_bytes([seg[1], seg[2]]) as u32;
+                width = u16::from_be_bytes([seg[3], seg[4]]) as u32;
+                check_texture_dims(width, height)?;
+                let count = seg[5] as usize;
+                if count == 0 || count > 4 || seg.len() < 6 + count * 3 {
+                    return Err("unsupported JPEG component count".into());
+                }
+                components = (0..count)
+                    .map(|i| {
+                        let at = 6 + i * 3;
+                        JpegComponent {
+                            id: seg[at],
+                            h: (seg[at + 1] >> 4) as usize,
+                            v: (seg[at + 1] & 0x0F) as usize,
+                            quant_table: seg[at + 2] as usize,
+                            dc_table: 0,
+                            ac_table: 0,
+                            dc_pred: 0,
+                            width: 0,
+                            height: 0,
+                            data: Vec::new(),
+                        }
+                    })
+                    .collect();
+                pos += len;
+            }
+            0xDB => {
+                let len = jpeg_segment_len(bytes, pos)?;
+                let seg = &bytes[pos + 2..pos + len];
+                let mut at = 0;
+                while at < seg.len() {
+                    let precision = seg[at] >> 4;
+                    let table = (seg[at] & 0x0F) as usize;
+                    at += 1;
+                    if table >= 4 {
+                        return Err("bad JPEG quant table id".into());
+                    }
+                    let mut values = [0i32; 64];
+                    for (i, slot) in values.iter_mut().enumerate() {
+                        *slot = if precision == 0 {
+                            let value = *seg
+                                .get(at + i)
+                                .ok_or_else(|| "JPEG quant table truncated".to_string())?;
+                            value as i32
+                        } else {
+                            let hi = *seg
+                                .get(at + i * 2)
+                                .ok_or_else(|| "JPEG quant table truncated".to_string())?;
+                            let lo = *seg
+                                .get(at + i * 2 + 1)
+                                .ok_or_else(|| "JPEG quant table truncated".to_string())?;
+                            u16::from_be_bytes([hi, lo]) as i32
+                        };
+                    }
+                    at += if precision == 0 { 64 } else { 128 };
+                    quant[table] = Some(values);
+                }
+                pos += len;
+            }
+            0xC4 => {
+                let len = jpeg_segment_len(bytes, pos)?;
+                let seg = &bytes[pos + 2..pos + len];
+                let mut at = 0;
+                while at < seg.len() {
+                    let class = seg[at] >> 4;
+                    let table = (seg[at] & 0x0F) as usize;
+                    at += 1;
+                    if table >= 4 || at + 16 > seg.len() {
+                        return Err("bad JPEG Huffman table".into());
+                    }
+                    let counts = &seg[at..at + 16];
+                    let total: usize = counts.iter().map(|c| *c as usize).sum();
+                    at += 16;
+                    let symbols = seg
+                        .get(at..at + total)
+                        .ok_or_else(|| "JPEG Huffman symbols truncated".to_string())?;
+                    let huffman = jpeg_huffman(counts, symbols)?;
+                    if class == 0 {
+                        dc_tables[table] = Some(huffman);
+                    } else {
+                        ac_tables[table] = Some(huffman);
+                    }
+                    at += total;
+                }
+                pos += len;
+            }
+            0xDD => {
+                let len = jpeg_segment_len(bytes, pos)?;
+                if len >= 4 {
+                    restart_interval =
+                        u16::from_be_bytes([bytes[pos + 2], bytes[pos + 3]]) as usize;
+                }
+                pos += len;
+            }
+            0xEE => {
+                let len = jpeg_segment_len(bytes, pos)?;
+                let seg = &bytes[pos + 2..pos + len];
+                if seg.starts_with(b"Adobe") && seg.len() >= 12 {
+                    adobe_transform = Some(seg[11]);
+                }
+                pos += len;
+            }
+            0xDA => {
+                let len = jpeg_segment_len(bytes, pos)?;
+                let seg = &bytes[pos + 2..pos + len];
+                if seg.is_empty() {
+                    return Err("JPEG scan header truncated".into());
+                }
+                let count = seg[0] as usize;
+                if count != components.len() || seg.len() < 1 + count * 2 {
+                    return Err("JPEG scan does not cover every component".into());
+                }
+                for i in 0..count {
+                    let id = seg[1 + i * 2];
+                    let tables = seg[2 + i * 2];
+                    let component = components
+                        .iter_mut()
+                        .find(|c| c.id == id)
+                        .ok_or_else(|| "JPEG scan names an unknown component".to_string())?;
+                    component.dc_table = (tables >> 4) as usize;
+                    component.ac_table = (tables & 0x0F) as usize;
+                }
+                let scan = &bytes[pos + len..];
+                return jpeg_decode_scan(
+                    width,
+                    height,
+                    &mut components,
+                    &quant,
+                    &dc_tables,
+                    &ac_tables,
+                    restart_interval,
+                    adobe_transform,
+                    scan,
+                );
+            }
+            _ => {
+                let len = jpeg_segment_len(bytes, pos)?;
+                pos += len;
+            }
+        }
+    }
+}
+
+fn jpeg_segment_len(bytes: &[u8], pos: usize) -> std::result::Result<usize, String> {
+    let hi = *bytes
+        .get(pos)
+        .ok_or_else(|| "JPEG segment truncated".to_string())?;
+    let lo = *bytes
+        .get(pos + 1)
+        .ok_or_else(|| "JPEG segment truncated".to_string())?;
+    let len = u16::from_be_bytes([hi, lo]) as usize;
+    if len < 2 || pos + len > bytes.len() {
+        return Err("JPEG segment length out of range".into());
+    }
+    Ok(len)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn jpeg_decode_scan(
+    width: u32,
+    height: u32,
+    components: &mut [JpegComponent],
+    quant: &[Option<[i32; 64]>],
+    dc_tables: &[Option<Huffman>],
+    ac_tables: &[Option<Huffman>],
+    restart_interval: usize,
+    adobe_transform: Option<u8>,
+    scan: &[u8],
+) -> std::result::Result<DecodedTexture, String> {
+    if components.is_empty() || width == 0 || height == 0 {
+        return Err("JPEG scan before frame header".into());
+    }
+    if components.len() == 4 {
+        return Err("CMYK JPEG texture (re-export as RGB JPEG or PNG)".into());
+    }
+    let h_max = components.iter().map(|c| c.h).max().unwrap_or(1);
+    let v_max = components.iter().map(|c| c.v).max().unwrap_or(1);
+    if h_max == 0
+        || v_max == 0
+        || components
+            .iter()
+            .any(|c| c.h == 0 || c.v == 0 || c.h > 4 || c.v > 4)
+    {
+        return Err("unsupported JPEG sampling factors".into());
+    }
+    for component in components.iter_mut() {
+        component.width = (width as usize * component.h).div_ceil(h_max);
+        component.height = (height as usize * component.v).div_ceil(v_max);
+        component.data = vec![0u8; component.width * component.height];
+        component.dc_pred = 0;
+    }
+    let mcus_x = (width as usize).div_ceil(8 * h_max);
+    let mcus_y = (height as usize).div_ceil(8 * v_max);
+    let mut bits = JpegBits::new(scan);
+    let mut mcu = 0usize;
+    for my in 0..mcus_y {
+        for mx in 0..mcus_x {
+            if restart_interval > 0 && mcu > 0 && mcu.is_multiple_of(restart_interval) {
+                bits.restart()?;
+                for component in components.iter_mut() {
+                    component.dc_pred = 0;
+                }
+            }
+            mcu += 1;
+            for component in components.iter_mut() {
+                let (ch, cv) = (component.h, component.v);
+                for by in 0..cv {
+                    for bx in 0..ch {
+                        let block =
+                            jpeg_decode_block(component, quant, dc_tables, ac_tables, &mut bits)?;
+                        let origin_x = (mx * ch + bx) * 8;
+                        let origin_y = (my * cv + by) * 8;
+                        let (cw, chh) = (component.width, component.height);
+                        for y in 0..8 {
+                            for x in 0..8 {
+                                let (px, py) = (origin_x + x, origin_y + y);
+                                if px < cw && py < chh {
+                                    component.data[py * cw + px] = block[y * 8 + x];
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    // Upsample (nearest) + color convert.
+    let sample = |component: &JpegComponent, x: usize, y: usize| -> f64 {
+        let cx = (x * component.width / width.max(1) as usize).min(component.width - 1);
+        let cy = (y * component.height / height.max(1) as usize).min(component.height - 1);
+        component.data[cy * component.width + cx] as f64
+    };
+    let rgb_ids = components.len() == 3
+        && components[0].id == b'R'
+        && components[1].id == b'G'
+        && components[2].id == b'B';
+    let mut pixels = Vec::with_capacity((width * height) as usize);
+    for y in 0..height as usize {
+        for x in 0..width as usize {
+            let rgb = if components.len() == 1 {
+                let g = sample(&components[0], x, y) as u8;
+                [g, g, g]
+            } else if rgb_ids || adobe_transform == Some(0) {
+                [
+                    sample(&components[0], x, y) as u8,
+                    sample(&components[1], x, y) as u8,
+                    sample(&components[2], x, y) as u8,
+                ]
+            } else {
+                let yy = sample(&components[0], x, y);
+                let cb = sample(&components[1], x, y) - 128.0;
+                let cr = sample(&components[2], x, y) - 128.0;
+                [
+                    (yy + 1.402 * cr).round().clamp(0.0, 255.0) as u8,
+                    (yy - 0.34414 * cb - 0.71414 * cr).round().clamp(0.0, 255.0) as u8,
+                    (yy + 1.772 * cb).round().clamp(0.0, 255.0) as u8,
+                ]
+            };
+            pixels.push(rgb);
+        }
+    }
+    Ok(DecodedTexture {
+        width,
+        height,
+        pixels,
+    })
+}
+
+fn jpeg_decode_block(
+    component: &mut JpegComponent,
+    quant: &[Option<[i32; 64]>],
+    dc_tables: &[Option<Huffman>],
+    ac_tables: &[Option<Huffman>],
+    bits: &mut JpegBits,
+) -> std::result::Result<[u8; 64], String> {
+    let quant_table = quant
+        .get(component.quant_table)
+        .and_then(|t| t.as_ref())
+        .ok_or_else(|| "JPEG component has no quant table".to_string())?;
+    let dc_table = dc_tables
+        .get(component.dc_table)
+        .and_then(|t| t.as_ref())
+        .ok_or_else(|| "JPEG component has no DC table".to_string())?;
+    let ac_table = ac_tables
+        .get(component.ac_table)
+        .and_then(|t| t.as_ref())
+        .ok_or_else(|| "JPEG component has no AC table".to_string())?;
+    let mut coefficients = [0i32; 64];
+    let category = jpeg_decode_symbol(dc_table, bits)? as u32;
+    if category > 15 {
+        return Err("bad JPEG DC category".into());
+    }
+    component.dc_pred += bits.receive_extend(category)?;
+    coefficients[0] = component.dc_pred * quant_table[0];
+    let mut k = 1usize;
+    while k < 64 {
+        let symbol = jpeg_decode_symbol(ac_table, bits)?;
+        let run = (symbol >> 4) as usize;
+        let size = (symbol & 0x0F) as u32;
+        if size == 0 {
+            if run == 15 {
+                k += 16;
+                continue;
+            }
+            break; // end of block
+        }
+        k += run;
+        if k >= 64 || size > 15 {
+            return Err("JPEG AC coefficient out of range".into());
+        }
+        let value = bits.receive_extend(size)?;
+        coefficients[ZIGZAG[k]] = value * quant_table[k];
+        k += 1;
+    }
+    // Inverse DCT (float, direct form — blocks are 8x8).
+    let mut out = [0u8; 64];
+    for y in 0..8 {
+        for x in 0..8 {
+            let mut sum = 0.0f64;
+            for v in 0..8 {
+                for u in 0..8 {
+                    let cu = if u == 0 {
+                        std::f64::consts::FRAC_1_SQRT_2
+                    } else {
+                        1.0
+                    };
+                    let cv = if v == 0 {
+                        std::f64::consts::FRAC_1_SQRT_2
+                    } else {
+                        1.0
+                    };
+                    sum += cu
+                        * cv
+                        * coefficients[v * 8 + u] as f64
+                        * (((2 * x + 1) as f64 * u as f64 * std::f64::consts::PI) / 16.0).cos()
+                        * (((2 * y + 1) as f64 * v as f64 * std::f64::consts::PI) / 16.0).cos();
+                }
+            }
+            out[y * 8 + x] = (sum / 4.0 + 128.0).round().clamp(0.0, 255.0) as u8;
+        }
+    }
+    Ok(out)
 }
 
 // ---------------------------------------------------------------------------
@@ -1409,74 +3400,196 @@ fn render_png(model: &Model, kind: ViewKind, options: &ViewsOptions, size: u32) 
     let lay = layout(view_w, view_h, size, options.dimensions, &labels);
     let mut canvas = Canvas::new(lay.width, lay.height, BACKGROUND);
     let dir = viewer_dir(kind);
+    let appearance = options.appearance;
 
     if kind == ViewKind::Section {
         let height = options.section.unwrap_or(0.0);
-        let (segments, points) = section_geometry(model, height);
+        let (segments, slab_segments, points) =
+            section_geometry(model, height, options.section_thickness);
         let brush = if size >= 1024 { 1 } else { 0 };
+        let faint = [203, 213, 225];
+        for seg in &slab_segments {
+            let (x0, y0) = lay.px(seg[0].0, seg[0].1);
+            let (x1, y1) = lay.px(seg[1].0, seg[1].1);
+            canvas.line(x0 as i32, y0 as i32, x1 as i32, y1 as i32, 0, faint);
+        }
         for seg in &segments {
             let (x0, y0) = lay.px(seg[0].0, seg[0].1);
             let (x1, y1) = lay.px(seg[1].0, seg[1].1);
             canvas.line(x0 as i32, y0 as i32, x1 as i32, y1 as i32, brush, INK);
         }
-        for &(x, y) in &points {
+        let radius = options.point_size.radius(points.len(), size);
+        for &(x, y, index) in &points {
             let (px, py) = lay.px(x, y);
-            canvas.splat(px as i32, py as i32, brush, 0.0, INK);
+            let color = match appearance {
+                Appearance::Color => unpack_color(model.colors[index]).unwrap_or(INK),
+                _ => INK,
+            };
+            canvas.splat(px as i32, py as i32, radius.max(brush), 0.0, color);
         }
         // Faint plan outline so an empty section still shows the
         // footprint it was cut from.
         let (x0, y0) = lay.px(0.0, 0.0);
         let (x1, y1) = lay.px(view_w, view_h);
-        let faint = [203, 213, 225];
         canvas.line(x0 as i32, y0 as i32, x1 as i32, y0 as i32, 0, faint);
         canvas.line(x1 as i32, y0 as i32, x1 as i32, y1 as i32, 0, faint);
         canvas.line(x1 as i32, y1 as i32, x0 as i32, y1 as i32, 0, faint);
         canvas.line(x0 as i32, y1 as i32, x0 as i32, y0 as i32, 0, faint);
+    } else if model.is_mesh && appearance == Appearance::Line {
+        // Linework only: visible edges (show-through acceptable, as
+        // in the DXF), plus loose points as ink dots.
+        let brush = if size >= 2048 { 1 } else { 0 };
+        for seg in visible_edges(model, kind) {
+            let (x0, y0) = lay.px(seg[0].0, seg[0].1);
+            let (x1, y1) = lay.px(seg[1].0, seg[1].1);
+            canvas.line(x0 as i32, y0 as i32, x1 as i32, y1 as i32, brush, INK);
+        }
+        let radius = options.point_size.radius(model.loose_points.len(), size);
+        for &index in &model.loose_points {
+            let (u, v, near) = project(model, kind, model.positions[index as usize]);
+            let (px, py) = lay.px(u, v);
+            canvas.splat(px as i32, py as i32, radius, near as f32, INK);
+        }
     } else if model.is_mesh {
+        // GLB UVs are top-origin; OBJ/PLY UVs are bottom-origin.
+        let flip_v = model.source_format != "GLB";
         for (i, face) in model.faces.iter().enumerate() {
             let normal = face_normal(model, *face);
-            let face_color = unpack_color(model.face_colors[i]);
             let shade = flat_shade(normal, dir);
+            let mut screen = [(0.0f32, 0.0f32, 0.0f32); 3];
+            for (k, &index) in face.iter().enumerate() {
+                let (u, v, near) = project(model, kind, model.positions[index as usize]);
+                let (px, py) = lay.px(u, v);
+                screen[k] = (px, py, near as f32);
+            }
+            let textured = if appearance == Appearance::Color {
+                model
+                    .face_texture
+                    .get(i)
+                    .copied()
+                    .flatten()
+                    .and_then(|t| model.textures.get(t))
+                    .zip(model.face_uvs.get(i))
+            } else {
+                None
+            };
+            if let Some((texture, uvs)) = textured {
+                rasterize_textured(&mut canvas, screen, *uvs, texture, flip_v);
+                continue;
+            }
+            let face_color = if appearance == Appearance::Color {
+                unpack_color(model.face_colors[i])
+            } else {
+                None
+            };
             let mut pts = [(0.0f32, 0.0f32, 0.0f32, shade); 3];
             for (k, &index) in face.iter().enumerate() {
-                let p = model.positions[index as usize];
-                let (u, v, near) = project(model, kind, p);
-                let (px, py) = lay.px(u, v);
-                let color = face_color
-                    .or_else(|| unpack_color(model.colors[index as usize]))
-                    .unwrap_or(shade);
-                pts[k] = (px, py, near as f32, color);
+                let color = match appearance {
+                    Appearance::Color => face_color
+                        .or_else(|| unpack_color(model.colors[index as usize]))
+                        .unwrap_or(shade),
+                    _ => shade,
+                };
+                pts[k] = (screen[k].0, screen[k].1, screen[k].2, color);
             }
             canvas.triangle(pts);
         }
-    } else {
-        // Splat radius from density: sparse clouds get visible dots,
-        // dense clouds single pixels.
-        let radius = if model.positions.len() < 20_000 && size >= 1024 {
-            1
-        } else {
-            0
-        };
-        // Depth range for shading uncolored points.
-        let (_, _, _, _, na, _) = kind.axes();
-        let depth_extent = model.extents[na].max(1e-9);
-        for (i, p) in model.positions.iter().enumerate() {
-            let (u, v, near) = project(model, kind, *p);
-            let (px, py) = lay.px(u, v);
-            let color = unpack_color(model.colors[i]).unwrap_or_else(|| {
-                let t = 0.35 + 0.65 * ((near / depth_extent) + 0.5).clamp(0.0, 1.0);
-                [
-                    (71.0 * t + 60.0) as u8,
-                    (85.0 * t + 60.0) as u8,
-                    (105.0 * t + 70.0) as u8,
-                ]
-            });
-            canvas.splat(px as i32, py as i32, radius, near as f32, color);
+        // Loose points of a combined scene, over the faces.
+        if !model.loose_points.is_empty() {
+            draw_points(
+                &mut canvas,
+                model,
+                kind,
+                &lay,
+                options,
+                size,
+                &model.loose_points,
+            );
         }
+    } else {
+        let all: Vec<u32> = (0..model.positions.len() as u32).collect();
+        draw_points(&mut canvas, model, kind, &lay, options, size, &all);
     }
 
     annotate_png(&mut canvas, &lay, &labels, options.dimensions);
     canvas.to_png()
+}
+
+/// Draw colored/plain/ink points at the chosen point size.
+fn draw_points(
+    canvas: &mut Canvas,
+    model: &Model,
+    kind: ViewKind,
+    lay: &Layout,
+    options: &ViewsOptions,
+    size: u32,
+    indices: &[u32],
+) {
+    let radius = options.point_size.radius(indices.len(), size);
+    let (_, _, _, _, na, _) = kind.axes();
+    let depth_extent = model.extents[na].max(1e-9);
+    for &index in indices {
+        let i = index as usize;
+        let (u, v, near) = project(model, kind, model.positions[i]);
+        let (px, py) = lay.px(u, v);
+        let color = match options.appearance {
+            Appearance::Line => INK,
+            Appearance::Plain => depth_shade(near, depth_extent),
+            Appearance::Color => {
+                unpack_color(model.colors[i]).unwrap_or_else(|| depth_shade(near, depth_extent))
+            }
+        };
+        canvas.splat(px as i32, py as i32, radius, near as f32, color);
+    }
+}
+
+/// Plain depth shading for uncolored points.
+fn depth_shade(near: f64, depth_extent: f64) -> Rgb {
+    let t = 0.35 + 0.65 * ((near / depth_extent) + 0.5).clamp(0.0, 1.0);
+    [
+        (71.0 * t + 60.0) as u8,
+        (85.0 * t + 60.0) as u8,
+        (105.0 * t + 70.0) as u8,
+    ]
+}
+
+/// Rasterize one UV-mapped triangle sampling the full texture
+/// (barycentric UV interpolation, depth-tested like `Canvas::triangle`).
+fn rasterize_textured(
+    canvas: &mut Canvas,
+    pts: [(f32, f32, f32); 3],
+    uvs: [[f32; 2]; 3],
+    texture: &DecodedTexture,
+    flip_v: bool,
+) {
+    let [(x0, y0, d0), (x1, y1, d1), (x2, y2, d2)] = pts;
+    let area = (x1 - x0) * (y2 - y0) - (y1 - y0) * (x2 - x0);
+    if area.abs() < 1e-9 {
+        return;
+    }
+    let min_x = x0.min(x1).min(x2).floor().max(0.0) as i32;
+    let max_x = x0.max(x1).max(x2).ceil().min(canvas.width as f32 - 1.0) as i32;
+    let min_y = y0.min(y1).min(y2).floor().max(0.0) as i32;
+    let max_y = y0.max(y1).max(y2).ceil().min(canvas.height as f32 - 1.0) as i32;
+    if min_x > max_x || min_y > max_y {
+        return;
+    }
+    for y in min_y..=max_y {
+        for x in min_x..=max_x {
+            let px = x as f32 + 0.5;
+            let py = y as f32 + 0.5;
+            let w0 = ((x1 - px) * (y2 - py) - (y1 - py) * (x2 - px)) / area;
+            let w1 = ((x2 - px) * (y0 - py) - (y2 - py) * (x0 - px)) / area;
+            let w2 = 1.0 - w0 - w1;
+            if w0 < -0.001 || w1 < -0.001 || w2 < -0.001 {
+                continue;
+            }
+            let depth = w0 * d0 + w1 * d1 + w2 * d2;
+            let u = w0 * uvs[0][0] + w1 * uvs[1][0] + w2 * uvs[2][0];
+            let v = w0 * uvs[0][1] + w1 * uvs[1][1] + w2 * uvs[2][1];
+            canvas.set_depth(x, y, depth, texture.sample(u, v, flip_v));
+        }
+    }
 }
 
 /// Title, dimension lines, and scale bar, drawn only inside the
@@ -1852,8 +3965,32 @@ fn render_dxf(model: &Model, kind: ViewKind, options: &ViewsOptions) -> Result<V
             LAYER_TEXT,
         )?;
 
+        // DXF is always true-scale linework: visible mesh edges
+        // (show-through acceptable) and projected points. Point true
+        // color follows --appearance color; plain/line write no color.
+        let point_color = |index: usize| -> Option<Rgb> {
+            if options.appearance == Appearance::Color {
+                unpack_color(model.colors[index])
+            } else {
+                None
+            }
+        };
         if kind == ViewKind::Section {
-            let (segments, points) = section_geometry(model, options.section.unwrap_or(0.0));
+            let (segments, slab_segments, points) = section_geometry(
+                model,
+                options.section.unwrap_or(0.0),
+                options.section_thickness,
+            );
+            for seg in &slab_segments {
+                dxf::write_line(
+                    out,
+                    &mut state,
+                    [seg[0].0, seg[0].1, 0.0],
+                    [seg[1].0, seg[1].1, 0.0],
+                    None,
+                    LAYER_GEOMETRY,
+                )?;
+            }
             for seg in &segments {
                 dxf::write_line(
                     out,
@@ -1864,8 +4001,14 @@ fn render_dxf(model: &Model, kind: ViewKind, options: &ViewsOptions) -> Result<V
                     LAYER_GEOMETRY,
                 )?;
             }
-            for &(x, y) in &points {
-                dxf::write_point_on_layer(out, &mut state, [x, y, 0.0], None, LAYER_GEOMETRY)?;
+            for &(x, y, index) in &points {
+                dxf::write_point_on_layer(
+                    out,
+                    &mut state,
+                    [x, y, 0.0],
+                    point_color(index),
+                    LAYER_GEOMETRY,
+                )?;
             }
         } else if model.is_mesh {
             for seg in visible_edges(model, kind) {
@@ -1878,6 +4021,16 @@ fn render_dxf(model: &Model, kind: ViewKind, options: &ViewsOptions) -> Result<V
                     LAYER_GEOMETRY,
                 )?;
             }
+            for &index in &model.loose_points {
+                let (u, v, _) = project(model, kind, model.positions[index as usize]);
+                dxf::write_point_on_layer(
+                    out,
+                    &mut state,
+                    [u, v, 0.0],
+                    point_color(index as usize),
+                    LAYER_GEOMETRY,
+                )?;
+            }
         } else {
             for (i, p) in model.positions.iter().enumerate() {
                 let (u, v, _) = project(model, kind, *p);
@@ -1885,7 +4038,7 @@ fn render_dxf(model: &Model, kind: ViewKind, options: &ViewsOptions) -> Result<V
                     out,
                     &mut state,
                     [u, v, 0.0],
-                    unpack_color(model.colors[i]),
+                    point_color(i),
                     LAYER_GEOMETRY,
                 )?;
             }
@@ -2008,16 +4161,48 @@ impl Timer {
     }
 }
 
-fn generate<R: Read + Seek>(
-    reader: &mut PlyReader<R>,
+/// Render description for summaries/reports, e.g.
+/// `OBJ mesh, textured faces` / `LAZ point cloud, RGB points, point
+/// size auto`.
+fn render_description(model: &Model, options: &ViewsOptions) -> String {
+    let kind = if model.is_mesh { "mesh" } else { "point cloud" };
+    let what = match (model.is_mesh, options.appearance) {
+        (true, Appearance::Line) => "visible-edge linework".to_string(),
+        (true, Appearance::Plain) => "shaded faces (plain)".to_string(),
+        (true, Appearance::Color) => match model.color_source {
+            "texture" => "textured faces".to_string(),
+            "plain" => "shaded faces".to_string(),
+            other => format!("shaded faces, {other}"),
+        },
+        (false, Appearance::Line) => {
+            format!("ink points, point size {}", options.point_size.name())
+        }
+        (false, Appearance::Plain) => format!(
+            "plain depth-shaded points, point size {}",
+            options.point_size.name()
+        ),
+        (false, Appearance::Color) => {
+            let source = match model.color_source {
+                "RGB" => "RGB points".to_string(),
+                "classification" => "classification-colored points".to_string(),
+                "intensity" => "intensity-shaded points".to_string(),
+                _ => "plain depth-shaded points".to_string(),
+            };
+            format!("{source}, point size {}", options.point_size.name())
+        }
+    };
+    format!("{} {kind}, {what}", model.source_format)
+}
+
+fn generate(
+    model: Model,
     base_name: &str,
     options: &ViewsOptions,
+    units_note: Option<String>,
     sink: &mut dyn ProgressSink,
 ) -> Result<(Vec<ViewOutput>, ViewsSummary)> {
     options.validate()?;
     let timer = Timer::start();
-    let model = load_model(reader, options, sink)?;
-
     if let Some(height) = options.section {
         if height > model.extents[2] {
             return Err(PlyError::invalid_option(format!(
@@ -2033,13 +4218,26 @@ fn generate<R: Read + Seek>(
             )));
         }
     }
+    let description = render_description(&model, options);
+    let mut notes = Vec::new();
+    if let Some(note) = units_note {
+        notes.push(note);
+    }
+    notes.push(format!("Views rendered from: {description}."));
+    if options.dxf {
+        notes.push(
+            "DXF views are true-scale linework: visible mesh edges (show-through \
+             acceptable, not full hidden-line removal) and projected points."
+                .to_string(),
+        );
+    }
+    notes.extend(model.notes.iter().cloned());
 
     let views = options.all_views();
     let total = views.len() as u64;
     let mut outputs = Vec::new();
     let mut previews = Vec::new();
     let mut output_bytes = 0u64;
-    let mut notes = model.notes.clone();
     for (index, kind) in views.iter().enumerate() {
         if sink.cancelled() {
             return Err(PlyError::new(
@@ -2068,8 +4266,12 @@ fn generate<R: Read + Seek>(
         output_bytes += png.as_ref().map(|p| p.len() as u64).unwrap_or(0)
             + dxf.as_ref().map(|d| d.len() as u64).unwrap_or(0);
         if *kind == ViewKind::Section {
-            let (segments, points) = section_geometry(&model, options.section.unwrap_or(0.0));
-            if segments.is_empty() && points.is_empty() {
+            let (segments, slab_segments, points) = section_geometry(
+                &model,
+                options.section.unwrap_or(0.0),
+                options.section_thickness,
+            );
+            if segments.is_empty() && slab_segments.is_empty() && points.is_empty() {
                 notes.push(format!(
                     "Section cut at {} {} intersects no geometry (the model may be \
                      hollow or open at that height), so the section view shows only \
@@ -2109,13 +4311,28 @@ fn generate<R: Read + Seek>(
         output_bytes,
         previews,
         notes,
+        units_used: options.units,
+        source_format: model.source_format.clone(),
+        render_description: description,
         elapsed_secs: timer.elapsed_secs(),
     };
     Ok((outputs, summary))
 }
 
-/// Generate views from PLY bytes (web version). `base_name` names the
-/// outputs (`house` → `house_front.png`, ...).
+/// Unknown-format error for views (formatted, per file).
+fn unknown_views_format(label: &str) -> PlyError {
+    PlyError::unsupported_input(format!(
+        "{label} is not a format ScanForge reads. Views accept .ply, .obj, .e57, \
+         .las, .laz, and .glb files, for example:\n    scanforge views scan.ply \
+         -u m\nRun scanforge views -? for all switches."
+    ))
+}
+
+/// Generate views from input bytes in any hub format (web version).
+/// `label` names the file (extension/magic dispatch); `base_name`
+/// names the outputs (`house` → `house_front.png`, ...). OBJ MTL /
+/// texture sidecars are unavailable from bytes alone and are noted;
+/// PLY texture sidecars likewise.
 pub fn generate_views_bytes(
     bytes: &[u8],
     label: &str,
@@ -2123,29 +4340,84 @@ pub fn generate_views_bytes(
     options: &ViewsOptions,
     sink: &mut dyn ProgressSink,
 ) -> Result<(Vec<ViewOutput>, ViewsSummary)> {
-    let mut reader = PlyReader::open(Source::new(Cursor::new(bytes), format!("\"{label}\"")))?;
-    generate(&mut reader, base_name, options, sink)
+    options.validate()?;
+    let format = InputFormat::detect(label, bytes).ok_or_else(|| unknown_views_format(label))?;
+    if format == InputFormat::Ply {
+        let mut reader = PlyReader::open(Source::new(Cursor::new(bytes), format!("\"{label}\"")))?;
+        let (units, note) = options.resolve_units(reader.header.declared_units(), label)?;
+        let mut resolved = options.clone();
+        resolved.units = units;
+        resolved.units_explicit = true;
+        let model = load_model(&mut reader, &resolved, None, sink)?;
+        return generate(model, base_name, &resolved, note, sink);
+    }
+    let scene = load_scene_bytes(bytes, label)?;
+    let (units, note) = options.resolve_units(scene.declared_units, label)?;
+    let mut resolved = options.clone();
+    resolved.units = units;
+    resolved.units_explicit = true;
+    let model = model_from_scene(&scene, label, &resolved, sink)?;
+    generate(model, base_name, &resolved, note, sink)
 }
 
-/// Generate views from a PLY file and write them into `output_dir`
-/// (created if missing) as `<base>_<view>.png/.dxf`. Each file is
-/// written to a `.partial` name and renamed into place, so an
-/// interrupted run never leaves a truncated view that looks finished.
+/// Generate views from an input file in any hub format and write them
+/// into `output_dir` (created if missing) as
+/// `<base>_<view>.png/.dxf`. OBJ MTL/textures and a PLY texture image
+/// are read from beside the input. Each file is written to a
+/// `.partial` name and renamed into place, so an interrupted run
+/// never leaves a truncated view that looks finished.
 pub fn generate_views_file(
     input: &Path,
     output_dir: &Path,
     options: &ViewsOptions,
     sink: &mut dyn ProgressSink,
 ) -> Result<ViewsSummary> {
+    options.validate()?;
     let base_name = input
         .file_stem()
         .map(|s| s.to_string_lossy().into_owned())
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| "scanforge".to_string());
-    let file =
-        File::open(input).map_err(|e| input_io_error(&format!("\"{}\"", input.display()), &e))?;
-    let mut reader = PlyReader::open(Source::new(file, format!("\"{}\"", input.display())))?;
-    let (outputs, mut summary) = generate(&mut reader, &base_name, options, sink)?;
+    let label = input.display().to_string();
+    let format = match InputFormat::from_label(&label) {
+        Some(format) => format,
+        None => {
+            // Magic-byte fallback for extensionless/renamed files.
+            let mut head = [0u8; 16];
+            let read = File::open(input)
+                .and_then(|mut f| f.read(&mut head))
+                .map_err(|e| input_io_error(&format!("\"{label}\""), &e))?;
+            InputFormat::from_magic(&head[..read]).ok_or_else(|| unknown_views_format(&label))?
+        }
+    };
+    let (outputs, mut summary) = if format == InputFormat::Ply {
+        let file = File::open(input).map_err(|e| input_io_error(&format!("\"{label}\""), &e))?;
+        let mut reader = PlyReader::open(Source::new(file, format!("\"{label}\"")))?;
+        let (units, note) = options.resolve_units(reader.header.declared_units(), &label)?;
+        let mut resolved = options.clone();
+        resolved.units = units;
+        resolved.units_explicit = true;
+        // PLY texture sidecar beside the input (basename only — the
+        // header value is untrusted and must not escape the folder).
+        let texture_bytes = reader.header.texture_file().and_then(|name| {
+            let base = crate::model::basename(&name);
+            let path = input
+                .parent()
+                .map(|p| p.join(&base))
+                .unwrap_or_else(|| PathBuf::from(&base));
+            std::fs::read(path).ok()
+        });
+        let model = load_model(&mut reader, &resolved, texture_bytes.as_deref(), sink)?;
+        generate(model, &base_name, &resolved, note, sink)?
+    } else {
+        let scene = load_scene_file(input)?;
+        let (units, note) = options.resolve_units(scene.declared_units, &label)?;
+        let mut resolved = options.clone();
+        resolved.units = units;
+        resolved.units_explicit = true;
+        let model = model_from_scene(&scene, &label, &resolved, sink)?;
+        generate(model, &base_name, &resolved, note, sink)?
+    };
 
     std::fs::create_dir_all(output_dir)
         .map_err(|e| output_io_error(&format!("output folder \"{}\"", output_dir.display()), &e))?;
@@ -2430,5 +4702,106 @@ mod tests {
         assert_eq!(format_dimension(42.60), "42.6");
         assert_eq!(format_dimension(4.0), "4");
         assert_eq!(format_dimension(0.126), "0.13");
+    }
+    fn base64_decode(text: &str) -> Vec<u8> {
+        let value = |c: u8| -> u32 {
+            match c {
+                b'A'..=b'Z' => (c - b'A') as u32,
+                b'a'..=b'z' => (c - b'a' + 26) as u32,
+                b'0'..=b'9' => (c - b'0' + 52) as u32,
+                b'+' => 62,
+                b'/' => 63,
+                _ => 0,
+            }
+        };
+        let bytes: Vec<u8> = text.bytes().filter(|c| !c.is_ascii_whitespace()).collect();
+        let mut out = Vec::new();
+        for chunk in bytes.chunks(4) {
+            let mut acc = 0u32;
+            let mut pad = 0;
+            for &c in chunk {
+                acc = (acc << 6) | value(c);
+                if c == b'=' {
+                    pad += 1;
+                }
+            }
+            acc <<= 6 * (4 - chunk.len());
+            out.push((acc >> 16) as u8);
+            if pad < 2 {
+                out.push((acc >> 8) as u8);
+            }
+            if pad < 1 {
+                out.push(acc as u8);
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn texture_png_round_trip_and_jpeg_baseline() {
+        // PNG: encode with the core encoder, decode back exactly.
+        let mut rgb = Vec::new();
+        for y in 0..8u8 {
+            for x in 0..8u8 {
+                rgb.extend_from_slice(&[x * 30, y * 30, 99]);
+            }
+        }
+        let png = crate::image::encode_png(8, 8, &rgb);
+        let decoded = decode_texture(&png).unwrap();
+        assert_eq!((decoded.width, decoded.height), (8, 8));
+        assert_eq!(decoded.pixels[0], [0, 0, 99]);
+        assert_eq!(decoded.pixels[63], [210, 210, 99]);
+        // Sampling wraps and flips v for OBJ/PLY UVs.
+        assert_eq!(decoded.sample(0.0, 0.0, true), [0, 210, 99]);
+        assert_eq!(decoded.sample(1.0, 1.0, false), [0, 0, 99]);
+
+        // Baseline JPEG (16x16 gradient, generated fixture): corners
+        // land near the source colors.
+        let jpeg = base64_decode(
+            "/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAAMCAgICAgMCAgIDAwMDBAYEBAQEBAgGBgUGCQgKCgkICQkKDA8MCgsOCwkJDRENDg8QEBEQCgwSExIQEw8QEBD/2wBDAQMDAwQDBAgEBAgQCwkLEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBD/wAARCAAQABADASIAAhEBAxEB/8QAHwAAAQUBAQEBAQEAAAAAAAAAAAECAwQFBgcICQoL/8QAtRAAAgEDAwIEAwUFBAQAAAF9AQIDAAQRBRIhMUEGE1FhByJxFDKBkaEII0KxwRVS0fAkM2JyggkKFhcYGRolJicoKSo0NTY3ODk6Q0RFRkdISUpTVFVWV1hZWmNkZWZnaGlqc3R1dnd4eXqDhIWGh4iJipKTlJWWl5iZmqKjpKWmp6ipqrKztLW2t7i5usLDxMXGx8jJytLT1NXW19jZ2uHi4+Tl5ufo6erx8vP09fb3+Pn6/8QAHwEAAwEBAQEBAQEBAQAAAAAAAAECAwQFBgcICQoL/8QAtREAAgECBAQDBAcFBAQAAQJ3AAECAxEEBSExBhJBUQdhcRMiMoEIFEKRobHBCSMzUvAVYnLRChYkNOEl8RcYGRomJygpKjU2Nzg5OkNERUZHSElKU1RVVldYWVpjZGVmZ2hpanN0dXZ3eHl6goOEhYaHiImKkpOUlZaXmJmaoqOkpaanqKmqsrO0tba3uLm6wsPExcbHyMnK0tPU1dbX2Nna4uPk5ebn6Onq8vP09fb3+Pn6/9oADAMBAAIRAxEAPwD5V8KfCn7n+jfpXs3hP4U/c/0b9K9i8J/Cn7n+jenavZvCnwp+5/o36V18Q+IG/vk+D3ij/D9/t1P/2Q==",
+        );
+        let decoded = decode_texture(&jpeg).unwrap();
+        assert_eq!((decoded.width, decoded.height), (16, 16));
+        let top_left = decoded.pixels[0];
+        let bottom_right = decoded.pixels[255];
+        assert!(top_left[0] < 40 && top_left[1] < 40, "{top_left:?}");
+        assert!(
+            bottom_right[0] > 200 && bottom_right[1] > 200,
+            "{bottom_right:?}"
+        );
+        assert!((decoded.pixels[8 * 16 + 8][2] as i32 - 128).abs() < 24);
+
+        // Progressive JPEG is a named fallback, not a crash.
+        let progressive = base64_decode(
+            "/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAAMCAgICAgMCAgIDAwMDBAYEBAQEBAgGBgUGCQgKCgkICQkKDA8MCgsOCwkJDRENDg8QEBEQCgwSExIQEw8QEBD/2wBDAQMDAwQDBAgEBAgQCwkLEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBD/wgARCAAQABADASIAAhEBAxEB/8QAFQABAQAAAAAAAAAAAAAAAAAABgf/xAAVAQEBAAAAAAAAAAAAAAAAAAABA//aAAwDAQACEAMQAAABlTNizqf/xAAWEAADAAAAAAAAAAAAAAAAAAAABAX/2gAIAQEAAQUCVlCkoUlCso//xAAXEQEAAwAAAAAAAAAAAAAAAAAGACEy/9oACAEDAQE/AR6jNz//xAAXEQADAQAAAAAAAAAAAAAAAAAABQZh/9oACAECAQE/AWFBp//EABUQAQEAAAAAAAAAAAAAAAAAAAAy/9oACAEBAAY/ApSlL//EABUQAQEAAAAAAAAAAAAAAAAAAAAx/9oACAEBAAE/IZkSJM//2gAMAwEAAgADAAAAEAv/xAAWEQADAAAAAAAAAAAAAAAAAAAAQaH/2gAIAQMBAT8Qms//xAAVEQEBAAAAAAAAAAAAAAAAAAAAMf/aAAgBAgEBPxCz/8QAFxABAQEBAAAAAAAAAAAAAAAAAPFBof/aAAgBAQABPxCWhuHiW//Z",
+        );
+        let err = decode_texture(&progressive).err().unwrap();
+        assert!(err.contains("progressive"), "{err}");
+        assert!(decode_texture(b"not an image").is_err());
+        assert!(decode_texture(&png[..20]).is_err());
+    }
+
+    #[test]
+    fn appearance_point_size_and_classification_colors() {
+        assert_eq!(Appearance::parse("color").unwrap(), Appearance::Color);
+        assert_eq!(Appearance::parse("PLAIN").unwrap(), Appearance::Plain);
+        assert_eq!(Appearance::parse("line").unwrap(), Appearance::Line);
+        assert!(Appearance::parse("sparkly").is_err());
+        assert_eq!(PointSize::parse("auto").unwrap(), PointSize::Auto);
+        assert_eq!(PointSize::parse("large").unwrap(), PointSize::Large);
+        assert!(PointSize::parse("huge").is_err());
+        // Auto: sparse large, dense single-pixel; explicit sizes scale.
+        assert_eq!(PointSize::Auto.radius(2_005, 2048), 2);
+        assert_eq!(PointSize::Auto.radius(200_533, 2048), 0);
+        assert_eq!(PointSize::Small.radius(10, 2048), 0);
+        assert!(PointSize::Large.radius(10, 2048) > PointSize::Medium.radius(10, 2048));
+        // Classification palette: ground/building/water distinct,
+        // unknown classes deterministic and distinct.
+        assert_ne!(classification_color(2), classification_color(6));
+        assert_ne!(classification_color(6), classification_color(9));
+        assert_eq!(classification_color(42), classification_color(42));
+        assert_ne!(classification_color(42), classification_color(43));
+        // Intensity ramp endpoints differ.
+        assert_ne!(intensity_color(0.0), intensity_color(1.0));
     }
 }

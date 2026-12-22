@@ -19,10 +19,13 @@ const TOPICS = [
   ["convert", "Convert"], ["views", "Views"],
   ["destination", "Destination / package"], ["file", "File / type"],
   ["units", "Units in file / output units"], ["reduce", "Reduce"],
+  ["sample-spacing", "Sample spacing (mesh to points)"],
   ["output", "Output folder"], ["resume", "Resume / restart"],
   ["views-which", "Views: which views"], ["views-format", "Views: formats"],
   ["views-section", "Views: section cut"], ["views-size", "Views: image size"],
-  ["views-dimensions", "Views: scale + dimensions"], ["progress", "Progress"],
+  ["views-dimensions", "Views: scale + dimensions"],
+  ["views-appearance", "Views: appearance"],
+  ["views-point-size", "Views: point size"], ["progress", "Progress"],
   ["output-history", "Output history"], ["errors", "Errors"],
   ["cli", "All switches"], ["examples", "Examples"], ["about", "Version / license"],
 ].map(([id, title]) => ({ id, group: "Help", title, body: `Body of ${id}.` }));
@@ -47,10 +50,16 @@ async function loadSide(side, { staleHistory = false } = {}) {
   w.__dialogQueue = [["/tmp/house.e57"], ["/tmp/scan.laz"]];
   const inspectStub = (name) => {
     if (/\.laz$/i.test(name)) {
-      throw "LAZ is compressed LAS; decompress it to .las first (e.g. laszip) and add the .las file.";
+      return {
+        name,
+        description:
+          "point cloud · 2,005 vertices · 12.0 × 8.0 × 5.8 · " +
+          "units: not declared · vertex color · no texture · no GPS · no lighting",
+        declared_units: null, declared_units_name: null,
+      };
     }
     return {
-      name, description: "E57 · 1,234 points · 2.0 × 3.0 × 1.0",
+      name, description: "point cloud · 1,234 vertices · 2.0 × 3.0 × 1.0 m · units: meters",
       declared_units: "m", declared_units_name: "meters",
     };
   };
@@ -62,6 +71,16 @@ async function loadSide(side, { staleHistory = false } = {}) {
       if (cmd === "history_load") return "[]";
       if (cmd === "plugin:dialog|open") return w.__dialogQueue.shift() || null;
       if (cmd === "inspect") return inspectStub(args.path.split("/").pop());
+      if (cmd === "generate_views") return {
+        done: args.request.paths.length, failed: 0,
+        results: args.request.paths.map((path) => ({
+          input: path, output_dir: "/tmp/house_views", ok: true,
+          message: "Overall dimensions: 2 m wide.",
+          notes: ["Views rendered from: E57 point cloud, RGB points."],
+          files: ["house_front.png", "house_front.dxf"],
+          previews: [{ name: "front", data_url: "data:image/png;base64,iVBORw==" }],
+        })),
+      };
       if (cmd === "convert_files") return {
         converted: 1, failed: 0,
         results: [{
@@ -105,15 +124,30 @@ async function loadSide(side, { staleHistory = false } = {}) {
         },
         inspect_any: (bytes, label) => {
           if (/\.laz$/i.test(label)) {
-            throw "LAZ is compressed LAS; decompress it to .las first (e.g. laszip) and add the .las file.";
+            return JSON.stringify({
+              name: label,
+              description:
+                "point cloud · 2,005 vertices · 12.0 × 8.0 × 5.8 · " +
+                "units: not declared · vertex color · no texture · no GPS · no lighting",
+              declared_units: null, declared_units_name: null,
+            });
           }
           return JSON.stringify({
             name: label,
-            description: "E57 · 1,234 points · 2.0 × 3.0 × 1.0",
+            description: "point cloud · 1,234 vertices · 2.0 × 3.0 × 1.0 m · units: meters",
             declared_units: "m", declared_units_name: "meters",
           });
         },
-        views_ply: () => {},
+        views_any: (...args) => {
+          globalThis.__viewsAnyArgs = args;
+          return {
+            zip: new Uint8Array([4, 5, 6]),
+            summary: "Views for house.e57: overall dimensions 2 m wide.",
+            preview_names: '["front"]',
+            preview: () => new Uint8Array([137, 80, 78, 71]),
+            free: () => {},
+          };
+        },
         help_topics: () => ${JSON.stringify(TOPICS_JSON)}, version: () => "1.0.1" })`);
     // jsdom has no blob URLs / downloads: capture the ZIP name instead.
     w.URL.createObjectURL = () => "blob:stub";
@@ -247,8 +281,8 @@ for (const side of ["gui", "web"]) {
   }
   const desc = d.querySelector("#files .desc");
   check(`${tag}: metadata line renders inspect description`,
-    !!desc && desc.textContent.includes("E57 · 1,234 points") &&
-    desc.textContent.includes("Units: meters (from file)"));
+    !!desc && desc.textContent.includes("point cloud · 1,234 vertices") &&
+    desc.textContent.includes("units: meters"));
   check(`${tag}: declared units prepopulate Units in file`,
     d.getElementById("units-source").value === "m");
   check(`${tag}: preview uses first file base name`,
@@ -273,9 +307,22 @@ for (const side of ["gui", "web"]) {
     input.dispatchEvent(new w.Event("change", { bubbles: true }));
     await tick(); await tick();
   }
-  const bad = d.querySelector("#files .desc.bad");
-  check(`${tag}: LAZ bad file shows remedy`,
-    !!bad && bad.textContent.includes("decompress it to .las"));
+  for (let i = 0; i < 20; i += 1) {
+    if (d.getElementById("files").textContent.includes("scan.laz")) break;
+    await tick();
+  }
+  const lazDesc = [...d.querySelectorAll("#files .desc")]
+    .find((el) => el.textContent.includes("2,005 vertices"));
+  check(`${tag}: LAZ metadata shows units not declared — choose below`,
+    !!lazDesc &&
+    lazDesc.textContent.includes("units: not declared — choose below"));
+
+  // Sample spacing control: default 5mm, editable, carried in request.
+  const spacing = d.getElementById("sample-spacing");
+  check(`${tag}: sample spacing defaults to 5mm`,
+    !!spacing && spacing.value === "5mm");
+  spacing.value = "50mm";
+  spacing.dispatchEvent(new w.Event("input", { bubbles: true }));
 
   // Convert with Custom E57: request contract + results + clear-upload.
   d.getElementById("convert").click();
@@ -285,27 +332,129 @@ for (const side of ["gui", "web"]) {
     check(`${tag}: convert_files sends destination null + formats csv`,
       !!call && call[1].request.destination === null &&
       call[1].request.formats === "e57");
+    check(`${tag}: convert_files sends sample_spacing 50mm`,
+      !!call && call[1].request.sample_spacing === "50mm");
   } else {
     const args = w.__convertHubArgs || [];
     check(`${tag}: convert_hub sends destination "" + formats csv`,
       args[7] === "" && args[8] === "e57");
+    check(`${tag}: convert_hub sends sample spacing 50mm`,
+      args[9] === "50mm");
     check(`${tag}: download ZIP named house_scanforge.zip`,
       w.__downloadName === "house_scanforge.zip");
   }
   check(`${tag}: results list package files`,
     d.getElementById("results").textContent.includes("house.e57") &&
     d.getElementById("results").textContent.includes("scanforge-report.txt"));
-  check(`${tag}: succeeded file cleared, bad file kept`,
+  // GUI stub converts one file per batch call; web loops the queue.
+  check(`${tag}: succeeded files cleared from upload box`,
     !d.getElementById("files").textContent.includes("house.e57") &&
-    d.getElementById("files").textContent.includes("scan.laz"));
+    (side === "web"
+      ? !d.getElementById("files").textContent.includes("scan.laz")
+      : d.getElementById("files").textContent.includes("scan.laz")));
 
   // Destination card hidden in Views mode, back in Convert mode.
   d.querySelector('.mode-btn[data-mode="views"]').click(); await tick();
   check(`${tag}: card hidden in Views mode`,
     d.getElementById("destination-card").hidden === true);
+  check(`${tag}: sample spacing hidden in Views mode`,
+    d.getElementById("sample-field").hidden === true);
   d.querySelector('.mode-btn[data-mode="convert"]').click(); await tick();
   check(`${tag}: card back in Convert mode`,
     d.getElementById("destination-card").hidden === false);
+}
+
+
+// --- Item #7 views controls (executed clicks, visible results) ----------
+for (const side of ["gui", "web"]) {
+  const tag = `${side} views controls`;
+  const w = await loadSide(side);
+  const d = w.document;
+  // Add the E57 stub file, switch to Views, expand More options.
+  if (side === "gui") {
+    d.getElementById("dropzone").click(); await tick(); await tick();
+  } else {
+    const input = d.getElementById("file-input");
+    Object.defineProperty(input, "files", {
+      value: [new w.File(["scan"], "house.e57")], configurable: true,
+    });
+    input.dispatchEvent(new w.Event("change", { bubbles: true }));
+    await tick(); await tick();
+  }
+  for (let i = 0; i < 20; i += 1) {
+    if (d.getElementById("files").textContent.includes("house.e57")) break;
+    await tick();
+  }
+  d.querySelector('.mode-btn[data-mode="views"]').click(); await tick();
+  d.getElementById("more-toggle").click(); await tick();
+  check(`${tag}: views options visible in Views mode`,
+    d.getElementById("views-options").hidden === false);
+  const desc = d.querySelector("#files .desc");
+  check(`${tag}: metadata line names views render type (points)`,
+    !!desc && desc.textContent.includes("views: points"));
+
+  // Every new control exists with the mockup labels/defaults.
+  const appearance = d.getElementById("appearance");
+  const pointSize = d.getElementById("point-size");
+  const thickness = d.getElementById("section-thickness");
+  check(`${tag}: appearance default color/texture`,
+    !!appearance && appearance.value === "color" &&
+    appearance.selectedOptions[0].textContent.includes("Color / texture"));
+  check(`${tag}: point size default auto by density`,
+    !!pointSize && pointSize.value === "auto" &&
+    pointSize.selectedOptions[0].textContent.includes("Auto (by density)"));
+  check(`${tag}: section slab thickness field present`, !!thickness);
+  check(`${tag}: declared-units option present`,
+    [...d.getElementById("units-source").options]
+      .some((o) => o.value === "declared"));
+
+  // Change every new control; Generate stays enabled and labeled.
+  appearance.value = "plain";
+  appearance.dispatchEvent(new w.Event("change", { bubbles: true }));
+  pointSize.value = "large";
+  pointSize.dispatchEvent(new w.Event("change", { bubbles: true }));
+  d.getElementById("section-height").value = "1.2";
+  d.getElementById("section-height")
+    .dispatchEvent(new w.Event("input", { bubbles: true }));
+  thickness.value = "0.3";
+  thickness.dispatchEvent(new w.Event("input", { bubbles: true }));
+  await tick();
+  check(`${tag}: Generate Views enabled after control changes`,
+    d.getElementById("convert").disabled === false &&
+    d.getElementById("convert").textContent === "Generate Views");
+
+  // Info buttons for the new topics open their modals.
+  for (const id of ["views-appearance", "views-point-size", "views-section"]) {
+    const btn = d.querySelector(`[data-help="${id}"]`);
+    btn.click(); await tick();
+    check(`${tag}: info[${id}] opens "${titleOf[id]}"`,
+      d.getElementById("help-modal").hidden === false &&
+      d.getElementById("help-title").textContent === titleOf[id]);
+    d.getElementById("help-close").click(); await tick();
+  }
+
+  // Generate: request carries appearance/point-size/thickness.
+  d.getElementById("convert").click();
+  await tick(); await tick(); await tick();
+  if (side === "gui") {
+    const call = w.__invokeCalls.find(([c]) => c === "generate_views");
+    check(`${tag}: generate_views request carries new options`,
+      !!call && call[1].request.appearance === "plain" &&
+      call[1].request.point_size === "large" &&
+      call[1].request.section === "1.2" &&
+      call[1].request.section_thickness === "0.3");
+    check(`${tag}: views results + previews visible`,
+      d.getElementById("results").textContent.includes("house_front.png") &&
+      !!d.querySelector("#results .thumbs img"));
+  } else {
+    const args = w.__viewsAnyArgs || [];
+    check(`${tag}: views_any called with new options`,
+      args[10] === "plain" && args[11] === "large" && args[12] === "0.3");
+    check(`${tag}: views ZIP downloaded`,
+      w.__downloadName === "house_views.zip");
+    check(`${tag}: views results visible`,
+      d.getElementById("results").textContent.includes("Views for house.e57"));
+  }
 }
 
 if (failures) { console.error(`${failures} UI test failure(s)`); process.exit(1); }

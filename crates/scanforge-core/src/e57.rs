@@ -24,10 +24,17 @@
 //! CompressedVector, the ASTM prototype field set); exotic codecs
 //! in the `codecs` vector are reported, not decoded.
 //!
-//! E57 coordinates are meters by specification. ScanForge records
-//! the actual unit in the scan description (`units: ...`) so its
-//! own round trips stay honest when the hub scaled to another
-//! target unit; the report warns about the convention.
+//! E57 coordinates are meters by specification: the writer scales
+//! a scene with known non-meter declared units to true meters (and
+//! reports the scale), and warns when units are unknown. Page
+//! CRC-32C checksums are stored big-endian, the CompressedVector
+//! `fileOffset`/`recordCount` are XML attributes, data packets are
+//! padded to a multiple of 4 bytes, and index packets use the spec
+//! form (type 0, 16-byte header, entries of starting record +
+//! physical offset). The reader also accepts ScanForge v1.2-and-
+//! earlier files (little-endian CRCs, child-element
+//! fileOffset/recordCount, unpadded data packets, type-2 index
+//! packets with record-count entries) so old outputs stay readable.
 
 use crate::error::{PlyError, Result};
 use crate::model::{
@@ -139,8 +146,19 @@ struct Field {
 
 /// Serialize a scene's points as E57. Faces cannot be carried by
 /// E57 (the hub reports that); vertices become the point cloud.
-/// Returns bytes plus honest-limit notes.
+/// Coordinates are scaled to true meters when the declared units
+/// are a known non-meter unit. Returns bytes plus honest-limit
+/// notes.
 pub fn write_e57(scene: &Scene) -> (Vec<u8>, Vec<String>) {
+    let (scene, scale_note) = scene.meters_cow("E57");
+    let (bytes, mut notes) = write_e57_meters(&scene);
+    if let Some(note) = scale_note {
+        notes.insert(0, note);
+    }
+    (bytes, notes)
+}
+
+fn write_e57_meters(scene: &Scene) -> (Vec<u8>, Vec<String>) {
     let mut notes = Vec::new();
     let count = scene.vertices.len();
     let has_color = scene.has_vertex_color();
@@ -235,7 +253,7 @@ pub fn write_e57(scene: &Scene) -> (Vec<u8>, Vec<String>) {
         .map(|f| f.kind.bits().div_ceil(8).max(1))
         .sum();
     let packet_header = 6 + 2 * fields.len();
-    let chunk = ((65535usize.saturating_sub(packet_header)) / per_point.max(1)).clamp(1, 65_536);
+    let chunk = ((65536usize.saturating_sub(packet_header)) / per_point.max(1)).clamp(1, 65_536);
 
     // Build data packets (logical bytes) with record counts.
     let mut data_packets: Vec<(Vec<u8>, u64)> = Vec::new();
@@ -246,8 +264,11 @@ pub fn write_e57(scene: &Scene) -> (Vec<u8>, Vec<String>) {
             .iter()
             .map(|f| encode_field(f, &scene.vertices[start..start + n], &value_of))
             .collect();
-        let packet_len = packet_header + buffers.iter().map(|b| b.len()).sum::<usize>();
-        debug_assert!(packet_len <= 65535);
+        let unpadded_len = packet_header + buffers.iter().map(|b| b.len()).sum::<usize>();
+        // Spec: data packets are padded to a multiple of 4 bytes;
+        // packetLogicalLengthMinus1 covers the padding.
+        let packet_len = unpadded_len.div_ceil(4) * 4;
+        debug_assert!(packet_len <= 65536);
         let mut packet = Vec::with_capacity(packet_len);
         packet.push(1); // data packet
         packet.push(0); // flags
@@ -259,11 +280,9 @@ pub fn write_e57(scene: &Scene) -> (Vec<u8>, Vec<String>) {
         for buffer in buffers {
             packet.extend_from_slice(&buffer);
         }
+        packet.resize(packet_len, 0);
         data_packets.push((packet, n as u64));
         start += n;
-    }
-    if data_packets.is_empty() {
-        data_packets.push((vec![1, 0, 0, 0, 0, 0], 0));
     }
 
     // Layout in logical space: header page, binary section, XML.
@@ -278,7 +297,9 @@ pub fn write_e57(scene: &Scene) -> (Vec<u8>, Vec<String>) {
     // Index tree: group entries until one root packet remains.
     // Each level's packets are laid out after the previous level.
     struct IndexPacket {
-        entries: Vec<(u64, usize)>, // (record count, child logical offset)
+        // Spec entries: (starting record index, child logical offset).
+        entries: Vec<(u64, usize)>,
+        records: u64,
         level: u8,
         logical_offset: usize,
     }
@@ -288,27 +309,41 @@ pub fn write_e57(scene: &Scene) -> (Vec<u8>, Vec<String>) {
         .zip(&data_offsets)
         .map(|((_, records), offset)| (*records, *offset))
         .collect();
+    if children.is_empty() {
+        // Zero points: one empty index packet, no data packets.
+        levels.push(vec![IndexPacket {
+            entries: Vec::new(),
+            records: 0,
+            level: 0,
+            logical_offset: cursor,
+        }]);
+        cursor += 16;
+    }
     let mut level = 0u8;
-    loop {
+    while levels.is_empty() || levels.last().map(|packets| packets.len()) != Some(1) {
         let mut packets: Vec<IndexPacket> = Vec::new();
+        let mut group_start = 0u64;
         for group in children.chunks(1000) {
+            let mut entries = Vec::with_capacity(group.len());
+            let mut start_record = group_start;
+            for (records, offset) in group {
+                entries.push((start_record, *offset));
+                start_record += records;
+            }
             packets.push(IndexPacket {
-                entries: group.to_vec(),
+                entries,
+                records: group.iter().map(|(records, _)| *records).sum(),
                 level,
                 logical_offset: cursor,
             });
-            cursor += 8 + group.len() * 16;
+            cursor += 16 + group.len() * 16;
+            group_start = start_record;
         }
-        let single = packets.len() == 1;
         children = packets
             .iter()
-            .map(|packet| {
-                (
-                    packet.entries.iter().map(|(records, _)| *records).sum(),
-                    packet.logical_offset,
-                )
-            })
+            .map(|packet| (packet.records, packet.logical_offset))
             .collect();
+        let single = packets.len() == 1;
         levels.push(packets);
         if single {
             break;
@@ -366,18 +401,21 @@ pub fn write_e57(scene: &Scene) -> (Vec<u8>, Vec<String>) {
     for packets in &levels {
         for packet in packets {
             let at = packet.logical_offset;
-            let packet_len = 8 + packet.entries.len() * 16;
-            logical[at] = 2; // index packet
+            // Spec index packet: type 0, 16-byte header (type,
+            // flags, packetLogicalLengthMinus1, entryCount,
+            // indexLevel, 9 reserved bytes), then 16-byte entries
+            // of (starting record index, physical offset).
+            let packet_len = 16 + packet.entries.len() * 16;
+            logical[at] = 0; // index packet
             logical[at + 1] = 0;
             put_u16(&mut logical, at + 2, (packet_len - 1) as u16);
             put_u16(&mut logical, at + 4, packet.entries.len() as u16);
             logical[at + 6] = packet.level;
-            logical[at + 7] = 0;
-            for (i, (records, child_offset)) in packet.entries.iter().enumerate() {
-                put_u64(&mut logical, at + 8 + i * 16, *records);
+            for (i, (starting_record, child_offset)) in packet.entries.iter().enumerate() {
+                put_u64(&mut logical, at + 16 + i * 16, *starting_record);
                 put_u64(
                     &mut logical,
-                    at + 16 + i * 16,
+                    at + 24 + i * 16,
                     logical_to_physical(*child_offset) as u64,
                 );
             }
@@ -389,7 +427,8 @@ pub fn write_e57(scene: &Scene) -> (Vec<u8>, Vec<String>) {
     let mut out = Vec::with_capacity(file_physical_length);
     for page in logical.chunks(PAGE_PAYLOAD) {
         out.extend_from_slice(page);
-        out.extend_from_slice(&crc32c(page).to_le_bytes());
+        // Spec: the page CRC-32C is stored big-endian.
+        out.extend_from_slice(&crc32c(page).to_be_bytes());
     }
     debug_assert_eq!(out.len(), file_physical_length);
     (out, notes)
@@ -491,7 +530,9 @@ fn read_bits(data: &[u8], bit_offset: usize, bits: usize) -> u128 {
 }
 
 fn build_xml(scene: &Scene, fields: &[Field], count: usize, section_physical: usize) -> String {
-    let guid = make_guid(scene);
+    let root_guid = make_guid(scene, "root");
+    let scan_guid = make_guid(scene, "scan");
+    let creation = creation_datetime_xml();
     let mut description_lines: Vec<String> = Vec::new();
     if let Some(unit) = scene.declared_units {
         description_lines.push(format!("units: {}", unit.name()));
@@ -543,21 +584,21 @@ fn build_xml(scene: &Scene, fields: &[Field], count: usize, section_physical: us
         "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
          <e57Root type=\"Structure\" xmlns=\"http://www.astm.org/COMMIT/E57/2010-e57-v1.0\">\n\
          <formatName type=\"String\"><![CDATA[ASTM E57 3D Imaging Data File]]></formatName>\n\
-         <guid type=\"String\"><![CDATA[{guid}]]></guid>\n\
+         <guid type=\"String\"><![CDATA[{root_guid}]]></guid>\n\
          <versionMajor type=\"Integer\">1</versionMajor>\n\
          <versionMinor type=\"Integer\">0</versionMinor>\n\
          <e57LibraryVersion type=\"String\"><![CDATA[ScanForge {version}]]></e57LibraryVersion>\n\
+         {creation}\
          {crs_part}\
          <data3D type=\"Vector\" allowHeterogeneousChildren=\"1\">\n\
          <vectorChild type=\"Structure\">\n\
-         <guid type=\"String\"><![CDATA[{guid}]]></guid>\n\
+         <guid type=\"String\"><![CDATA[{scan_guid}]]></guid>\n\
          <name type=\"String\"><![CDATA[ScanForge]]></name>\n\
          <description type=\"String\"><![CDATA[{description}]]></description>\n\
-         <points type=\"CompressedVector\">\n\
+         {creation}\
+         <points type=\"CompressedVector\" fileOffset=\"{section_physical}\" recordCount=\"{count}\">\n\
          <prototype type=\"Structure\">\n{prototype}</prototype>\n\
          <codecs type=\"Vector\" allowHeterogeneousChildren=\"1\"/>\n\
-         <recordCount type=\"Integer\">{count}</recordCount>\n\
-         <fileOffset type=\"Integer\">{section_physical}</fileOffset>\n\
          </points>\n\
          <pose type=\"Structure\">\n\
          <rotation type=\"Structure\"><w type=\"Float\">1</w><x type=\"Float\">0</x><y type=\"Float\">0</y><z type=\"Float\">0</z></rotation>\n\
@@ -586,9 +627,12 @@ fn cdata(text: &str) -> String {
     text.replace("]]>", "] ]>")
 }
 
-fn make_guid(scene: &Scene) -> String {
-    // Deterministic FNV-1a over shape facts; GUIDs only need to be
-    // unique-ish identifiers, not cryptographic.
+fn make_guid(scene: &Scene, salt: &str) -> String {
+    // FNV-1a over shape facts, the root/scan salt, wall-clock time,
+    // and a process counter, so root and scan GUIDs differ and
+    // separate files do not collide. GUIDs only need to be unique
+    // identifiers, not cryptographic.
+    static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let mut hash = 0xcbf2_9ce4_8422_2325u64;
     let mut mix = |bytes: &[u8]| {
         for &byte in bytes {
@@ -596,6 +640,14 @@ fn make_guid(scene: &Scene) -> String {
             hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
         }
     };
+    mix(salt.as_bytes());
+    mix(COUNTER
+        .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        .to_le_bytes()
+        .as_slice());
+    if let Ok(elapsed) = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH) {
+        mix(elapsed.as_nanos().to_le_bytes().as_slice());
+    }
     mix(scene.vertices.len().to_le_bytes().as_slice());
     mix(scene.faces.len().to_le_bytes().as_slice());
     for v in scene.vertices.iter().step_by(997).take(64) {
@@ -612,6 +664,24 @@ fn make_guid(scene: &Scene) -> String {
         a as u16,
         (b >> 48) as u16,
         b & 0xFFFF_FFFF_FFFF
+    )
+}
+
+/// `<creationDateTime>` element with the current time as GPS time
+/// (seconds since 1980-01-06T00:00 UTC, including the 18 leap
+/// seconds accumulated through 2017), not atomic-clock referenced.
+fn creation_datetime_xml() -> String {
+    let unix_seconds = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs_f64())
+        .unwrap_or(0.0);
+    let gps_seconds = unix_seconds - 315_964_800.0 + 18.0;
+    format!(
+        "<creationDateTime type=\"Structure\">\
+         <dateTimeValue type=\"Float\">{}</dateTimeValue>\
+         <isAtomicClockReferenced type=\"Integer\">0</isAtomicClockReferenced>\
+         </creationDateTime>\n",
+        fmt_f64(gps_seconds)
     )
 }
 
@@ -848,9 +918,13 @@ fn read_scan(
             );
         }
     }
+    // Spec form: fileOffset/recordCount are attributes of the
+    // CompressedVector element. ScanForge v1.2 and earlier wrote
+    // them as child elements; accept both.
     let record_count = points
-        .child("recordCount")
-        .and_then(|n| n.number())
+        .attr("recordCount")
+        .and_then(|v| v.trim().parse::<f64>().ok())
+        .or_else(|| points.child("recordCount").and_then(|n| n.number()))
         .unwrap_or(0.0) as usize;
     if record_count > MAX_SCENE_VERTICES {
         return Err(PlyError::unsupported_input(format!(
@@ -859,8 +933,9 @@ fn read_scan(
         )));
     }
     let file_offset = points
-        .child("fileOffset")
-        .and_then(|n| n.number())
+        .attr("fileOffset")
+        .and_then(|v| v.trim().parse::<f64>().ok())
+        .or_else(|| points.child("fileOffset").and_then(|n| n.number()))
         .ok_or_else(|| {
             PlyError::invalid_input(format!(
                 "{label} E57 points have no fileOffset. The file is corrupt."
@@ -950,7 +1025,7 @@ fn read_scan(
 
     // Data packets via the index tree, with a sequential fallback.
     let mut packets: Vec<(usize, usize)> = Vec::new(); // (physical, records)
-    collect_index(paged, index_physical, 0, &mut packets, label)?;
+    collect_index(paged, index_physical, 0, record_count, &mut packets, label)?;
     if packets.is_empty() && record_count > 0 {
         // Sequential scan of the section.
         let data_physical = u64_at(&header, 16) as usize;
@@ -1156,11 +1231,19 @@ fn logical_to_physical_paged(paged: &Paged, logical: usize) -> usize {
 }
 
 /// Walk the index packet tree collecting (data packet physical
-/// offset, record count) in order.
+/// offset, record count) in order. `total_records` is the record
+/// count of the subtree this packet indexes (the scan recordCount
+/// at the root), needed to size the last spec-form entry.
+///
+/// Two forms are accepted: the spec form (packet type 0, 16-byte
+/// header, entries of starting-record-index + physical offset)
+/// and the ScanForge v1.2-and-earlier form (packet type 2, 8-byte
+/// header, entries of record-count + physical offset).
 fn collect_index(
     paged: &Paged,
     packet_physical: usize,
     depth: usize,
+    total_records: usize,
     out: &mut Vec<(usize, usize)>,
     label: &str,
 ) -> Result<()> {
@@ -1175,9 +1258,11 @@ fn collect_index(
         Ok(header) => header,
         Err(_) => return Ok(()),
     };
-    if header[0] != 2 {
-        return Ok(());
-    }
+    let (header_len, spec_form) = match header[0] {
+        0 => (16usize, true),
+        2 => (8usize, false),
+        _ => return Ok(()),
+    };
     let entry_count = u16_at(&header, 4) as usize;
     let level = header[6];
     if entry_count > 100_000 {
@@ -1186,16 +1271,47 @@ fn collect_index(
              is corrupt."
         )));
     }
-    let entries = paged.read_logical(logical + 8, entry_count * 16)?;
-    for i in 0..entry_count {
-        let records = u64_at(&entries, i * 16) as usize;
-        let child = u64_at(&entries, i * 16 + 8) as usize;
+    let entries = paged.read_logical(logical + header_len, entry_count * 16)?;
+    // Resolve each entry to (child physical offset, record count).
+    let mut resolved: Vec<(usize, usize)> = Vec::with_capacity(entry_count);
+    if spec_form {
+        let mut previous_start: Option<u64> = None;
+        for i in 0..entry_count {
+            let start = u64_at(&entries, i * 16);
+            let child = u64_at(&entries, i * 16 + 8) as usize;
+            if let Some(previous) = previous_start {
+                if start < previous {
+                    return Err(PlyError::invalid_input(format!(
+                        "{label} E57 index packet entry {i} starts at record \
+                         {start}, before the previous entry's record {previous}. \
+                         The file is corrupt."
+                    )));
+                }
+                let records = (start - previous) as usize;
+                if let Some(last) = resolved.last_mut() {
+                    last.1 = records;
+                }
+            }
+            previous_start = Some(start);
+            resolved.push((child, 0));
+        }
+        if let (Some(last), Some(start)) = (resolved.last_mut(), previous_start) {
+            last.1 = total_records.saturating_sub(start as usize);
+        }
+    } else {
+        for i in 0..entry_count {
+            let records = u64_at(&entries, i * 16) as usize;
+            let child = u64_at(&entries, i * 16 + 8) as usize;
+            resolved.push((child, records));
+        }
+    }
+    for (child, records) in resolved {
         if level == 0 {
             if records > 0 {
                 out.push((child, records));
             }
         } else {
-            collect_index(paged, child, depth + 1, out, label)?;
+            collect_index(paged, child, depth + 1, records, out, label)?;
         }
         if out.len() > 10_000_000 {
             return Err(PlyError::unsupported_input(format!(

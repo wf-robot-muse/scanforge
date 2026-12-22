@@ -161,10 +161,14 @@ pub fn views_report(
     let mut out = String::new();
     out += &format!("ScanForge {} views report\n", crate::VERSION);
     out += &format!("Input: {input_label}\n");
+    // Units actually rendered with: explicit choice, or the file's
+    // declared units resolved by the views engine — not necessarily
+    // options.units (declared-units runs carry a placeholder there).
+    let _ = options;
     out += &format!(
         "Units: {} -> {}\n",
-        options.units.source.name(),
-        options.units.target.name()
+        summary.units_used.source.name(),
+        summary.units_used.target.name()
     );
     out += &format!(
         "Vertices in: {}\nFaces in: {}\nVertices used: {}\nFaces used: {}\nDimensions: {}\n",
@@ -172,7 +176,7 @@ pub fn views_report(
         thousands(summary.faces_in),
         thousands(summary.vertices_used),
         thousands(summary.faces_used),
-        summary.dimensions_line(options.units)
+        summary.dimensions_line(summary.units_used)
     );
     out += "\nFiles:\n";
     for file in files {

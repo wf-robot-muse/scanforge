@@ -174,7 +174,10 @@ jobs:
           # Declared units (v0.4.0): test files declare units in PLY
           # header comments, so no -u is needed; output stays same
           # and the CLI says so. Explicit -u still overrides (above).
-          expect 0 'declared in file.*output unchanged' $PF examples/test-files/test-house-mesh-meters.ply -o /tmp/smoke
+          # --sample-spacing 50mm: the AutoCAD package E57 would
+          # otherwise surface-sample the house mesh at the 5 mm
+          # default (~19.6M points) in CI.
+          expect 0 'declared in file.*output unchanged' $PF examples/test-files/test-house-mesh-meters.ply --sample-spacing 50mm -o /tmp/smoke
           test -f /tmp/smoke/test-house-mesh-meters_scanforge/test-house-mesh-meters.dxf
           expect 0 'declared in file' $PF views examples/test-files/test-rotated-box-meters.ply --size 256 -o /tmp/smoke/box-declared
 
@@ -190,7 +193,7 @@ jobs:
       - name: Audit DXF structure with ezdxf
         run: |
           pip install --quiet ezdxf
-          ./target/release/scanforge examples/test-files/test-house-mesh-meters.ply -o /tmp/smoke/audit
+          ./target/release/scanforge examples/test-files/test-house-mesh-meters.ply -f dxf -o /tmp/smoke/audit
           ./target/release/scanforge examples/test-files/test-cube-10ft.ply -u ft:m -o /tmp/smoke/audit
           ./target/release/scanforge examples/test-files/test-house-points-meters.ply -r 10% -o /tmp/smoke/audit
           ./target/release/scanforge views examples/test-files/test-house-mesh-meters.ply --views front --size 256 -o /tmp/smoke/audit-views
@@ -264,3 +267,42 @@ jobs:
                       record[1].append((code, value))
           sys.exit(1 if failed else 0)
           PYEOF
+
+  # Independent-reader validation (v1.3.0, Wade's standard after the
+  # E57 writer shipped unreadable by ReCap while ScanForge's own
+  # round-trip tests passed): generated outputs and committed
+  # fixtures are read back by independent libraries — ezdxf (DXF),
+  # pye57/libE57Format (E57), laspy+lazrs (LAS/LAZ), pygltflib (GLB),
+  # trimesh (OBJ) — asserting counts/bounds/colors. Self-consistency
+  # is not proof; this job is the release gate for output formats.
+  independent-readers:
+    name: Independent readers (ezdxf/pye57/laspy/pygltflib/trimesh)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust build
+        uses: swatinem/rust-cache@v2
+
+      - name: Build CLI
+        run: cargo build --release -p scanforge-cli
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install independent readers (pinned)
+        run: |
+          pip install --quiet \
+            ezdxf==1.4.5 \
+            pye57==0.5.0 \
+            "laspy[lazrs]==2.7.0" \
+            pygltflib==1.16.5 \
+            trimesh==5.2.6
+
+      - name: Validate outputs + fixtures with independent readers
+        run: python3 tests/independent/validate_outputs.py --scanforge ./target/release/scanforge

@@ -66,8 +66,15 @@ pub const HELP_TOPICS: &[HelpTopic] = &[
                bounded memory and resumes after interruption; other formats \
                convert in memory. The convert subcommand is optional: the \
                bare form converts too.\n\n\
+               E57 and LAS hold points only, so a mesh converted to them \
+               is surface-sampled: points placed exactly on the faces at \
+               a target spacing, 5 mm by default, colored from the \
+               texture where UVs+texture exist, else vertex/face/material \
+               color (see Sample spacing). Point-cloud inputs are never \
+               resampled.\n\n\
                scanforge scan.ply -u m\n\
                scanforge convert house.ply --to autocad -u m\n\
+               scanforge convert house.ply --to recap -u m --sample-spacing 50mm\n\
                scanforge convert scan.e57 --to recap -u m\n\
                scanforge mesh.obj -u m -f dxf,obj,glb",
     },
@@ -75,23 +82,40 @@ pub const HELP_TOPICS: &[HelpTopic] = &[
         id: "views",
         group: "Tasks",
         title: "Views",
-        body: "Views are generated from PLY files only (export a PLY from the \
-               source application for other formats). Generate the six principal orthogonal views — front, back, left, \
-               right, top, bottom — as individual files: <name>_front.png, \
-               <name>_front.dxf, and so on. The model is auto-aligned to its \
-               principal axes (PCA: up follows the file's +Z, front is the long \
-               facade). PNGs are shaded orthographic renders; DXFs are \
-               true-scale vector linework (visible edges for meshes, projected \
-               points for point clouds) on GEOMETRY / DIMENSIONS / TEXT layers. \
-               Each view carries a scale bar and overall dimensions unless \
-               dimensions are turned off.\n\n\
+        body: "Generate the six principal orthogonal views — front, back, left, \
+               right, top, bottom — from any input Convert accepts: PLY, OBJ \
+               (+MTL and textures beside it), E57, LAS, LAZ, and GLB, mixed \
+               freely in one batch. Each file gets its own <name>_views/ folder \
+               with <name>_front.png, <name>_front.dxf, and so on, plus \
+               scanforge-report.txt. The model is auto-aligned to its principal \
+               axes (PCA: up follows the file's +Z, front is the long facade). \
+               Multi-scan E57 and multi-mesh GLB files produce one combined \
+               view set.\n\n\
+               Mesh inputs render shaded faces in PNG — full texture by \
+               default, else material, face, or vertex color. Point inputs \
+               render colored points: RGB where present, else classification \
+               colors automatically, else intensity shading, else plain. DXFs \
+               are true-scale vector linework (visible edges for meshes, \
+               show-through acceptable; projected points for point clouds) on \
+               GEOMETRY / DIMENSIONS / TEXT layers. Each view carries a scale \
+               bar and overall dimensions unless dimensions are turned off. \
+               Units: an explicit -u wins, else units declared in the file \
+               (E57/GLB declare meters by spec), else a missing-units error \
+               for that file only.\n\n\
                Honest limits: PCA cannot know which long side is a building's \
                real front, so front/back may be swapped versus intent. The top \
                view is a roof plan; use the section cut for a floor plan. Mesh \
                DXF linework is a visible-edge approximation, not full \
-               hidden-line removal; the PNG is the exact-visibility reference.\n\n\
+               hidden-line removal; the PNG is the exact-visibility reference. \
+               A missing OBJ .mtl/texture is not an error — the report notes \
+               the plain-shading fallback.\n\n\
                    scanforge views house.ply -u m\n\
-                   scanforge views house.ply -u m:ft --section 4 -o views/",
+                   scanforge views house.obj -u m\n\
+                   scanforge views scan.e57\n\
+                   scanforge views cloud.las -u m\n\
+                   scanforge views cloud.laz -u m\n\
+                   scanforge views model.glb\n\
+                   scanforge views house.obj scan.e57 cloud.laz model.glb -u m --views front,top -f png",
     },
     HelpTopic {
         id: "destination",
@@ -111,11 +135,14 @@ pub const HELP_TOPICS: &[HelpTopic] = &[
                for a single format (-f dxf is the old DXF-only behavior) or a \
                custom set. Destination and explicit formats together are \
                refused as ambiguous: choose one.\n\n\
-               E57, GLB, and LAS conventionally store meters. If you scale to \
-               another unit, ScanForge writes that unit and declares it in \
-               the file metadata, and the report warns that readers assuming \
-               meters will misread the size. Keeping meters avoids the issue \
-               entirely.\n\n\
+               Units per format: E57 and GLB store meters by \
+               specification, so ScanForge scales their coordinates to \
+               true meters whatever output unit you chose, and the report \
+               says so. LAS declares its unit in the file (GeoKey linear \
+               units), so LAS follows the output unit. OBJ is unitless: \
+               coordinates are written as-is with a units comment, and the \
+               importing application unit setting decides the size. DXF \
+               declares its unit in the header (INSUNITS).\n\n\
                --to autocad|recap|3dsmax      destination package (convert)\n\
                -f, --format dxf,obj,glb,e57,las   explicit formats instead",
     },
@@ -140,8 +167,11 @@ pub const HELP_TOPICS: &[HelpTopic] = &[
                LAZ (.laz) is LASzip-compressed LAS: it is decompressed \
                point-by-point in a bounded-memory stream (resume restarts \
                at chunk boundaries) and otherwise behaves exactly like \
-               LAS. Views are generated from PLY files only; export a PLY \
-               for views.\n\n\
+               LAS. Views accept the same inputs as Convert — PLY, OBJ, \
+               E57, LAS, LAZ, and GLB — and the metadata line names the \
+               view render type (shaded faces, textured faces, or points); \
+               a LAZ/LAS file with no declared units says so, so units can \
+               be chosen below.\n\n\
                Wildcards (*, ?) are expanded by ScanForge itself, so they \
                work the same on Windows, macOS, and Linux. In a batch, one \
                bad file does not stop the rest; the summary lists failures \
@@ -160,9 +190,10 @@ pub const HELP_TOPICS: &[HelpTopic] = &[
                would silently produce output at the wrong size. Conversion \
                refuses to run until the units are declared.\n\n\
                Declared in the file: some files declare their units — a PLY \
-               or OBJ header comment (for example \"units: meters\"), E57/LAS \
-               metadata, or GLB extras (E57, LAS, and GLB conventionally \
-               store meters, and declare it when ScanForge writes them). When \
+               or OBJ header comment (for example \"units: meters\"); E57 and \
+               GLB declare meters by specification, and LAS declares its \
+               unit in GeoKey metadata when present (ScanForge always \
+               writes that declaration). When \
                a file declares units, ScanForge uses that unit as-is — output \
                unchanged — and says so: \"Units: meters (declared in file) — \
                output unchanged.\" That applies per file in a batch. An \
@@ -172,17 +203,20 @@ pub const HELP_TOPICS: &[HelpTopic] = &[
                of the coordinates.\n\n\
                Same unit (label only): coordinates are copied unchanged and \
                the outputs are labelled with that unit (AutoCAD INSUNITS in \
-               DXF, declared metadata in the others). Insert a DXF into a \
+               DXF, GeoKey units in LAS, a units comment in OBJ; E57 and GLB \
+               are always true meters). Insert a DXF into a \
                drawing in another unit and AutoCAD rescales on insert, \
                because the label tells it to.\n\n\
                Different output unit: coordinates are scaled during \
                conversion and the outputs (and view dimensions) are labelled \
                with the output unit. Scaling only happens when you explicitly \
                name a different target, so there is no silent double-scaling \
-               risk. Note E57, GLB, and LAS conventionally store meters: \
-               scaling them to feet writes feet and declares it, but readers \
-               that assume meters will misread the size — the report warns \
-               when this applies.\n\n\
+               risk. E57 and GLB are the exception: they store meters by \
+               specification, so ScanForge scales them to true meters \
+               whatever output unit you chose (a feet job still gets a \
+               meters E57/GLB at true size) and the report says so. LAS \
+               follows the output unit and declares it (GeoKey); OBJ is \
+               unitless and follows it by comment only.\n\n\
                Supported units: mm, cm, m, km, in, ft, yd, mi — full names \
                work too (meters, feet).\n\n\
                -u, --units <unit>            label only, e.g. -u m\n\
@@ -203,6 +237,38 @@ pub const HELP_TOPICS: &[HelpTopic] = &[
                achieved). Asking to reduce to more than the input has is an \
                error with an explanation, not a no-op.\n\n\
                    -r, --reduce <percent%|count>   e.g. -r 25%  or  -r 500000",
+    },
+    HelpTopic {
+        id: "sample-spacing",
+        group: "Options",
+        title: "Sample spacing (mesh to points)",
+        body: "E57 and LAS hold points only. When a mesh is converted to \
+               them — directly, or as the point outputs inside the AutoCAD \
+               (E57) and ReCap (E57 + LAS) packages — ScanForge samples \
+               points exactly on the mesh faces at a target spacing, 5 mm \
+               by default, instead of writing only the mesh vertices. Each \
+               point is colored from the texture where UVs and a texture \
+               image exist, else interpolated vertex color, else face or \
+               material color; classification, normals, and scalar fields \
+               carry over too. Mesh formats (DXF, OBJ, GLB) always keep \
+               the mesh, and point-cloud inputs are never resampled.\n\n\
+               Spacing is a physical length, independent of the source and \
+               output units: 5 mm spacing is 5 mm whether the file is in \
+               meters or feet. Point count falls with the square of the \
+               spacing (double the spacing, quarter the points) and grows \
+               with surface area: a house-sized mesh at 5 mm is roughly \
+               20 million points and hundreds of megabytes per point file. \
+               The report states the spacing, the point count, and the \
+               estimated file sizes; over 10 million points it warns \
+               plainly and proceeds, and over 100 million it refuses and \
+               asks for a larger spacing. Reduce, when set, applies after \
+               sampling (it thins the sampled points).\n\n\
+               Values: a length with a unit suffix (5mm, 1cm, 0.005m, \
+               0.25in, 0.1ft), a bare number meaning millimeters (50 = \
+               50 mm), or off to write the mesh vertices only (the \
+               pre-v1.3.0 behavior). Empty means the 5 mm default.\n\n\
+                   --sample-spacing <length|off>   e.g. --sample-spacing 50mm\n\
+                   scanforge convert house.ply --to recap -u m --sample-spacing 50mm",
     },
     HelpTopic {
         id: "output",
@@ -275,10 +341,15 @@ pub const HELP_TOPICS: &[HelpTopic] = &[
                bottom, in output units — the floor plan the top view cannot \
                give (the top view is a roof plan). Meshes are cut exactly \
                (triangle/plane intersection segments); point clouds gather \
-               points in a thin slab around the cut. Writes \
-               <name>_section.png/.dxf. Leave empty for no section.\n\n\
+               points in a slab around the cut. Writes \
+               <name>_section.png/.dxf. Leave empty for no section. The \
+               section slab thickness sets the total slab thickness \
+               centered on the cut (default: a thin slab, 2% of the model \
+               height); meshes also draw the slab-bound cuts faintly.\n\n\
                    --section <height>   e.g. --section 4 with -u m:ft cuts \
-               4 feet up",
+               4 feet up\n\
+                   --section-thickness <thickness>   e.g. --section 1.2 \
+               --section-thickness 0.3",
     },
     HelpTopic {
         id: "views-size",
@@ -300,6 +371,33 @@ pub const HELP_TOPICS: &[HelpTopic] = &[
                scaled to fit the remaining area. Turn off for clean \
                linework/renders only.\n\n\
                    --no-dimensions",
+    },
+    HelpTopic {
+        id: "views-appearance",
+        group: "Options",
+        title: "Views: appearance",
+        body: "How PNG views are colored. Color / texture (the default) renders \
+               the file as it is: full texture on mesh faces, else material, \
+               face, or vertex color; points in RGB, else classification \
+               colors, else intensity shading. Plain ignores file color and \
+               texture: flat-shaded faces and depth-shaded points, so form \
+               reads without a busy texture. Line is linework only: visible \
+               mesh edges and ink points on white. DXF views are always \
+               true-scale linework, whatever the appearance.\n\n\
+                   -a, --appearance <color|plain|line>   (views; default color)",
+    },
+    HelpTopic {
+        id: "views-point-size",
+        group: "Options",
+        title: "Views: point size",
+        body: "Point rendering size in PNG views. Auto (the default) sizes \
+               points by density: sparse clouds get large points so the \
+               surface reads, dense clouds get single pixels. Small, medium, \
+               and large force a size — large helps a sparse scan print, \
+               small keeps a dense cloud crisp. DXF point entities have no \
+               size; this affects PNGs only.\n\n\
+                   -p, --point-size <auto|small|medium|large>   (views; \
+               default auto)",
     },
     HelpTopic {
         id: "progress",
@@ -336,8 +434,8 @@ pub const HELP_TOPICS: &[HelpTopic] = &[
                unwritable, 11 disk full, 12 checkpoint mismatch, 13 reduce \
                target too large, 14 cancelled, 15 internal error, 16 invalid \
                input (non-PLY), 17 truncated input (non-PLY), 18 unsupported \
-               input feature (for example views from a \
-               non-PLY file). In a batch, the exit code is that of the first \
+               input feature (for example an unrecognized file \
+               format). In a batch, the exit code is that of the first \
                failure.",
     },
     HelpTopic {
@@ -351,7 +449,7 @@ pub const HELP_TOPICS: &[HelpTopic] = &[
                accepts --name value or --name=value. The convert subcommand \
                is optional; inspect prints file metadata without converting.\n\n\
                scanforge [convert] [OPTIONS] <input> [...]   convert (PLY/OBJ/E57/LAS/GLB)\n\
-               scanforge views [OPTIONS] <input.ply> [...]   views (PLY only)\n\
+               scanforge views [OPTIONS] <input> [...]       views (PLY/OBJ/E57/LAS/LAZ/GLB)\n\
                scanforge inspect <file> [...]                metadata only (-q: one line each)\n\n\
                -u, --units <unit|source:target>   declared units (required unless the file declares them)\n\
                --to <autocad|recap|3dsmax>        destination package (convert; default autocad)\n\
@@ -359,9 +457,13 @@ pub const HELP_TOPICS: &[HelpTopic] = &[
                -o, --output <folder>              output root for job folders\n\
                -m, --mode <auto|mesh|point>       geometry kind (convert)\n\
                -r, --reduce <percent%|count>      reduce detail\n\
+               --sample-spacing <length|off>      mesh-to-points spacing (convert; default 5mm)\n\
                --views <list>                     which views (views)\n\
                --section <height>                 section cut (views)\n\
+               --section-thickness <thickness>    section slab thickness (views)\n\
                --size <pixels>                    PNG size (views)\n\
+               -a, --appearance <color|plain|line>   PNG coloring (views)\n\
+               -p, --point-size <auto|small|medium|large>   point size (views)\n\
                --no-dimensions                    no scale/dimensions (views)\n\
                --restart                          discard checkpoint (convert)\n\
                -q, --quiet                        suppress progress/summaries (inspect: one line per file)\n\
@@ -387,6 +489,10 @@ pub const HELP_TOPICS: &[HelpTopic] = &[
                feet.\n\n\
                scanforge mesh.ply -u m -f dxf\n\
                DXF only — explicit formats replace the destination package.\n\n\
+               scanforge convert house.ply --to recap -u m --sample-spacing 50mm\n\
+               ReCap package from a mesh: E57 + LAS surface-sampled at \
+               50 mm spacing (the default is 5 mm, roughly 100x the \
+               points). --sample-spacing off writes mesh vertices only.\n\n\
                scanforge cloud.las -u m -f e57,las -r 500000\n\
                Thin a LAS point cloud to about 500,000 points, written as E57 \
                + LAS.\n\n\
@@ -407,7 +513,28 @@ pub const HELP_TOPICS: &[HelpTopic] = &[
                scanforge views house.ply -u m:ft --section 4 -o views/\n\
                Views scaled to feet, plus a floor-plan section 4 ft up.\n\n\
                scanforge views scan.ply -u ft --views top,front -f dxf\n\
-               Just the top and front DXF linework.",
+               Just the top and front DXF linework.\n\n\
+               scanforge views house.obj -u m\n\
+               OBJ mesh views; house.mtl and its textures are read from \
+               beside the OBJ and render in full. No MTL means plain \
+               shading, noted in the report.\n\n\
+               scanforge views scan.e57\n\
+               E57 point-cloud views; no -u needed (E57 declares meters). \
+               Points render in RGB, else classification colors, else \
+               intensity shading.\n\n\
+               scanforge views cloud.las -u m\n\
+               scanforge views cloud.laz -u m\n\
+               LAS/LAZ point-cloud views. Units must be given unless the \
+               file declares them.\n\n\
+               scanforge views model.glb\n\
+               GLB mesh (or points) views; no -u needed (GLB declares \
+               meters). Texture/material/vertex color render as in the \
+               file.\n\n\
+               scanforge views house.obj scan.e57 -u m --appearance plain \
+               -p large\n\
+               Mixed batch, plain shading, large points; each file gets its \
+               own <name>_views/ folder and one bad file does not stop the \
+               batch.",
     },
     HelpTopic {
         id: "about",
@@ -468,10 +595,10 @@ pub fn help_text() -> String {
         "ScanForge — convert PLY, OBJ, E57, LAS, and GLB files into destination\n\
          packages for AutoCAD, ReCap, and 3ds Max (or explicit DXF/OBJ/GLB/E57/\n\
          LAS formats), inspect file metadata, and generate six principal\n\
-         orthogonal views (PNG + DXF) from PLY.\n\n\
+         orthogonal views (PNG + DXF) from PLY, OBJ, E57, LAS, LAZ, or GLB.\n\n\
          USAGE:\n    \
              scanforge [convert] [OPTIONS] <input> [...]   convert (default: AutoCAD package)\n    \
-             scanforge views [OPTIONS] <input.ply> [...]   orthogonal views (PLY only)\n    \
+             scanforge views [OPTIONS] <input> [...]       orthogonal views (all inputs)\n    \
              scanforge inspect <file> [...]                print metadata (-q: one line each)\n\n    \
              Open ScanForge with no arguments for the GUI window; run it with\n    \
              arguments for the command line. Mesh vs. point cloud is detected\n    \
@@ -588,9 +715,15 @@ mod tests {
             "--format",
             "--mode",
             "--reduce",
+            "--sample-spacing",
             "--views",
             "--section",
+            "--section-thickness",
             "--size",
+            "--appearance",
+            "--point-size",
+            "-a",
+            "-p",
             "--no-dimensions",
             "--restart",
             "--quiet",
@@ -615,6 +748,7 @@ mod tests {
             "file",
             "units",
             "reduce",
+            "sample-spacing",
             "output",
             "resume",
             "views-which",
@@ -622,6 +756,8 @@ mod tests {
             "views-section",
             "views-size",
             "views-dimensions",
+            "views-appearance",
+            "views-point-size",
             "progress",
             "errors",
             "cli",

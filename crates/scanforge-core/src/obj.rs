@@ -14,14 +14,21 @@
 //! are deduplicated by `(v, vt, vn)` triple — the standard
 //! seam-preserving expansion. Vertex colors ride along.
 //!
-//! Writer: positions with vertex colors, `vt`/`vn` when present,
-//! faces grouped by material with `usemtl`, a `.mtl` with
-//! `Kd`/`d`/`map_Kd`, and `p` elements for point clouds. OBJ has no
+//! Writer: positions with vertex colors (kept in the `v` lines),
+//! `vt`/`vn` when present, faces grouped by material with
+//! `usemtl`, a `.mtl` with `Kd`/`d`/`map_Kd`, and `p` elements
+//! for point clouds. Faces with no material of their own get
+//! synthesized MTL materials from their face/vertex colors
+//! (uniform-color faces exact; at most 256 synthesized materials,
+//! colors quantized when distinct face colors exceed the cap and
+//! the quantization reported), because many OBJ importers ignore
+//! vertex colors but honor MTL. Existing materials and textures
+//! are preserved untouched. OBJ has no
 //! classification/intensity/GPS/scalar fields and no face color —
 //! the hub writes those to an attributes sidecar CSV and names the
 //! limit in the report.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 use crate::error::{input_io_error, PlyError, Result};
@@ -490,13 +497,19 @@ pub struct ObjOutput {
     pub mtl_name: Option<String>,
     /// Texture file names the MTL references (sidecars to write).
     pub texture_names: Vec<String>,
+    /// Honest-limit/outcome notes for the hub report (synthesized
+    /// material count and any color quantization).
+    pub notes: Vec<String>,
 }
+
+/// Cap on synthesized vertex-color materials in one MTL.
+pub const MAX_SYNTHESIZED_MATERIALS: usize = 256;
 
 /// Serialize a scene as OBJ (+MTL). `base_name` names the MTL file.
 /// The scene's declared units/CRS/comments are emitted as header
 /// comments so a round trip preserves them.
 pub fn write_obj(scene: &Scene, base_name: &str) -> ObjOutput {
-    let materials = effective_materials(scene);
+    let (materials, face_materials, notes) = materials_with_synthesized(scene);
     let mtl_name = if materials.is_empty() {
         None
     } else {
@@ -565,8 +578,8 @@ pub fn write_obj(scene: &Scene, base_name: &str) -> ObjOutput {
     } else {
         // Faces grouped by material, first-appearance order.
         let mut groups: Vec<(Option<String>, Vec<&SceneFace>)> = Vec::new();
-        for face in &scene.faces {
-            let key = face_material_name(face, &materials);
+        for (face, key) in scene.faces.iter().zip(face_materials.iter()) {
+            let key = key.clone();
             match groups.iter_mut().find(|(name, _)| *name == key) {
                 Some((_, faces)) => faces.push(face),
                 None => groups.push((key, vec![face])),
@@ -624,7 +637,159 @@ pub fn write_obj(scene: &Scene, base_name: &str) -> ObjOutput {
         mtl,
         mtl_name,
         texture_names,
+        notes,
     }
+}
+
+/// Materials to write plus the material name assigned to each face
+/// (parallel to `scene.faces`) plus report notes. Starts from
+/// [`effective_materials`] (existing MTL/texture preserved); faces
+/// left without a material — no `usemtl` of their own and no
+/// texture fallback — get synthesized materials from their face
+/// color, or the average of their vertex colors (exact for
+/// uniform-color faces). At most [`MAX_SYNTHESIZED_MATERIALS`]
+/// materials are synthesized: when distinct face colors exceed
+/// the cap, colors are quantized to the finest per-channel bit
+/// depth whose distinct count fits, and the note says so.
+fn materials_with_synthesized(scene: &Scene) -> (Vec<Material>, Vec<Option<String>>, Vec<String>) {
+    let mut materials = effective_materials(scene);
+    let mut assignments: Vec<Option<String>> = scene
+        .faces
+        .iter()
+        .map(|face| face_material_name(face, &materials))
+        .collect();
+    let mut notes = Vec::new();
+
+    // Face colors needing a synthesized material.
+    let mut face_colors: Vec<Option<[u8; 4]>> = vec![None; scene.faces.len()];
+    for (i, face) in scene.faces.iter().enumerate() {
+        if assignments[i].is_some() {
+            continue;
+        }
+        face_colors[i] = face.color.or_else(|| {
+            let mut sum = [0u64; 4];
+            let mut colored = 0u64;
+            for &index in &face.indices {
+                if let Some(color) = scene.vertices.get(index as usize).and_then(|v| v.color) {
+                    for channel in 0..4 {
+                        sum[channel] += color[channel] as u64;
+                    }
+                    colored += 1;
+                }
+            }
+            let average = |total: u64| {
+                total
+                    .checked_add(colored / 2)
+                    .and_then(|rounded| rounded.checked_div(colored))
+                    .unwrap_or(0) as u8
+            };
+            (colored > 0).then(|| {
+                [
+                    average(sum[0]),
+                    average(sum[1]),
+                    average(sum[2]),
+                    average(sum[3]),
+                ]
+            })
+        });
+    }
+    let distinct: HashSet<[u8; 4]> = face_colors.iter().flatten().copied().collect();
+    if distinct.is_empty() {
+        return (materials, assignments, notes);
+    }
+
+    // Exact colors when they fit the cap; otherwise quantize each
+    // channel to `bits` bits (finest depth that fits; 2 bits is
+    // 64 combinations, always within the cap).
+    let quantize = |color: [u8; 4], bits: u32| -> [u8; 4] {
+        let levels = (1u32 << bits) - 1;
+        let mut out = [0u8; 4];
+        for channel in 0..4 {
+            let level = (color[channel] as u32 * levels + 127) / 255;
+            out[channel] = ((level * 255 + levels / 2) / levels) as u8;
+        }
+        out
+    };
+    let mut bits: Option<u32> = None;
+    if distinct.len() > MAX_SYNTHESIZED_MATERIALS {
+        for candidate in (2..=7u32).rev() {
+            let quantized: HashSet<[u8; 4]> =
+                distinct.iter().map(|c| quantize(*c, candidate)).collect();
+            if quantized.len() <= MAX_SYNTHESIZED_MATERIALS {
+                bits = Some(candidate);
+                break;
+            }
+        }
+        if bits.is_none() {
+            bits = Some(2);
+        }
+    }
+    let representative = |color: [u8; 4]| -> [u8; 4] {
+        match bits {
+            Some(bits) => quantize(color, bits),
+            None => color,
+        }
+    };
+
+    let mut name_by_color: HashMap<[u8; 4], String> = HashMap::new();
+    for (i, color) in face_colors.iter().enumerate() {
+        let Some(color) = color else { continue };
+        let color = representative(*color);
+        let name = match name_by_color.get(&color) {
+            Some(name) => name.clone(),
+            None => {
+                let base = if color[3] < 255 {
+                    format!(
+                        "scanforge_color_{:02x}{:02x}{:02x}{:02x}",
+                        color[0], color[1], color[2], color[3]
+                    )
+                } else {
+                    format!(
+                        "scanforge_color_{:02x}{:02x}{:02x}",
+                        color[0], color[1], color[2]
+                    )
+                };
+                let mut name = base.clone();
+                let mut suffix = 2;
+                while materials.iter().any(|m| m.name == name) {
+                    name = format!("{base}_{suffix}");
+                    suffix += 1;
+                }
+                materials.push(Material {
+                    name: name.clone(),
+                    diffuse: Some([
+                        color[0] as f64 / 255.0,
+                        color[1] as f64 / 255.0,
+                        color[2] as f64 / 255.0,
+                        color[3] as f64 / 255.0,
+                    ]),
+                    texture: None,
+                });
+                name_by_color.insert(color, name.clone());
+                name
+            }
+        };
+        assignments[i] = Some(name);
+    }
+
+    notes.push(match bits {
+        Some(bits) => format!(
+            "OBJ: synthesized {} MTL materials from face/vertex colors (cap {}); \
+             {} distinct face colors exceeded the cap, so material colors were \
+             quantized to {bits} bits per channel — exact vertex colors remain \
+             in the OBJ v lines",
+            name_by_color.len(),
+            MAX_SYNTHESIZED_MATERIALS,
+            distinct.len()
+        ),
+        None => format!(
+            "OBJ: synthesized {} MTL materials from face/vertex colors (exact \
+             colors; uniform-color faces match their vertex color) — vertex \
+             colors also remain in the OBJ v lines",
+            name_by_color.len()
+        ),
+    });
+    (materials, assignments, notes)
 }
 
 /// Materials to write: the scene's, plus a synthesized texture

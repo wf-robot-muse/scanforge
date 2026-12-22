@@ -1,0 +1,8 @@
+# MeshLab-style material library (hand-crafted reference fixture)
+newmtl wall_material
+Kd 0.91 0.86 0.78
+illum 2
+newmtl roof_material
+Kd 0.55 0.25 0.18
+illum 2
+map_Kd meshlab-texture.png

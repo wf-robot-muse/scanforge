@@ -1,10 +1,11 @@
-# ScanForge 1.1.0 OBJ export
+# ScanForge 1.3.0 OBJ export
 # units: meters
-# comment PlyForge test house mesh, units: meters
+# comment ScanForge test house mesh, units: meters
 # comment Overall: 12.0 wide (x) x 8.0 deep (y) x 5.8 high (z, chimney top); walls 3.0, roof ridge 5.0
 # comment View markers: FRONT red door+panel, BACK two blue windows, LEFT green triangle gable window,
 # comment RIGHT yellow square gable window + garage panel, TOP purple dormer + chimney, BOTTOM orange X
 # comment Interior partitions with door gaps for section-cut test at 1.2 m
+mtllib test-house-mesh-meters.mtl
 v 0 0 0 0.47058823529411764 0.43137254901960786 0.39215686274509803
 v 12 0 0 0.47058823529411764 0.43137254901960786 0.39215686274509803
 v 12 8 0 0.47058823529411764 0.43137254901960786 0.39215686274509803
@@ -138,8 +139,10 @@ v 1 7 0 0.9607843137254902 0.5098039215686274 0.11764705882352941
 v 11 1 0 0.9607843137254902 0.5098039215686274 0.11764705882352941
 v 11 0.4 0 0.9607843137254902 0.5098039215686274 0.11764705882352941
 v 1 6.4 0 0.9607843137254902 0.5098039215686274 0.11764705882352941
+usemtl scanforge_color_786e64
 f 1 2 3
 f 1 3 4
+usemtl scanforge_color_e8dcc8
 f 5 6 7
 f 5 7 8
 f 9 10 11
@@ -154,10 +157,12 @@ f 25 26 27
 f 25 27 28
 f 29 30 31
 f 32 33 34
+usemtl scanforge_color_963c2d
 f 35 36 37
 f 35 37 38
 f 39 40 41
 f 39 41 42
+usemtl scanforge_color_c8d2e1
 f 43 44 45
 f 43 45 46
 f 47 48 49
@@ -166,6 +171,7 @@ f 51 52 53
 f 51 53 54
 f 55 56 57
 f 55 57 58
+usemtl scanforge_color_5a3c23
 f 59 60 61
 f 59 61 62
 f 63 64 65
@@ -176,19 +182,24 @@ f 71 72 73
 f 71 73 74
 f 75 76 77
 f 75 77 78
+usemtl scanforge_color_dc2828
 f 79 80 81
 f 79 81 82
 f 83 84 85
 f 83 85 86
+usemtl scanforge_color_2850dc
 f 87 88 89
 f 87 89 90
 f 91 92 93
 f 91 93 94
+usemtl scanforge_color_28aa46
 f 95 96 97
+usemtl scanforge_color_f5c81e
 f 98 99 100
 f 98 100 101
 f 102 103 104
 f 102 104 105
+usemtl scanforge_color_963cc8
 f 106 107 108
 f 106 108 109
 f 110 111 112
@@ -199,6 +210,7 @@ f 118 119 120
 f 118 120 121
 f 122 123 124
 f 122 124 125
+usemtl scanforge_color_f5821e
 f 126 127 128
 f 126 128 129
 f 130 131 132

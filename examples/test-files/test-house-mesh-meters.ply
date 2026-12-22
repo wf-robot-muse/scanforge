@@ -1,6 +1,6 @@
 ply
 format ascii 1.0
-comment PlyForge test house mesh, units: meters
+comment ScanForge test house mesh, units: meters
 comment Overall: 12.0 wide (x) x 8.0 deep (y) x 5.8 high (z, chimney top); walls 3.0, roof ridge 5.0
 comment View markers: FRONT red door+panel, BACK two blue windows, LEFT green triangle gable window,
 comment RIGHT yellow square gable window + garage panel, TOP purple dormer + chimney, BOTTOM orange X
