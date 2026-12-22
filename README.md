@@ -2,9 +2,11 @@
 
 # ScanForge
 
-**Convert scan data — mesh & point cloud — from PLY to AutoCAD-compatible DXF,
-and generate the six principal orthogonal views (front / back / left /
-right / top / bottom) as PNG renders + DXF linework.**
+**Convert scan data — mesh & point cloud — between the formats of
+Metashape, Geomagic Wrap, Blender, and ZBrush and destination packages
+for AutoCAD, ReCap, and 3ds Max, and generate the six principal
+orthogonal views (front / back / left / right / top / bottom) as PNG
+renders + DXF linework.**
 
 <br clear="left">
 
@@ -30,6 +32,17 @@ millions of faces.
 
 ScanForge does one job carefully:
 
+- **Conversion hub:** inputs PLY, OBJ+MTL+textures, E57, LAS (LAZ is
+  refused with an explanation — export uncompressed LAS); outputs DXF,
+  OBJ+MTL+textures, GLB, E57, LAS. Destination packages retain maximum
+  data with sidecars: AutoCAD = DXF + texture + E57 + report,
+  ReCap = E57 + LAS + report, 3ds Max = GLB + OBJ/MTL/textures +
+  report. All conversion code is hand-written; the core has zero
+  dependencies. FBX/DWG are excluded (proprietary SDKs).
+- **Metadata on load:** every file shows a compact one-line inventory
+  (geometry, dims, units, color, normals/shading, UV/texture,
+  classification/fields, GPS/CRS, lighting present or absent); full
+  detail is in the job report and `scanforge inspect <file>`.
 - **Mesh PLY → DXF polyface mesh** (or per-face 3DFACE when faces carry
   their own data), **point-cloud PLY → DXF POINT entities**, detected
   automatically from the file.
@@ -105,7 +118,7 @@ the window, run it with arguments for the command line.
   logo icon; it needs FUSE, or run it with
   `--appimage-extract-and-run`. It requires a glibc at least as new
   as the build machine's (Ubuntu 22.04-era or newer is fine).
-- **macOS:** `ScanForge_1.0.2_aarch64.dmg` (Apple Silicon) containing
+- **macOS:** `ScanForge_1.1.0_aarch64.dmg` (Apple Silicon) containing
   `ScanForge.app` — drag to Applications, double-click for the GUI.
   macOS GUI apps must be `.app` bundles, so there is no single-file
   executable; the CLI is the executable inside the bundle:
@@ -132,19 +145,22 @@ narrow windows or large platform fonts. Type sizes are relative, rows
 wrap or stack, and nothing clips or scrolls sideways. The web version
 honors the same adaptive layout.
 
-1. **Drop `.ply` files** onto the window (or click to choose). Each
-   file shows what was detected: mesh or point cloud, counts, format,
-   colors. A file that cannot be read says why, right in the list.
-2. **Declare the units** (see [Units](#units-the-part-ply-leaves-out)).
+1. **Drop scan files** (`.ply`, `.obj`, `.e57`, `.las`, `.laz`,
+   `.glb`) onto the window (or click to choose). Each file shows its
+   one-line metadata inventory. A file that cannot be read says why,
+   right in the list.
+2. **Pick the destination** — AutoCAD, ReCap, 3ds Max, or Custom
+   formats — and check the package preview.
+3. **Declare the units** (see [Units](#units-the-part-ply-leaves-out)).
    If the file declares its units in PLY header comments, they are
    shown in the file metadata and pre-filled, with output staying
    "Same". Otherwise the action button stays disabled until you
    declare them.
-3. Everything else lives under **More options**: mode, reduce, output
+4. Everything else lives under **More options**: mode, reduce, output
    folder, restart (desktop), and in Views mode the view chips,
    section-cut height, image size, and PNG / DXF / scale+dimensions
    toggles.
-4. **Convert / Generate Views.** Progress and output open in an
+5. **Convert / Generate Views.** Progress and output open in an
    overlay over the app: progress bar (file *n* of total, stage,
    percent, records, throughput, ETA, output size), output log, and
    results with a thumbnail grid after views generation. Closing the

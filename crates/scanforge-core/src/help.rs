@@ -41,28 +41,41 @@ pub const HELP_TOPICS: &[HelpTopic] = &[
         id: "convert",
         group: "Tasks",
         title: "Convert",
-        body: "Convert a PLY file (mesh or point cloud, detected automatically) \
-               to an AutoCAD-compatible DXF, converting everything DXF can \
-               carry: geometry, vertex and face true color, alpha/\
-               transparency, classification/material layers, scalar fields \
-               and IDs as XDATA, UVs, the edge element as LINEs, texture \
-               via a MATERIAL object with the image copied alongside, and \
-               header metadata in the report. Vertex normals are the main \
-               exception (DXF derives shading normals); anything not \
-               convertible is named in the report with the reason.\n\n\
+        body: "Convert between the formats photogrammetry and scanning tools \
+               use. Inputs: PLY and OBJ+MTL+textures (mesh or point cloud, \
+               detected automatically), E57 and LAS point clouds, and GLB \
+               meshes. Outputs: DXF, OBJ+MTL+textures, GLB, E57, and LAS. LAZ \
+               (LASzip-compressed LAS) is the one honest refusal: export \
+               uncompressed .las from the source application first.\n\n\
+               Destination-first: pick where the result is going and \
+               ScanForge writes that application's package — AutoCAD (DXF + \
+               E57 + texture sidecar), ReCap (E57 + LAS), or 3ds Max (GLB + \
+               OBJ). With no destination and no explicit formats, the AutoCAD \
+               package is the default. Or name explicit formats instead of a \
+               destination (see Destination / package). Everything \
+               convertible is converted per format — geometry, color, alpha, \
+               classification, GPS, scalar fields, UVs, materials/texture — \
+               and anything a format cannot carry is named in the report with \
+               the reason, with sidecars (texture image, attributes CSV) \
+               where they preserve the data.\n\n\
                Every conversion creates a job folder — <name>_scanforge/ \
-               containing the DXF, any texture image, and \
-               scanforge-report.txt — even for a single file. Large files \
-               stream with bounded memory, and interrupted conversions \
-               resume automatically (see Resume / restart).\n\n\
-                   scanforge scan.ply -u m\n\
-                   scanforge scan.ply -u m:ft -o converted/",
+               containing the package files, any sidecars, and \
+               scanforge-report.txt — even for a single file. PLY to DXF \
+               streams with \
+               bounded memory and resumes after interruption; other formats \
+               convert in memory. The convert subcommand is optional: the \
+               bare form converts too.\n\n\
+               scanforge scan.ply -u m\n\
+               scanforge convert house.ply --to autocad -u m\n\
+               scanforge convert scan.e57 --to recap -u m\n\
+               scanforge mesh.obj -u m -f dxf,obj,glb",
     },
     HelpTopic {
         id: "views",
         group: "Tasks",
         title: "Views",
-        body: "Generate the six principal orthogonal views — front, back, left, \
+        body: "Views are generated from PLY files only (export a PLY from the \
+               source application for other formats). Generate the six principal orthogonal views — front, back, left, \
                right, top, bottom — as individual files: <name>_front.png, \
                <name>_front.dxf, and so on. The model is auto-aligned to its \
                principal axes (PCA: up follows the file's +Z, front is the long \
@@ -80,50 +93,99 @@ pub const HELP_TOPICS: &[HelpTopic] = &[
                    scanforge views house.ply -u m:ft --section 4 -o views/",
     },
     HelpTopic {
+        id: "destination",
+        group: "Options",
+        title: "Destination / package",
+        body: "Where is the result going? The destination picks a package of \
+               formats that application works best with, so you do not have \
+               to know the format matrix: AutoCAD gets DXF (the drawing) + \
+               E57 (the full point data) + the texture image as a sidecar; \
+               ReCap gets E57 + LAS (its two native point formats); 3ds Max \
+               gets GLB (materials/texture embedded) + OBJ+MTL. The job \
+               report names what each format in the package converted and \
+               what it could not carry.\n\n\
+               No destination and no explicit formats means the AutoCAD \
+               package. Explicit formats (-f on the command line, the format \
+               picker in the GUI/web) replace the package entirely — use them \
+               for a single format (-f dxf is the old DXF-only behavior) or a \
+               custom set. Destination and explicit formats together are \
+               refused as ambiguous: choose one.\n\n\
+               E57, GLB, and LAS conventionally store meters. If you scale to \
+               another unit, ScanForge writes that unit and declares it in \
+               the file metadata, and the report warns that readers assuming \
+               meters will misread the size. Keeping meters avoids the issue \
+               entirely.\n\n\
+               --to autocad|recap|3dsmax      destination package (convert)\n\
+               -f, --format dxf,obj,glb,e57,las   explicit formats instead",
+    },
+    HelpTopic {
         id: "file",
         group: "Options",
         title: "File / type",
-        body: "Mesh or point cloud is detected automatically from the file: a \
-               face element means mesh, vertices only means point cloud. The \
-               file list shows what was detected (counts, format, colors). \
-               Forcing the wrong mode is an error, never a silent conversion — \
-               a mesh converted as points would lose all its faces.\n\n\
-               Input PLY may be ASCII or binary (little- or big-endian). \
-               Wildcards (*, ?) are expanded by ScanForge itself, so they work \
-               the same on Windows, macOS, and Linux. In a batch, one bad file \
-               does not stop the rest; the summary lists failures with reasons.\n\n\
-                   -m, --mode <auto|mesh|point>    (default: auto)",
+        body: "Inputs: PLY (.ply, ASCII or binary), OBJ+MTL+textures (.obj), \
+               E57 (.e57), LAS (.las), and GLB (.glb) — the exports \
+               Metashape, Geomagic, Blender, and ZBrush produce. Mesh or \
+               point cloud is detected automatically from the file: faces \
+               mean mesh, vertices/points only means point cloud. Forcing the \
+               wrong mode is an error, never a silent conversion — a mesh \
+               converted as points would lose all its faces.\n\n\
+               Every file shows a compact metadata line — kind, vertex/face \
+               counts, dimensions, declared units, color/normals/UV+texture, \
+               classification, CRS/GPS, lighting — so what the file carries \
+               is visible before converting. The full inventory (fields, \
+               bounds, materials, comments, notes) is in the job report and \
+               from the inspect command. Absent texture/GPS/lighting are \
+               stated, not hidden.\n\n\
+               LAZ is recognized but refused: ScanForge does not implement \
+               LASzip decompression, so export uncompressed .las from the \
+               source application (Metashape, Geomagic, CloudCompare, \
+               LASTools, PDAL) and convert that. Views are generated from PLY \
+               files only; export a PLY for views.\n\n\
+               Wildcards (*, ?) are expanded by ScanForge itself, so they \
+               work the same on Windows, macOS, and Linux. In a batch, one \
+               bad file does not stop the rest; the summary lists failures \
+               with reasons.\n\n\
+               -m, --mode <auto|mesh|point>    (default: auto)\n\
+               scanforge inspect house.ply\n\
+               scanforge inspect scan.e57 cloud.las -q",
     },
     HelpTopic {
         id: "units",
         group: "Options",
         title: "Units in file / output units",
-        body: "Required — ScanForge never guesses. The PLY format carries no \
-               unit information, so a coordinate of 1.0 could be a meter, a \
-               foot, or a millimeter, and guessing wrong would silently \
-               produce a drawing at the wrong size. Conversion refuses to run \
-               until the units are declared.\n\n\
-               Declared in the file: some PLY files declare their units in a \
-               header comment (for example \"units: meters\"). When a file \
-               does, ScanForge uses that unit as-is — output unchanged — and \
-               says so: \"Units: meters (declared in file) — output \
-               unchanged.\" That applies per file in a batch. An explicit \
-               units choice always overrides the file's declaration, and \
-               conflicting declarations in a header are trusted neither way: \
+        body: "Required — ScanForge never guesses. Most of these formats \
+               carry no reliable unit information, so a coordinate of 1.0 \
+               could be a meter, a foot, or a millimeter, and guessing wrong \
+               would silently produce output at the wrong size. Conversion \
+               refuses to run until the units are declared.\n\n\
+               Declared in the file: some files declare their units — a PLY \
+               or OBJ header comment (for example \"units: meters\"), E57/LAS \
+               metadata, or GLB extras (E57, LAS, and GLB conventionally \
+               store meters, and declare it when ScanForge writes them). When \
+               a file declares units, ScanForge uses that unit as-is — output \
+               unchanged — and says so: \"Units: meters (declared in file) — \
+               output unchanged.\" That applies per file in a batch. An \
+               explicit units choice always overrides the file's declaration, \
+               and conflicting declarations are trusted neither way: \
                ScanForge asks instead. Units are never guessed from the size \
                of the coordinates.\n\n\
                Same unit (label only): coordinates are copied unchanged and \
-               the DXF is labelled with that unit (AutoCAD INSUNITS). Insert \
-               it into a drawing in another unit and AutoCAD rescales on \
-               insert, because the label tells it to.\n\n\
-               Different output unit: coordinates are scaled during conversion \
-               and the DXF (and view dimensions) are labelled with the output \
-               unit. Scaling only happens when you explicitly name a different \
-               target, so there is no silent double-scaling risk.\n\n\
+               the outputs are labelled with that unit (AutoCAD INSUNITS in \
+               DXF, declared metadata in the others). Insert a DXF into a \
+               drawing in another unit and AutoCAD rescales on insert, \
+               because the label tells it to.\n\n\
+               Different output unit: coordinates are scaled during \
+               conversion and the outputs (and view dimensions) are labelled \
+               with the output unit. Scaling only happens when you explicitly \
+               name a different target, so there is no silent double-scaling \
+               risk. Note E57, GLB, and LAS conventionally store meters: \
+               scaling them to feet writes feet and declares it, but readers \
+               that assume meters will misread the size — the report warns \
+               when this applies.\n\n\
                Supported units: mm, cm, m, km, in, ft, yd, mi — full names \
                work too (meters, feet).\n\n\
-                   -u, --units <unit>            label only, e.g. -u m\n\
-                   -u, --units <source:target>   scale, e.g. -u m:ft",
+               -u, --units <unit>            label only, e.g. -u m\n\
+               -u, --units <source:target>   scale, e.g. -u m:ft",
     },
     HelpTopic {
         id: "reduce",
@@ -146,30 +208,41 @@ pub const HELP_TOPICS: &[HelpTopic] = &[
         group: "Options",
         title: "Output folder",
         body: "The output root: every job creates its own folder under it — \
-               <name>_scanforge/ for conversions (DXF + texture image + \
-               scanforge-report.txt) and <name>_views/ for views (view \
-               files + report). Default root: beside each input file. A \
+               <name>_scanforge/ for conversions and <name>_views/ for views \
+               (view files + report). Default root: beside each input file. A \
                root given here is created if missing. -o names the root \
-               folder, never a single file. In the web version the job \
-               folder downloads as one ZIP (<name>_scanforge.zip / \
+               folder, never a single file. In the web version the job folder \
+               downloads as one ZIP (<name>_scanforge.zip / \
                <name>_views.zip).\n\n\
-                   -o, --output <folder>    output root for job folders",
+               Conversion job folder contents follow the destination package: \
+               AutoCAD — <name>.dxf, <name>.e57, texture image sidecar when \
+               the source declares one, scanforge-report.txt. ReCap — \
+               <name>.e57, <name>.las, report. 3ds Max — <name>.glb, \
+               <name>.obj (plus <name>.mtl and texture when materials exist), \
+               report. Explicit formats write exactly those files. An \
+               attributes sidecar (<name>-attributes.csv) is added when \
+               classification/intensity/GPS/scalar fields need preserving for \
+               a format that cannot carry them. The report always lists every \
+               file written, what converted, and what could not, per format.\n\n\
+               -o, --output <folder>    output root for job folders",
     },
     HelpTopic {
         id: "resume",
         group: "Options",
         title: "Resume / restart",
-        body: "Conversions write to <output>.partial with a checkpoint file \
-               beside it. If a conversion is interrupted (crash, cancel, power \
-               loss, disk full), running the same conversion again resumes \
-               automatically from the last checkpoint. If the input or options \
-               changed since the interruption, ScanForge refuses to resume and \
-               explains exactly what changed — resuming would splice two \
-               different conversions into one DXF. Restart discards the \
-               checkpoint and converts from scratch. Views have no checkpoint; \
-               re-running regenerates the set. The web version converts in one \
-               pass (a browser tab has nowhere durable to keep a checkpoint).\n\n\
-                   --restart    discard checkpoint, convert from scratch",
+        body: "The DXF part of a conversion writes to <output>.partial with a \
+               checkpoint file beside it. If a conversion is interrupted \
+               (crash, cancel, power loss, disk full), running the same \
+               conversion again resumes the DXF automatically from the last \
+               checkpoint; the other package formats simply restart. If the \
+               input or options changed since the interruption, ScanForge \
+               refuses to resume and explains exactly what changed — resuming \
+               would splice two different conversions into one DXF. Restart \
+               discards the checkpoint and converts from scratch. Views have \
+               no checkpoint; re-running regenerates the set. The web version \
+               converts in one pass (a browser tab has nowhere durable to \
+               keep a checkpoint).\n\n\
+               --restart    discard checkpoint, convert from scratch",
     },
     HelpTopic {
         id: "views-which",
@@ -190,9 +263,8 @@ pub const HELP_TOPICS: &[HelpTopic] = &[
                scale bar drawn on. DXF is true-scale vector linework in the \
                output unit, ready to measure in AutoCAD, with annotations on \
                their own layers so they can be toggled there.\n\n\
-                   -f, --format <png|dxf|png,dxf>   (views; default png,dxf)\n\
-                   -f, --format dxf                  (convert; dxf is the \
-               only conversion format)",
+               -f, --format <png|dxf|png,dxf>   (views; default png,dxf)\n\
+               -f, --format dxf,obj,glb,e57,las   (convert; explicit formats instead of a destination package)",
     },
     HelpTopic {
         id: "views-section",
@@ -252,64 +324,89 @@ pub const HELP_TOPICS: &[HelpTopic] = &[
         id: "errors",
         group: "Options",
         title: "Errors",
-        body: "Every failure explains what ScanForge was doing, why it failed, \
-               and what to do about it — including the record index and byte \
-               offset for corrupt files, and the correct form plus an example \
-               for command-line mistakes. Command-line exit codes are stable \
-               per category so scripts can react to the kind of failure: \
-               0 success, 2 usage, 3 units not declared, 4 invalid option, \
-               5 input unreadable, 6 invalid PLY, 7 truncated PLY, \
-               8 unsupported PLY feature, 9 mode mismatch, 10 output \
-               unwritable, 11 disk full, 12 checkpoint mismatch, \
-               13 reduce target too large, 14 cancelled, 15 internal error. \
-               In a batch, the exit code is that of the first failure.",
+        body: "Every failure explains what ScanForge was doing, why it \
+               failed, and what to do about it — including the record index \
+               and byte offset for corrupt files, and the correct form plus \
+               an example for command-line mistakes. Command-line exit codes \
+               are stable per category so scripts can react to the kind of \
+               failure: 0 success, 2 usage, 3 units not declared, 4 invalid \
+               option, 5 input unreadable, 6 invalid PLY, 7 truncated PLY, 8 \
+               unsupported PLY feature, 9 mode mismatch, 10 output \
+               unwritable, 11 disk full, 12 checkpoint mismatch, 13 reduce \
+               target too large, 14 cancelled, 15 internal error, 16 invalid \
+               input (non-PLY), 17 truncated input (non-PLY), 18 unsupported \
+               input feature (for example LAZ compression, or views from a \
+               non-PLY file). In a batch, the exit code is that of the first \
+               failure.",
     },
     HelpTopic {
         id: "cli",
         group: "Command line",
         title: "All switches",
-        body: "The same ScanForge file is the GUI and the CLI: open it with no \
-               arguments for the window, run it with arguments for the command \
-               line. Every switch has short and long forms that do exactly the \
-               same thing, and accepts --name value or --name=value.\n\n\
-                   scanforge [OPTIONS] <input.ply> [more.ply ...]   convert\n\
-                   scanforge views [OPTIONS] <input.ply> [...]      views\n\n\
-                   -u, --units <unit|source:target>   declared units (required unless the file declares them)\n\
-                   -o, --output <folder>              output root for job folders\n\
-                   -f, --format <format>              dxf (convert) / png,dxf (views)\n\
-                   -m, --mode <auto|mesh|point>       geometry kind (convert)\n\
-                   -r, --reduce <percent%|count>      reduce detail\n\
-                       --views <list>                 which views (views)\n\
-                       --section <height>             section cut (views)\n\
-                       --size <pixels>                PNG size (views)\n\
-                       --no-dimensions                no scale/dimensions (views)\n\
-                       --restart                      discard checkpoint (convert)\n\
-                   -q, --quiet                        suppress progress/summaries\n\
-                   -h, -?, --help                     show this help\n\
-                   -V, --version                      show version",
+        body: "The same ScanForge file is the GUI and the CLI: open it with \
+               no arguments for the window, run it with arguments for the \
+               command line. Every switch has short and long forms that do \
+               exactly the same thing (except --to, which is long-only), and \
+               accepts --name value or --name=value. The convert subcommand \
+               is optional; inspect prints file metadata without converting.\n\n\
+               scanforge [convert] [OPTIONS] <input> [...]   convert (PLY/OBJ/E57/LAS/GLB)\n\
+               scanforge views [OPTIONS] <input.ply> [...]   views (PLY only)\n\
+               scanforge inspect <file> [...]                metadata only (-q: one line each)\n\n\
+               -u, --units <unit|source:target>   declared units (required unless the file declares them)\n\
+               --to <autocad|recap|3dsmax>        destination package (convert; default autocad)\n\
+               -f, --format <list>                dxf,obj,glb,e57,las (convert) / png,dxf (views)\n\
+               -o, --output <folder>              output root for job folders\n\
+               -m, --mode <auto|mesh|point>       geometry kind (convert)\n\
+               -r, --reduce <percent%|count>      reduce detail\n\
+               --views <list>                     which views (views)\n\
+               --section <height>                 section cut (views)\n\
+               --size <pixels>                    PNG size (views)\n\
+               --no-dimensions                    no scale/dimensions (views)\n\
+               --restart                          discard checkpoint (convert)\n\
+               -q, --quiet                        suppress progress/summaries (inspect: one line per file)\n\
+               -h, -?, --help                     show this help\n\
+               -V, --version                      show version",
     },
     HelpTopic {
         id: "examples",
         group: "Command line",
         title: "Examples",
-        body: "    scanforge scan.ply -u m\n\
-                   Convert scan.ply (meters) into scan_scanforge/ (scan.dxf + \
-               report), labelled meters, coordinates unchanged.\n\n\
-                   scanforge scan.ply -u m:ft -o converted/\n\
-                   Convert meters to feet (coordinates scaled), job folder under converted/.\n\n\
-                   scanforge mesh.ply -u ft -r 25%\n\
-                   Keep 25% of the mesh faces for a lighter DXF.\n\n\
-                   scanforge cloud.ply -u m -r 500000\n\
-                   Thin a point cloud to about 500,000 points.\n\n\
-                   scanforge *.ply -u m -o converted/\n\
-                   Batch-convert every PLY into job folders under converted/. One bad file does \
-               not stop the batch.\n\n\
-                   scanforge views house.ply -u m\n\
-                   Six views, PNG + DXF, dimensions in meters.\n\n\
-                   scanforge views house.ply -u m:ft --section 4 -o views/\n\
-                   Views scaled to feet, plus a floor-plan section 4 ft up.\n\n\
-                   scanforge views scan.ply -u ft --views top,front -f dxf\n\
-                   Just the top and front DXF linework.",
+        body: "scanforge scan.ply -u m\n\
+               Convert scan.ply (meters) into scan_scanforge/ — the default \
+               AutoCAD package (scan.dxf + scan.e57 + report), labelled \
+               meters, coordinates unchanged.\n\n\
+               scanforge convert house.ply --to autocad -u m\n\
+               The same AutoCAD package, with the destination named \
+               explicitly.\n\n\
+               scanforge convert scan.e57 --to recap -u m\n\
+               ReCap package: scan.e57 + scan.las + report in \
+               scan_scanforge/.\n\n\
+               scanforge convert mesh.obj --to 3dsmax -u m:ft\n\
+               3ds Max package (mesh.glb + mesh.obj/.mtl), scaled meters to \
+               feet.\n\n\
+               scanforge mesh.ply -u m -f dxf\n\
+               DXF only — explicit formats replace the destination package.\n\n\
+               scanforge cloud.las -u m -f e57,las -r 500000\n\
+               Thin a LAS point cloud to about 500,000 points, written as E57 \
+               + LAS.\n\n\
+               scanforge scan.ply -u m:ft -o converted/\n\
+               Convert meters to feet (coordinates scaled), job folder under \
+               converted/.\n\n\
+               scanforge *.ply -u m -o converted/\n\
+               Batch-convert every PLY into job folders under converted/. One \
+               bad file does not stop the batch.\n\n\
+               scanforge inspect house.ply\n\
+               Print the metadata line plus the full inventory (format, \
+               counts, dimensions, units, color, classification, CRS/GPS, \
+               lighting).\n\n\
+               scanforge inspect scan.e57 cloud.las -q\n\
+               One metadata line per file, nothing else.\n\n\
+               scanforge views house.ply -u m\n\
+               Six views, PNG + DXF, dimensions in meters.\n\n\
+               scanforge views house.ply -u m:ft --section 4 -o views/\n\
+               Views scaled to feet, plus a floor-plan section 4 ft up.\n\n\
+               scanforge views scan.ply -u ft --views top,front -f dxf\n\
+               Just the top and front DXF linework.",
     },
     HelpTopic {
         id: "about",
@@ -367,11 +464,14 @@ fn render_body(body: &str) -> String {
 pub fn help_text() -> String {
     let mut out = String::new();
     out.push_str(
-        "ScanForge — convert PLY files (mesh or point cloud) to AutoCAD DXF,\n\
-         and generate six principal orthogonal views (PNG + DXF).\n\n\
+        "ScanForge — convert PLY, OBJ, E57, LAS, and GLB files into destination\n\
+         packages for AutoCAD, ReCap, and 3ds Max (or explicit DXF/OBJ/GLB/E57/\n\
+         LAS formats), inspect file metadata, and generate six principal\n\
+         orthogonal views (PNG + DXF) from PLY.\n\n\
          USAGE:\n    \
-             scanforge [OPTIONS] <input.ply> [more.ply ...]     convert to DXF\n    \
-             scanforge views [OPTIONS] <input.ply> [...]        orthogonal views\n\n    \
+             scanforge [convert] [OPTIONS] <input> [...]   convert (default: AutoCAD package)\n    \
+             scanforge views [OPTIONS] <input.ply> [...]   orthogonal views (PLY only)\n    \
+             scanforge inspect <file> [...]                print metadata (-q: one line each)\n\n    \
              Open ScanForge with no arguments for the GUI window; run it with\n    \
              arguments for the command line. Mesh vs. point cloud is detected\n    \
              automatically from the file.\n",
@@ -481,6 +581,7 @@ mod tests {
     fn help_covers_every_switch_and_topic() {
         let text = help_text();
         for switch in [
+            "--to",
             "--units",
             "--output",
             "--format",
@@ -508,6 +609,7 @@ mod tests {
         }
         for id in [
             "convert",
+            "destination",
             "views",
             "file",
             "units",
@@ -538,6 +640,9 @@ mod tests {
         let cli = text.find("COMMAND LINE:").unwrap();
         let about = text.find("ABOUT:").unwrap();
         assert!(tasks < options && options < cli && cli < about);
+        assert!(text.contains("scanforge convert house.ply --to autocad -u m"));
+        assert!(text.contains("scanforge inspect house.ply"));
+        assert!(text.contains("Destination / package"));
         assert!(text.contains(crate::VERSION));
         assert!(!text.contains("{VERSION}"));
     }

@@ -44,6 +44,13 @@ pub enum ErrorKind {
     Cancelled,
     /// Something unexpected inside ScanForge itself.
     Internal,
+    /// A non-PLY input (OBJ/GLB/E57/LAS) is not well-formed.
+    InvalidInput,
+    /// A non-PLY input promises more data than it contains.
+    TruncatedInput,
+    /// A non-PLY input uses a feature ScanForge does not support
+    /// (named in the message, e.g. LAZ compression).
+    UnsupportedInput,
 }
 
 impl ErrorKind {
@@ -66,6 +73,9 @@ impl ErrorKind {
             ErrorKind::ReduceTargetTooLarge => 13,
             ErrorKind::Cancelled => 14,
             ErrorKind::Internal => 15,
+            ErrorKind::InvalidInput => 16,
+            ErrorKind::TruncatedInput => 17,
+            ErrorKind::UnsupportedInput => 18,
         }
     }
 
@@ -86,6 +96,9 @@ impl ErrorKind {
             ErrorKind::ReduceTargetTooLarge => "reduce target too large",
             ErrorKind::Cancelled => "cancelled",
             ErrorKind::Internal => "internal error",
+            ErrorKind::InvalidInput => "invalid input",
+            ErrorKind::TruncatedInput => "truncated input",
+            ErrorKind::UnsupportedInput => "unsupported input feature",
         }
     }
 }
@@ -126,6 +139,21 @@ impl PlyError {
     /// Convenience constructor for internal errors (bugs in ScanForge).
     pub fn internal(message: impl Into<String>) -> Self {
         Self::new(ErrorKind::Internal, message)
+    }
+
+    /// Convenience constructor for malformed non-PLY input errors.
+    pub fn invalid_input(message: impl Into<String>) -> Self {
+        Self::new(ErrorKind::InvalidInput, message)
+    }
+
+    /// Convenience constructor for truncated non-PLY input errors.
+    pub fn truncated_input(message: impl Into<String>) -> Self {
+        Self::new(ErrorKind::TruncatedInput, message)
+    }
+
+    /// Convenience constructor for unsupported non-PLY feature errors.
+    pub fn unsupported_input(message: impl Into<String>) -> Self {
+        Self::new(ErrorKind::UnsupportedInput, message)
     }
 }
 

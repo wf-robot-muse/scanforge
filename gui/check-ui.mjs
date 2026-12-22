@@ -197,6 +197,71 @@ check("web: memory release hooks (revoke + wasm free + file drop)",
     saved === null && store2.list().length === 0);
 }
 
+// --- Stage B: destination package + hub inputs --------------------------
+for (const side of ["gui", "web"]) {
+  const html = read(`${side}/index.html`);
+  const js = read(`${side}/app.js`);
+  const css = read(`${side}/style.css`);
+  for (const id of ["destination-card", "destination", "custom-formats",
+                    "custom-formats-hint", "package-preview"]) {
+    check(`${side}: index.html has #${id}`, html.includes(`id="${id}"`));
+  }
+  check(`${side}: destination card between File and Units cards`,
+    html.indexOf('id="file-label"') < html.indexOf('id="destination-card"') &&
+    html.indexOf('id="destination-card"') < html.indexOf('id="units-label"'));
+  check(`${side}: destination help button`,
+    html.includes('data-help="destination"'));
+  for (const value of ["autocad", "recap", "3dsmax", "custom"]) {
+    check(`${side}: destination option ${value}`,
+      html.includes(`<option value="${value}"`));
+  }
+  check(`${side}: AutoCAD is the default destination`,
+    html.includes('<option value="autocad" selected>AutoCAD</option>'));
+  for (const value of ["dxf", "obj", "glb", "e57", "las"]) {
+    check(`${side}: custom format checkbox ${value}`,
+      html.includes(`class="custom-format" value="${value}"`));
+  }
+  check(`${side}: dropzone lists hub inputs`,
+    html.includes("Drop .ply, .obj, .e57, .las, .laz, or .glb files here"));
+  check(`${side}: convert button label is Convert (not Convert to DXF)`,
+    !html.includes("Convert to DXF") && !js.includes("Convert to DXF") &&
+    js.includes(': "Convert";'));
+  for (const needle of [
+    "updatePackagePreview()", "selectedCustomFormats()",
+    "destinationReady()", "scanforge-report.txt",
+    'els.destinationCard.hidden = mode === "views"',
+    'els.destination.addEventListener("change"',
+    'els.customFormats.addEventListener("change"',
+  ]) {
+    check(`${side}: app.js wires ${needle}`, js.includes(needle));
+  }
+  check(`${side}: package preview styled muted`,
+    css.includes(".package-preview") && css.includes("color: var(--muted)"));
+}
+check("gui: dialog filter lists hub inputs",
+  read("gui/app.js").includes(
+    'extensions: ["ply", "obj", "e57", "las", "laz", "glb"]'));
+check("gui: convert request sends destination XOR formats",
+  read("gui/app.js").includes('els.destination.value === "custom" ? null : els.destination.value') &&
+  read("gui/app.js").includes("selectedCustomFormats().join(",")"));
+check("web: file input accepts hub inputs",
+  read("web/index.html").includes('accept=".ply,.obj,.e57,.las,.laz,.glb"'));
+check("web: hub WASM exports destructured + called",
+  read("web/app.js").includes("convert_hub, inspect_any") &&
+  read("web/app.js").includes("inspect_any(bytes, file.name)") &&
+  read("web/app.js").includes("convert_hub("));
+check("web: download ZIP named <name>_scanforge.zip",
+  read("web/app.js").includes("`${base}_scanforge`") &&
+  read("web/app.js").includes("result.folder"));
+check("core: destination help topic exists",
+  read("crates/scanforge-core/src/help.rs").includes('id: "destination"'));
+check("tauri: convert request has destination + formats",
+  read("src-tauri/src/lib.rs").includes("destination: Option<String>") &&
+  read("src-tauri/src/lib.rs").includes("formats: Option<String>"));
+check("wasm: inspect_any + convert_hub exported",
+  read("crates/scanforge-wasm/src/lib.rs").includes("pub fn inspect_any") &&
+  read("crates/scanforge-wasm/src/lib.rs").includes("pub fn convert_hub"));
+
 // Rust inspect surfaces.
 const tauri = read("src-tauri/src/lib.rs");
 check("tauri: inspect returns declared_units",

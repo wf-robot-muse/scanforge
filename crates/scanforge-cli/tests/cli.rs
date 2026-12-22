@@ -1,6 +1,7 @@
 //! CLI integration tests: run the real `scanforge` binary and check exit
 //! codes, help/examples, switch aliases, batch partial failure, and
-//! output placement — the contract scripts and users rely on.
+//! output placement, destination packages, and inspect — the contract
+//! scripts and users rely on.
 
 use std::path::PathBuf;
 use std::process::{Command, Output};
@@ -105,6 +106,12 @@ fn convert_with_aliases_and_output_forms() {
         String::from_utf8_lossy(&out.stderr)
     );
     assert!(dir.join("mesh_scanforge/mesh.dxf").exists());
+    // Default (neither --to nor -f) is the AutoCAD package: DXF + E57.
+    assert!(dir.join("mesh_scanforge/mesh.e57").exists());
+    assert!(dir.join("mesh_scanforge/scanforge-report.txt").exists());
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("AutoCAD package (DXF + E57)"), "{stdout}");
+    assert!(stdout.contains("Files: mesh.dxf, mesh.e57"), "{stdout}");
 
     // Long forms with =value, explicit output file, scaled units.
     let out = scanforge(
@@ -189,9 +196,17 @@ fn invalid_option_values_are_descriptive() {
     let out = scanforge(&["mesh.ply", "-u", "m", "-r", "banana"], &dir);
     assert_eq!(out.status.code(), Some(4));
 
-    let out = scanforge(&["mesh.ply", "-u", "m", "-f", "obj"], &dir);
+    let out = scanforge(&["mesh.ply", "-u", "m", "-f", "banana"], &dir);
     assert_eq!(out.status.code(), Some(4));
-    assert!(String::from_utf8_lossy(&out.stderr).contains("DXF only"));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("dxf, obj, glb, e57, las"), "{stderr}");
+
+    let out = scanforge(&["mesh.ply", "-u", "m", "--to", "blender"], &dir);
+    assert_eq!(out.status.code(), Some(4));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("autocad"), "{stderr}");
+    assert!(stderr.contains("recap"), "{stderr}");
+    assert!(stderr.contains("3dsmax"), "{stderr}");
 
     let out = scanforge(&["missing.ply", "-u", "m"], &dir);
     assert_eq!(out.status.code(), Some(5));
@@ -545,4 +560,253 @@ fn house_test_file_views_measure_exactly_via_cli() {
     )
     .unwrap();
     assert!(dxf.contains("$INSUNITS\n 70\n6\n"));
+}
+
+const OBJ_MESH: &str = "\
+# units: meters
+v 0 0 0
+v 1 0 0
+v 0 1 0
+v 0 0 1
+f 1 3 2
+f 1 2 4
+f 2 3 4
+f 3 1 4
+";
+
+#[test]
+fn destination_packages_write_their_files() {
+    let dir = temp_dir("destinations");
+    std::fs::write(dir.join("mesh.ply"), MESH).unwrap();
+
+    // AutoCAD package via explicit convert subcommand.
+    let out = scanforge(
+        &[
+            "convert", "mesh.ply", "--to", "autocad", "-u", "m", "-o", "cad",
+        ],
+        &dir,
+    );
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    for name in ["mesh.dxf", "mesh.e57", "scanforge-report.txt"] {
+        assert!(
+            dir.join(format!("cad/mesh_scanforge/{name}")).exists(),
+            "{name}"
+        );
+    }
+    assert!(!dir.join("cad/mesh_scanforge/mesh.las").exists());
+    let report =
+        std::fs::read_to_string(dir.join("cad/mesh_scanforge/scanforge-report.txt")).unwrap();
+    assert!(report.contains("Destination: AutoCAD"), "{report}");
+
+    // ReCap package: E57 + LAS, no DXF.
+    let out = scanforge(
+        &["mesh.ply", "--to", "recap", "-u", "m", "-o", "recap"],
+        &dir,
+    );
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    for name in ["mesh.e57", "mesh.las", "scanforge-report.txt"] {
+        assert!(
+            dir.join(format!("recap/mesh_scanforge/{name}")).exists(),
+            "{name}"
+        );
+    }
+    assert!(!dir.join("recap/mesh_scanforge/mesh.dxf").exists());
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("ReCap package (E57 + LAS)"), "{stdout}");
+    // Mesh faces cannot go into point formats; the CLI says so.
+    assert!(stdout.contains("Not convertible:"), "{stdout}");
+
+    // 3ds Max package: GLB + OBJ, no DXF/E57/LAS.
+    let out = scanforge(
+        &["convert", "mesh.ply", "--to=3dsmax", "-u", "m", "-o", "max"],
+        &dir,
+    );
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    for name in ["mesh.glb", "mesh.obj", "scanforge-report.txt"] {
+        assert!(
+            dir.join(format!("max/mesh_scanforge/{name}")).exists(),
+            "{name}"
+        );
+    }
+    for name in ["mesh.dxf", "mesh.e57", "mesh.las"] {
+        assert!(
+            !dir.join(format!("max/mesh_scanforge/{name}")).exists(),
+            "{name}"
+        );
+    }
+    let glb = std::fs::read(dir.join("max/mesh_scanforge/mesh.glb")).unwrap();
+    assert_eq!(&glb[..4], b"glTF");
+}
+
+#[test]
+fn explicit_format_list_and_dxf_only() {
+    let dir = temp_dir("formats");
+    std::fs::write(dir.join("mesh.ply"), MESH).unwrap();
+
+    let out = scanforge(
+        &["mesh.ply", "-u", "m", "-f", "dxf,obj,glb", "-o", "picked"],
+        &dir,
+    );
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    for name in ["mesh.dxf", "mesh.obj", "mesh.glb", "scanforge-report.txt"] {
+        assert!(
+            dir.join(format!("picked/mesh_scanforge/{name}")).exists(),
+            "{name}"
+        );
+    }
+    assert!(!dir.join("picked/mesh_scanforge/mesh.e57").exists());
+
+    // -f dxf alone is the old DXF-only behavior.
+    let out = scanforge(&["mesh.ply", "-u", "m", "-f", "dxf", "-o", "only"], &dir);
+    assert_eq!(out.status.code(), Some(0));
+    assert!(dir.join("only/mesh_scanforge/mesh.dxf").exists());
+    assert!(!dir.join("only/mesh_scanforge/mesh.e57").exists());
+
+    // --to and -f together: formatted conflict, exit 2, no output.
+    let out = scanforge(
+        &[
+            "mesh.ply", "-u", "m", "--to", "autocad", "-f", "dxf", "-o", "both",
+        ],
+        &dir,
+    );
+    assert_eq!(out.status.code(), Some(2));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("Choose one"), "{stderr}");
+    assert!(stderr.contains("Usage:"), "{stderr}");
+    assert!(!dir.join("both/mesh_scanforge").exists());
+}
+
+#[test]
+fn obj_input_declared_units_and_convert() {
+    let dir = temp_dir("obj-input");
+    std::fs::write(dir.join("house.obj"), OBJ_MESH).unwrap();
+    // Declared units in the OBJ comment: no -u needed, AutoCAD default.
+    let out = scanforge(&["house.obj"], &dir);
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        stdout.contains("Units: meters (declared in file) — output unchanged."),
+        "{stdout}"
+    );
+    assert!(dir.join("house_scanforge/house.dxf").exists());
+    assert!(dir.join("house_scanforge/house.e57").exists());
+
+    // Views refuse non-PLY input naming the limit.
+    let out = scanforge(&["views", "house.obj", "-u", "m"], &dir);
+    assert_eq!(out.status.code(), Some(18));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("PLY files only"), "{stderr}");
+    assert!(stderr.contains("OBJ"), "{stderr}");
+}
+
+#[test]
+fn inspect_ply_obj_las_and_quiet() {
+    let dir = temp_dir("inspect");
+    std::fs::write(dir.join("mesh.ply"), MESH).unwrap();
+    std::fs::write(dir.join("house.obj"), OBJ_MESH).unwrap();
+    // Produce a real LAS to inspect via the ReCap package.
+    let out = scanforge(
+        &["mesh.ply", "--to", "recap", "-u", "m", "-o", "recap", "-q"],
+        &dir,
+    );
+    assert_eq!(out.status.code(), Some(0));
+
+    let out = scanforge(
+        &[
+            "inspect",
+            "mesh.ply",
+            "house.obj",
+            "recap/mesh_scanforge/mesh.las",
+        ],
+        &dir,
+    );
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    // One-line descriptions (middle-dot metadata line).
+    assert!(
+        stdout.contains("mesh.ply: mesh · 4 vertices · 4 faces"),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains("house.obj: mesh · 4 vertices · 4 faces"),
+        "{stdout}"
+    );
+    assert!(stdout.contains("units: meters"), "{stdout}");
+    assert!(
+        stdout.contains("mesh.las: point cloud · 4 vertices"),
+        "{stdout}"
+    );
+    // Detail inventory, indented.
+    assert!(stdout.contains("\n  Format: PLY"), "{stdout}");
+    assert!(stdout.contains("\n  Format: OBJ"), "{stdout}");
+    assert!(stdout.contains("\n  Format: LAS"), "{stdout}");
+    assert!(stdout.contains("\n  Declared units: meters"), "{stdout}");
+
+    // -q: exactly one line per file.
+    let out = scanforge(&["inspect", "mesh.ply", "house.obj", "-q"], &dir);
+    assert_eq!(out.status.code(), Some(0));
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert_eq!(stdout.lines().count(), 2, "{stdout}");
+    assert!(!stdout.contains("Format:"), "{stdout}");
+
+    // Batch continues past a missing file; exit 5 (input unreadable).
+    let out = scanforge(&["inspect", "mesh.ply", "nope.ply", "-q"], &dir);
+    assert_eq!(out.status.code(), Some(5));
+    assert!(String::from_utf8_lossy(&out.stdout).contains("mesh.ply: mesh"));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("does not exist"));
+
+    // No input / unknown switch are formatted usage errors.
+    let out = scanforge(&["inspect"], &dir);
+    assert_eq!(out.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("scanforge inspect"));
+    let out = scanforge(&["inspect", "mesh.ply", "--bogus"], &dir);
+    assert_eq!(out.status.code(), Some(2));
+}
+
+#[test]
+fn laz_input_is_refused_with_remedy() {
+    let dir = temp_dir("laz");
+    std::fs::write(dir.join("scan.laz"), b"LASF not really laszip").unwrap();
+
+    let out = scanforge(&["scan.laz", "-u", "m"], &dir);
+    assert_eq!(out.status.code(), Some(18));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("LAZ"), "{stderr}");
+    assert!(stderr.contains("uncompressed .las"), "{stderr}");
+    assert!(!dir.join("scan_scanforge").exists());
+
+    // Inspect names the same limit.
+    let out = scanforge(&["inspect", "scan.laz"], &dir);
+    assert_eq!(out.status.code(), Some(18));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("LASzip"));
 }

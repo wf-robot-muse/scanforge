@@ -8,8 +8,10 @@
 //! (kept for tests and CI smoke checks, no longer published) calls it
 //! always. [`launch_mode`] is the one dispatch decision both share.
 //!
-//! Thin shell over `scanforge-core`: parse switches (short and long forms
-//! are exact aliases; `-?`, `-h`, and `--help` all show help), expand
+//! Thin shell over `scanforge-core`: parse subcommands (`convert`
+//! optional/legacy-bare, `views`, `inspect`) and switches (short and
+//! long forms are exact aliases; `-?`, `-h`, and `--help` all show
+//! help; `--to` is long-only), expand
 //! wildcards on platforms whose shell does not (Windows), convert each
 //! input with a progress bar, print summaries, and map failures to the
 //! documented per-category exit codes. Batch conversion continues past
@@ -32,9 +34,10 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use scanforge_core::{
-    convert_job_file, help_text, inspect_file, parse_view_formats, thousands, views_job_file,
-    ConvertOptions, ErrorKind, Mode, PlyError, Progress, ProgressSink, Reduce, Summary, Unit,
-    Units, ViewKind, ViewsOptions, VERSION,
+    convert_hub_file, help_text, inspect_any_file, parse_formats, parse_view_formats, thousands,
+    views_job_file, ConvertOptions, Destination, ErrorKind, HubOptions, HubSummary, InputFormat,
+    Mode, OutFormat, PlyError, Progress, ProgressSink, Reduce, Unit, Units, ViewKind, ViewsOptions,
+    VERSION,
 };
 
 /// Which face of the single dual-mode ScanForge file to run.
@@ -67,26 +70,34 @@ pub fn launch_mode(argv: &[String]) -> LaunchMode {
 enum Command {
     Convert,
     Views,
+    Inspect,
 }
 
 impl Command {
     fn usage(self) -> &'static str {
         match self {
-            Command::Convert => "scanforge [OPTIONS] <input.ply> [more.ply ...] -u <units>",
+            Command::Convert => {
+                "scanforge [convert] [OPTIONS] <input> [more ...] -u <units> \
+                 [--to autocad|recap|3dsmax | -f dxf,obj,glb,e57,las]"
+            }
             Command::Views => "scanforge views <input.ply> [more.ply ...] -u <units> [OPTIONS]",
+            Command::Inspect => "scanforge inspect <file> [more ...] [-q]",
         }
     }
 
     fn example(self) -> &'static str {
         match self {
-            Command::Convert => "scanforge scan.ply -u m:ft",
+            Command::Convert => "scanforge convert house.ply --to autocad -u m",
             Command::Views => "scanforge views house.ply -u m:ft --section 4",
+            Command::Inspect => "scanforge inspect house.ply",
         }
     }
 
     fn switches(self) -> &'static [&'static str] {
         match self {
             Command::Convert => &[
+                "--to",
+                "--destination",
                 "--output",
                 "--format",
                 "--mode",
@@ -110,6 +121,15 @@ impl Command {
                 "--help",
                 "--version",
             ],
+            Command::Inspect => &["--quiet", "--help", "--version"],
+        }
+    }
+
+    fn short_forms(self) -> &'static str {
+        match self {
+            Command::Convert => "-u -o -f -m -r -q -h -? -V",
+            Command::Views => "-u -o -f -r -q -h -? -V",
+            Command::Inspect => "-q -h -? -V",
         }
     }
 }
@@ -178,7 +198,11 @@ fn unknown_switch_error(command: Command, unknown: &str) -> PlyError {
     let list = command.switches().join(", ");
     usage_error(
         command,
-        format!("Unknown switch \"{unknown}\".{suggestion} ScanForge switches: {list} (short forms: -u -o -f -m -r -q -h -? -V)."),
+        format!(
+            "Unknown switch \"{unknown}\".{suggestion} ScanForge switches: {list} \
+             (short forms: {}). Subcommands: convert, views, inspect.",
+            command.short_forms()
+        ),
     )
 }
 
@@ -193,15 +217,24 @@ fn print_file_error(command: Command, error: &PlyError) {
     }
 }
 
-/// Parsed command line.
+/// Parsed conversion command line. `destination` (`--to`) and
+/// `formats` (`-f`) are mutually exclusive; neither means the
+/// default AutoCAD package (DXF + E57 + texture sidecar).
 struct Args {
     inputs: Vec<String>,
     output: Option<String>,
-    format: String,
+    destination: Option<Destination>,
+    formats: Option<Vec<OutFormat>>,
     mode: Mode,
     reduce: Option<Reduce>,
     units: Option<Units>,
     restart: bool,
+    quiet: bool,
+}
+
+/// Parsed `scanforge inspect ...` command line.
+struct InspectArgs {
+    inputs: Vec<String>,
     quiet: bool,
 }
 
@@ -224,6 +257,7 @@ struct ViewsArgs {
 enum Parsed {
     Run(Box<Args>),
     Views(Box<ViewsArgs>),
+    Inspect(Box<InspectArgs>),
     /// Print text to stdout and exit 0 (help / version).
     Print(String),
 }
@@ -266,6 +300,7 @@ fn run_cli_inner(argv: &[String]) -> i32 {
         }
         Ok(Parsed::Run(args)) => run(&args),
         Ok(Parsed::Views(args)) => run_views(&args),
+        Ok(Parsed::Inspect(args)) => run_inspect(&args),
         Err(error) => {
             eprintln!("Error: {}", error.message);
             error.kind.exit_code()
@@ -277,16 +312,25 @@ fn run_cli_inner(argv: &[String]) -> i32 {
 /// and `--output=value`. Unknown switches and missing values are usage
 /// errors that name the switch and point at `--help`.
 fn parse_args(argv: &[String]) -> Result<Parsed, PlyError> {
-    // `views` as the first argument selects the orthogonal-views
-    // subcommand; conversion syntax is unchanged otherwise. (A PLY
-    // file literally named `views` can be given as `./views`.)
-    if argv.first().map(|a| a.as_str()) == Some("views") {
-        return parse_views_args(&argv[1..]);
+    // Subcommands as the first argument: `convert` (optional — the
+    // legacy bare form converts too), `views`, and `inspect`. (A file
+    // literally named `convert`/`views`/`inspect` can be given as
+    // `./convert` etc.)
+    match argv.first().map(|a| a.as_str()) {
+        Some("views") => return parse_views_args(&argv[1..]),
+        Some("inspect") => return parse_inspect_args(&argv[1..]),
+        _ => {}
     }
+    let argv = if argv.first().map(|a| a.as_str()) == Some("convert") {
+        &argv[1..]
+    } else {
+        argv
+    };
     let mut args = Args {
         inputs: Vec::new(),
         output: None,
-        format: "dxf".to_string(),
+        destination: None,
+        formats: None,
         mode: Mode::Auto,
         reduce: None,
         units: None,
@@ -338,7 +382,19 @@ fn parse_args(argv: &[String]) -> Result<Parsed, PlyError> {
                 return Ok(Parsed::Print(format!("scanforge {VERSION}\n")));
             }
             "-o" | "--output" => args.output = Some(take_value("--output")?),
-            "-f" | "--format" => args.format = take_value("--format")?,
+            // Destination-first: --to names the application whose
+            // package to write; --destination is an exact alias.
+            "--to" | "--destination" => {
+                let value = take_value("--to")?;
+                args.destination = Some(
+                    Destination::parse(&value).map_err(|e| option_error(Command::Convert, e))?,
+                );
+            }
+            "-f" | "--format" => {
+                let value = take_value("--format")?;
+                args.formats =
+                    Some(parse_formats(&value).map_err(|e| option_error(Command::Convert, e))?);
+            }
             "-m" | "--mode" => {
                 let value = take_value("--mode")?;
                 args.mode = Mode::parse(&value).map_err(|e| option_error(Command::Convert, e))?;
@@ -382,13 +438,25 @@ fn parse_args(argv: &[String]) -> Result<Parsed, PlyError> {
             }
         }
     }
+    if args.destination.is_some() && args.formats.is_some() {
+        return Err(usage_error(
+            Command::Convert,
+            "Choose one: --to names a destination package (autocad = DXF + E57, \
+             recap = E57 + LAS, 3dsmax = GLB + OBJ), while -f/--format names \
+             explicit output formats (dxf,obj,glb,e57,las). Giving both is \
+             ambiguous, so ScanForge refuses rather than silently ignoring \
+             one. Drop --to to use your format list, or drop -f to use the \
+             destination package.",
+        ));
+    }
     Ok(Parsed::Run(Box::new(args)))
 }
 
 fn example_value(switch: &str) -> &'static str {
     match switch {
         "--output" => "converted/",
-        "--format" => "dxf",
+        "--to" => "autocad",
+        "--format" => "dxf,e57",
         "--mode" => "auto",
         "--reduce" => "25%",
         "--units" => "m",
@@ -409,10 +477,31 @@ fn resolve_units(
     explicit: Option<Units>,
     input: &Path,
 ) -> Result<(Units, Option<Unit>), PlyError> {
+    // Views are PLY-only (the views engine loads PLY); name that
+    // limit plainly instead of failing inside the PLY parser.
+    if command == Command::Views {
+        if let Some(format) = InputFormat::from_label(&input.display().to_string()) {
+            if format != InputFormat::Ply {
+                return Err(PlyError::unsupported_input(format!(
+                    "Views are generated from PLY files only, and {} is {}. \
+                     Convert it for its destination with 'scanforge convert {} \
+                     --to autocad -u <units>', or export a PLY from the source \
+                     application (Metashape, Geomagic, Blender, ZBrush) and run \
+                     views on the PLY.",
+                    input.display(),
+                    format.label(),
+                    input.display()
+                )));
+            }
+        }
+    }
     if let Some(units) = explicit {
         return Ok((units, None));
     }
-    let info = inspect_file(input)?;
+    // Any hub input format: PLY/OBJ header comments, E57/LAS/GLB
+    // declarations (conventionally meters) all surface here. LAZ and
+    // unreadable/invalid inputs error with their own category.
+    let info = inspect_any_file(input)?;
     match info.declared_units {
         Some(unit) => Ok((Units::label_only(unit), Some(unit))),
         None => Err(option_error(
@@ -433,26 +522,11 @@ fn declared_units_notice(unit: Unit) -> String {
 
 /// Run the conversion(s); returns the process exit code.
 fn run(args: &Args) -> i32 {
-    // Format gate: v1 writes DXF only, and says so plainly.
-    if !args.format.eq_ignore_ascii_case("dxf") {
-        let error = option_error(
-            Command::Convert,
-            PlyError::invalid_option(format!(
-                "Output format \"{}\" is not available in ScanForge {VERSION}: \
-                 conversion writes DXF only (the architecture supports more \
-                 formats later). Valid value: dxf. Use -f dxf, or drop --format \
-                 since dxf is the default.",
-                args.format
-            )),
-        );
-        eprintln!("Error: {}", error.message);
-        return error.kind.exit_code();
-    }
-
     if args.inputs.is_empty() {
         let error = usage_error(
             Command::Convert,
-            "No input files given. Name at least one .ply file to convert.",
+            "No input files given. Name at least one input file to convert \
+             (.ply, .obj, .e57, .las, or .glb).",
         );
         eprintln!("Error: {}", error.message);
         return error.kind.exit_code();
@@ -485,6 +559,15 @@ fn run(args: &Args) -> i32 {
         }
     };
 
+    // Destination-first default: neither --to nor -f means the
+    // AutoCAD package (DXF + E57 + texture sidecar).
+    let destination = match (args.destination, &args.formats) {
+        (Some(destination), _) => Some(destination),
+        (None, None) => Some(Destination::AutoCad),
+        (None, Some(_)) => None,
+    };
+    let formats = args.formats.clone().unwrap_or_default();
+
     let total = inputs.len();
     let mut failures: Vec<(PathBuf, PlyError)> = Vec::new();
     let mut converted = 0usize;
@@ -498,26 +581,45 @@ fn run(args: &Args) -> i32 {
                 continue;
             }
         };
-        let options = ConvertOptions {
-            mode: args.mode,
-            units,
-            reduce: args.reduce,
-            restart: args.restart,
+        let options = HubOptions {
+            destination,
+            formats: formats.clone(),
+            convert: ConvertOptions {
+                mode: args.mode,
+                units,
+                reduce: args.reduce,
+                restart: args.restart,
+            },
         };
         let mut bar = ProgressBar::new(args.quiet, index + 1, total, input);
-        match convert_job_file(input, output_root.as_deref(), &options, &mut bar) {
+        let started = Instant::now();
+        match convert_hub_file(input, output_root.as_deref(), &options, &mut bar) {
             Ok(job) => {
-                let summary = &job.summary;
-                let output = &job.folder;
                 bar.finish();
                 converted += 1;
                 if !args.quiet {
                     if let Some(unit) = declared {
                         println!("{}", declared_units_notice(unit));
                     }
-                    println!("{}", summary_line(input, output, &options, summary));
-                    for note in &summary.notes {
+                    println!(
+                        "{}",
+                        summary_line(input, &options, &job, started.elapsed().as_secs_f64())
+                    );
+                    let files: Vec<String> = job
+                        .files
+                        .iter()
+                        .map(|f| {
+                            f.file_name()
+                                .map(|n| n.to_string_lossy().into_owned())
+                                .unwrap_or_else(|| f.display().to_string())
+                        })
+                        .collect();
+                    println!("  Files: {}", files.join(", "));
+                    for note in &job.summary.notes {
                         println!("  Note: {note}");
+                    }
+                    for item in &job.summary.not_convertible {
+                        println!("  Not convertible: {item}");
                     }
                 }
             }
@@ -579,9 +681,10 @@ fn expand_inputs(patterns: &[String]) -> Result<Vec<PathBuf>, PlyError> {
 }
 
 /// Resolve the `-o` output root. Every conversion creates a
-/// `<name>_scanforge/` job folder (DXF + texture + report) under
-/// this root; without `-o` the job folder goes beside the input.
-/// Naming a `.dxf` file is refused with the job-folder explanation.
+/// `<name>_scanforge/` job folder (package files + sidecars +
+/// report) under this root; without `-o` the job folder goes beside
+/// the input. Naming an output file is refused with the job-folder
+/// explanation.
 fn resolve_output_root(output: Option<&str>) -> Result<Option<PathBuf>, PlyError> {
     let Some(output) = output else {
         return Ok(None);
@@ -589,18 +692,22 @@ fn resolve_output_root(output: Option<&str>) -> Result<Option<PathBuf>, PlyError
     let output_path = PathBuf::from(output);
     if output_path
         .extension()
-        .map(|e| e.eq_ignore_ascii_case("dxf"))
+        .map(|e| {
+            ["dxf", "obj", "glb", "e57", "las", "zip"]
+                .iter()
+                .any(|ext| e.eq_ignore_ascii_case(ext))
+        })
         .unwrap_or(false)
     {
         return Err(usage_error(
             Command::Convert,
             format!(
-                "--output \"{output}\" names a .dxf file, but ScanForge always \
-                 creates a job folder (<name>_scanforge/ containing the DXF, any \
-                 texture image, and scanforge-report.txt). Give -o the folder \
-                 under which job folders should be created (for example \
-                 -o converted/), or drop -o to create the job folder beside \
-                 each input."
+                "--output \"{output}\" names an output file, but ScanForge \
+                 always creates a job folder (<name>_scanforge/ containing the \
+                 package files, any sidecars, and scanforge-report.txt). Give \
+                 -o the folder under which job folders should be created (for \
+                 example -o converted/), or drop -o to create the job folder \
+                 beside each input."
             ),
         ));
     }
@@ -678,43 +785,64 @@ fn wildcard_match(pattern: &str, name: &str) -> bool {
     p == pattern.len()
 }
 
-/// One-line conversion summary (notes print on following lines).
-fn summary_line(input: &Path, output: &Path, options: &ConvertOptions, s: &Summary) -> String {
+/// One-line conversion summary (files/notes print on following
+/// lines): input -> job folder, destination package or explicit
+/// formats, units, and counts.
+fn summary_line(input: &Path, options: &HubOptions, job: &HubSummary, elapsed_secs: f64) -> String {
+    let counts = &job.summary;
+    let package = match job.destination {
+        Some(destination) => format!(
+            "{} package ({})",
+            destination.label(),
+            job.formats
+                .iter()
+                .map(|f| f.label())
+                .collect::<Vec<_>>()
+                .join(" + ")
+        ),
+        None => job
+            .formats
+            .iter()
+            .map(|f| f.label())
+            .collect::<Vec<_>>()
+            .join(", "),
+    };
     let mut text = format!(
-        "{} -> {} ({}): {} vertices in",
+        "{} -> {} ({}, {}): {} vertices in",
         input.display(),
-        output.display(),
-        options.units.describe(),
-        thousands(s.vertices_in)
+        job.folder.display(),
+        package,
+        options.convert.units.describe(),
+        thousands(counts.vertices_in)
     );
-    match s.mode_used {
-        Mode::Mesh => {
-            text += &format!(
-                ", {} faces in, {} faces out in {} {}",
-                thousands(s.faces_in),
-                thousands(s.faces_out),
-                thousands(s.entities_out),
-                if s.entities_out == 1 {
-                    "DXF entity"
-                } else {
-                    "DXF entities"
-                }
-            );
-        }
-        _ => {
-            text += &format!(", {} points out", thousands(s.points_out));
-        }
+    if job.metadata.is_mesh {
+        text += &format!(
+            ", {} faces in, {} vertices out, {} faces out",
+            thousands(counts.faces_in),
+            thousands(counts.vertices_out),
+            thousands(counts.faces_out)
+        );
+    } else {
+        text += &format!(", {} points out", thousands(counts.points_out));
     }
-    if s.colors_preserved {
-        text += ", colors preserved";
+    if counts.entities_out > 0 {
+        text += &format!(
+            " in {} {}",
+            thousands(counts.entities_out),
+            if counts.entities_out == 1 {
+                "DXF entity"
+            } else {
+                "DXF entities"
+            }
+        );
     }
-    if s.resumed {
+    if job.dxf_summary.as_ref().map(|s| s.resumed).unwrap_or(false) {
         text += ", resumed from checkpoint";
     }
     text += &format!(
         ". Output {} in {:.2}s.",
-        human_bytes(s.output_bytes),
-        s.elapsed_secs
+        human_bytes(counts.output_bytes),
+        elapsed_secs
     );
     text
 }
@@ -833,6 +961,93 @@ impl ProgressSink for ProgressBar {
         );
         let _ = std::io::stderr().flush();
         self.drawn = true;
+    }
+}
+
+/// Parse `scanforge inspect ...` switches: files plus `-q` (one-line
+/// descriptions only), help, and version.
+fn parse_inspect_args(argv: &[String]) -> Result<Parsed, PlyError> {
+    let mut args = InspectArgs {
+        inputs: Vec::new(),
+        quiet: false,
+    };
+    let mut only_inputs = false;
+    for arg in argv {
+        if only_inputs || !arg.starts_with('-') || arg == "-" {
+            args.inputs.push(arg.clone());
+            continue;
+        }
+        match arg.as_str() {
+            "--" => only_inputs = true,
+            "-h" | "-?" | "--help" => return Ok(Parsed::Print(help_text())),
+            "-V" | "--version" => {
+                return Ok(Parsed::Print(format!("scanforge {VERSION}\n")));
+            }
+            "-q" | "--quiet" => args.quiet = true,
+            other
+                if other.starts_with('-')
+                    && !other.starts_with("--")
+                    && other.len() > 2
+                    && other[1..]
+                        .chars()
+                        .all(|c| c == 'q' || c == 'h' || c == '?' || c == 'V') =>
+            {
+                for c in other[1..].chars() {
+                    match c {
+                        'q' => args.quiet = true,
+                        'h' | '?' => return Ok(Parsed::Print(help_text())),
+                        'V' => return Ok(Parsed::Print(format!("scanforge {VERSION}\n"))),
+                        _ => unreachable!(),
+                    }
+                }
+            }
+            other => return Err(unknown_switch_error(Command::Inspect, other)),
+        }
+    }
+    Ok(Parsed::Inspect(Box::new(args)))
+}
+
+/// Run `scanforge inspect`: one metadata line per file, plus the
+/// full detail inventory indented under it (`-q` prints the one line
+/// only). Batch continues past failures; exit code is the first
+/// failure's category.
+fn run_inspect(args: &InspectArgs) -> i32 {
+    if args.inputs.is_empty() {
+        let error = usage_error(
+            Command::Inspect,
+            "No input files given. Name at least one file to inspect \
+             (.ply, .obj, .e57, .las, or .glb).",
+        );
+        eprintln!("Error: {}", error.message);
+        return error.kind.exit_code();
+    }
+    let inputs = match expand_inputs(&args.inputs) {
+        Ok(inputs) => inputs,
+        Err(error) => {
+            print_file_error(Command::Inspect, &error);
+            return error.kind.exit_code();
+        }
+    };
+    let mut failures: Vec<PlyError> = Vec::new();
+    for input in &inputs {
+        match inspect_any_file(input) {
+            Ok(metadata) => {
+                println!("{}: {}", input.display(), metadata.describe());
+                if !args.quiet {
+                    for line in metadata.detail_lines() {
+                        println!("  {line}");
+                    }
+                }
+            }
+            Err(error) => {
+                print_file_error(Command::Inspect, &error);
+                failures.push(error);
+            }
+        }
+    }
+    match failures.first() {
+        None => 0,
+        Some(error) => error.kind.exit_code(),
     }
 }
 
@@ -1154,6 +1369,117 @@ mod tests {
         assert!(err.message.contains("mm"), "{}", err.message);
         assert!(err.message.contains("Example:"), "{}", err.message);
         assert!(err.message.contains("scanforge -?"), "{}", err.message);
+    }
+
+    #[test]
+    fn convert_subcommand_and_legacy_bare_form_parse_the_same() {
+        for args in [
+            argv(&["convert", "house.ply", "--to", "autocad", "-u", "m"]),
+            argv(&["house.ply", "--to", "autocad", "-u", "m"]),
+        ] {
+            match parse_args(&args) {
+                Ok(Parsed::Run(parsed)) => {
+                    assert_eq!(parsed.inputs, vec!["house.ply".to_string()]);
+                    assert_eq!(parsed.destination, Some(Destination::AutoCad));
+                    assert_eq!(parsed.formats, None);
+                }
+                _ => panic!("{args:?} should parse as convert"),
+            }
+        }
+        // Neither --to nor -f: both None here; run() defaults to the
+        // AutoCAD package.
+        match parse_args(&argv(&["house.ply", "-u", "m"])) {
+            Ok(Parsed::Run(parsed)) => {
+                assert_eq!(parsed.destination, None);
+                assert_eq!(parsed.formats, None);
+            }
+            _ => panic!("legacy form should parse"),
+        }
+        // Explicit format list.
+        match parse_args(&argv(&["house.ply", "-u", "m", "-f", "dxf,obj,glb"])) {
+            Ok(Parsed::Run(parsed)) => {
+                assert_eq!(
+                    parsed.formats,
+                    Some(vec![OutFormat::Dxf, OutFormat::Obj, OutFormat::Glb])
+                );
+            }
+            _ => panic!("format list should parse"),
+        }
+    }
+
+    #[test]
+    fn to_and_format_together_is_a_formatted_conflict() {
+        let err = parse_args(&argv(&[
+            "house.ply",
+            "-u",
+            "m",
+            "--to",
+            "recap",
+            "-f",
+            "e57",
+        ]))
+        .err()
+        .unwrap();
+        assert_eq!(err.kind, ErrorKind::Usage);
+        assert!(err.message.contains("Choose one"), "{}", err.message);
+        assert!(err.message.contains("Usage:"), "{}", err.message);
+        assert!(err.message.contains("Example:"), "{}", err.message);
+    }
+
+    #[test]
+    fn invalid_destination_and_format_list_valid_values() {
+        let err = parse_args(&argv(&["house.ply", "-u", "m", "--to", "blender"]))
+            .err()
+            .unwrap();
+        assert_eq!(err.kind, ErrorKind::InvalidOption);
+        assert_eq!(err.kind.exit_code(), 4);
+        assert!(err.message.contains("autocad"), "{}", err.message);
+        assert!(err.message.contains("3dsmax"), "{}", err.message);
+
+        let err = parse_args(&argv(&["house.ply", "-u", "m", "-f", "dxf,banana"]))
+            .err()
+            .unwrap();
+        assert_eq!(err.kind.exit_code(), 4);
+        assert!(err.message.contains("dxf, obj"), "{}", err.message);
+
+        // Missing --to value names an example value.
+        let err = parse_args(&argv(&["house.ply", "--to"])).err().unwrap();
+        assert!(err.message.contains("--to autocad"), "{}", err.message);
+
+        // Did-you-mean reaches --to.
+        let err = parse_args(&argv(&["house.ply", "--too", "autocad"]))
+            .err()
+            .unwrap();
+        assert!(
+            err.message.contains("Did you mean --to?"),
+            "{}",
+            err.message
+        );
+    }
+
+    #[test]
+    fn inspect_subcommand_parses() {
+        match parse_args(&argv(&["inspect", "a.ply", "b.obj", "-q"])) {
+            Ok(Parsed::Inspect(parsed)) => {
+                assert_eq!(
+                    parsed.inputs,
+                    vec!["a.ply".to_string(), "b.obj".to_string()]
+                );
+                assert!(parsed.quiet);
+            }
+            _ => panic!("inspect should parse"),
+        }
+        for args in [argv(&["inspect", "-?"]), argv(&["convert", "-?"])] {
+            match parse_args(&args) {
+                Ok(Parsed::Print(text)) => assert!(text.contains("USAGE:"), "{args:?}"),
+                _ => panic!("{args:?} should print help"),
+            }
+        }
+        let err = parse_args(&argv(&["inspect", "a.ply", "--units", "m"]))
+            .err()
+            .unwrap();
+        assert_eq!(err.kind, ErrorKind::Usage);
+        assert!(err.message.contains("scanforge inspect"), "{}", err.message);
     }
 
     #[test]

@@ -1,9 +1,10 @@
 //! ScanForge desktop GUI (Tauri 2) — command layer.
 //!
 //! The webview (`gui/`) is a clean single window; everything substantive
-//! happens here and in `scanforge-core`: inspecting dropped files,
-//! converting with progress events, cancellation, and the shared help
-//! text. The frontend never touches the filesystem directly — paths come
+//! happens here and in `scanforge-core`: inspecting dropped files
+//! (PLY/OBJ/E57/LAS/GLB metadata), converting to a destination package
+//! (AutoCAD / ReCap / 3ds Max) or explicit format list with progress
+//! events, cancellation, and the shared help text. The frontend never touches the filesystem directly — paths come
 //! from the native dialog plugin or drag-and-drop, and all user text is
 //! rendered as text, never HTML (input-security rule).
 //!
@@ -18,10 +19,10 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use scanforge_core::{
-    convert_job_file, convert_job_folder, help_topics_json, inspect_file, parse_view_formats,
-    views_job_file, views_job_folder,
-    thousands, ConvertOptions, Mode, Progress, ProgressSink, Reduce, Units, ViewKind, ViewsOptions,
-    VERSION,
+    convert_hub_file, convert_job_folder, help_topics_json, inspect_any_file, parse_formats,
+    parse_view_formats, thousands, views_job_file, views_job_folder, ConvertOptions, Destination,
+    HubOptions, InputFormat, Mode, OutFormat, Progress, ProgressSink, Reduce, Units, ViewKind,
+    ViewsOptions, VERSION,
 };
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, Manager, State};
@@ -29,31 +30,86 @@ use tauri::{AppHandle, Emitter, Manager, State};
 /// Shared cancellation flag for the running conversion batch.
 struct CancelFlag(Arc<AtomicBool>);
 
-/// Header facts for one file in the GUI list.
+/// Metadata inventory for one file in the GUI list. The original
+/// fields (`path`, `name`, `description`, `is_mesh`, counts,
+/// `declared_units*`) are unchanged; Stage B adds `format`, the full
+/// `detail` inventory, and the per-attribute flags.
 #[derive(Serialize)]
 struct InspectDto {
     path: String,
     name: String,
+    /// Compact one-line metadata description (middle-dot separated).
     description: String,
+    /// Full metadata inventory, one fact per line.
+    detail: Vec<String>,
+    /// Input format label (`PLY`, `OBJ`, `E57`, `LAS`, `GLB`).
+    format: String,
     is_mesh: bool,
     vertex_count: u64,
     face_count: u64,
-    /// Units declared in the file header, as a symbol (`"m"`), or
-    /// `None` when the file declares none. The frontend shows it in
-    /// the file metadata and prepopulates "Units in file" with it.
+    /// Bounds dimensions `[dx, dy, dz]` in source units, if known.
+    dims: Option<[f64; 3]>,
+    /// Units declared in the file, as a symbol (`"m"`), or `None`
+    /// when the file declares none. The frontend shows it in the
+    /// file metadata and prepopulates "Units in file" with it.
     declared_units: Option<String>,
     /// Full name of `declared_units` (`"meters"`), for display.
     declared_units_name: Option<String>,
+    has_vertex_color: bool,
+    has_face_color: bool,
+    has_alpha: bool,
+    has_normals: bool,
+    has_uv: bool,
+    texture_files: Vec<String>,
+    classification_values: Option<usize>,
+    fields: Vec<String>,
+    crs: Option<String>,
+    gps: bool,
+    lighting: bool,
+    lights: usize,
+    cameras: usize,
+    material_count: usize,
+    comments: Vec<String>,
+    notes: Vec<String>,
 }
 
-/// One file's outcome in a batch (success summary or descriptive error).
+/// One file's outcome in a batch (success summary or descriptive
+/// error). Original fields (`input`, `output`, `ok`, `message`,
+/// `notes`) are unchanged; Stage B adds the job folder/files,
+/// destination/formats, metadata description, converted /
+/// not-convertible lists, and counts (zero/empty on failure).
 #[derive(Serialize)]
 struct FileResultDto {
     input: String,
+    /// Job folder path (same as `folder`).
     output: String,
     ok: bool,
     message: String,
     notes: Vec<String>,
+    /// Job folder path (`<name>_scanforge/`).
+    folder: String,
+    /// File names written in the job folder, report included.
+    files: Vec<String>,
+    /// Destination name (`autocad`/`recap`/`3dsmax`), or `None` for
+    /// an explicit format list.
+    destination: Option<String>,
+    /// Destination display label (`AutoCAD`/`ReCap`/`3ds Max`).
+    destination_label: Option<String>,
+    /// Canonical format names written (`["dxf", "e57"]`).
+    formats: Vec<String>,
+    /// Format display labels (`["DXF", "E57"]`).
+    format_labels: Vec<String>,
+    /// Compact one-line metadata description of the input.
+    metadata_description: String,
+    converted: Vec<String>,
+    not_convertible: Vec<String>,
+    vertices_in: u64,
+    faces_in: u64,
+    vertices_out: u64,
+    points_out: u64,
+    faces_out: u64,
+    entities_out: u64,
+    output_bytes: u64,
 }
 
 /// Batch outcome returned to the frontend.
@@ -64,9 +120,13 @@ struct BatchDto {
     failed: usize,
 }
 
-/// Conversion request from the frontend. Option strings are parsed by
-/// the same core parsers the CLI uses, so values and errors match
+/// Conversion request from the frontend. Option strings are parsed
+/// by the same core parsers the CLI uses, so values and errors match
 /// everywhere (`units`: `m` or `m:ft`; `reduce`: ``, `25%`, `500000`).
+/// `destination` (`autocad`/`recap`/`3dsmax`) and `formats`
+/// (comma list `dxf,obj,glb,e57,las`) are mutually exclusive;
+/// neither (or both absent/`null`/empty) means the default AutoCAD
+/// package. Both fields are optional for older frontends.
 #[derive(Deserialize)]
 struct ConvertRequest {
     paths: Vec<String>,
@@ -75,6 +135,10 @@ struct ConvertRequest {
     mode: String,
     reduce: String,
     restart: bool,
+    #[serde(default)]
+    destination: Option<String>,
+    #[serde(default, alias = "format")]
+    formats: Option<String>,
 }
 
 /// Progress event payload for the GUI bar + numbers.
@@ -127,22 +191,43 @@ impl ProgressSink for GuiSink {
     }
 }
 
-/// Inspect one PLY file for the file list (detected type + counts).
+/// Inspect one input file (PLY/OBJ/E57/LAS/GLB) for the file list:
+/// detected type, counts, declared units, and the full metadata
+/// inventory. LAZ returns the honest LASzip error.
 #[tauri::command]
 fn inspect(path: String) -> Result<InspectDto, String> {
     let path_buf = PathBuf::from(&path);
-    let info = inspect_file(&path_buf).map_err(|e| e.message)?;
+    let info = inspect_any_file(&path_buf).map_err(|e| e.message)?;
     Ok(InspectDto {
         name: path_buf
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_else(|| path.clone()),
         description: info.describe(),
+        detail: info.detail_lines(),
+        format: info.format.clone(),
         is_mesh: info.is_mesh,
         vertex_count: info.vertex_count,
         face_count: info.face_count,
+        dims: info.dims,
         declared_units: info.declared_units.map(|unit| unit.symbol().to_string()),
         declared_units_name: info.declared_units.map(|unit| unit.name().to_string()),
+        has_vertex_color: info.has_vertex_color,
+        has_face_color: info.has_face_color,
+        has_alpha: info.has_alpha,
+        has_normals: info.has_normals,
+        has_uv: info.has_uv,
+        texture_files: info.texture_files.clone(),
+        classification_values: info.classification_values,
+        fields: info.fields.clone(),
+        crs: info.crs.clone(),
+        gps: info.gps,
+        lighting: info.lighting,
+        lights: info.lights,
+        cameras: info.cameras,
+        material_count: info.material_count,
+        comments: info.comments.clone(),
+        notes: info.notes.clone(),
         path,
     })
 }
@@ -168,7 +253,40 @@ fn cancel_conversion(state: State<'_, CancelFlag>) {
     state.0.store(true, Ordering::SeqCst);
 }
 
-/// Convert every requested file. One bad file does not stop the batch;
+/// Resolve the destination package / explicit format list from the
+/// request strings. Both given is an error (choose one); neither
+/// means the default AutoCAD package.
+fn resolve_destination(
+    destination: Option<&str>,
+    formats: Option<&str>,
+) -> Result<(Option<Destination>, Vec<OutFormat>), String> {
+    let destination = match destination.map(str::trim).filter(|value| !value.is_empty()) {
+        Some(value) => Some(Destination::parse(value).map_err(|e| e.message)?),
+        None => None,
+    };
+    let formats: Vec<OutFormat> = match formats.map(str::trim).filter(|value| !value.is_empty()) {
+        Some(value) => parse_formats(value).map_err(|e| e.message)?,
+        None => Vec::new(),
+    };
+    if destination.is_some() && !formats.is_empty() {
+        return Err(
+            "Choose one: a destination package (autocad = DXF + E57, recap = \
+             E57 + LAS, 3dsmax = GLB + OBJ) or an explicit format list \
+             (dxf,obj,glb,e57,las). Giving both is ambiguous, so ScanForge \
+             refuses rather than silently ignoring one."
+                .to_string(),
+        );
+    }
+    let destination = match (destination, formats.is_empty()) {
+        (Some(destination), _) => Some(destination),
+        (None, true) => Some(Destination::AutoCad),
+        (None, false) => None,
+    };
+    Ok((destination, formats))
+}
+
+/// Convert every requested file to the destination package (or
+/// explicit format list). One bad file does not stop the batch;
 /// each result carries its summary or descriptive error.
 #[tauri::command]
 async fn convert_files(
@@ -187,9 +305,12 @@ async fn convert_files(
     } else {
         Some(Reduce::parse(&request.reduce).map_err(|e| e.message)?)
     };
+    let (destination, formats) =
+        resolve_destination(request.destination.as_deref(), request.formats.as_deref())?;
     if request.paths.is_empty() {
         return Err(
-            "No files selected. Drop PLY files onto the window or use Add files… first."
+            "No files selected. Drop PLY, OBJ, E57, LAS, or GLB files onto the \
+             window or use Add files… first."
                 .to_string(),
         );
     }
@@ -200,11 +321,15 @@ async fn convert_files(
     // The engine is CPU/IO-bound and synchronous; run it off the UI
     // thread so progress events and Cancel stay live.
     let batch = tauri::async_runtime::spawn_blocking(move || {
-        let options = ConvertOptions {
-            mode,
-            units,
-            reduce,
-            restart: request.restart,
+        let options = HubOptions {
+            destination,
+            formats,
+            convert: ConvertOptions {
+                mode,
+                units,
+                reduce,
+                restart: request.restart,
+            },
         };
         let total = request.paths.len();
         let mut results = Vec::new();
@@ -231,52 +356,116 @@ async fn convert_files(
                 file_name,
                 last_emit: Instant::now() - Duration::from_secs(1),
             };
-            match convert_job_file(&input_path, output_root.as_deref(), &options, &mut sink) {
+            let started = Instant::now();
+            match convert_hub_file(&input_path, output_root.as_deref(), &options, &mut sink) {
                 Ok(job) => {
-                    let summary = job.summary;
                     converted += 1;
-                    let mut message = format!("{} vertices in", thousands(summary.vertices_in));
-                    if summary.mode_used == Mode::Mesh {
+                    let counts = &job.summary;
+                    let package = match job.destination {
+                        Some(destination) => format!(
+                            "{} package ({})",
+                            destination.label(),
+                            job.formats
+                                .iter()
+                                .map(|f| f.label())
+                                .collect::<Vec<_>>()
+                                .join(" + ")
+                        ),
+                        None => job
+                            .formats
+                            .iter()
+                            .map(|f| f.label())
+                            .collect::<Vec<_>>()
+                            .join(", "),
+                    };
+                    let mut message =
+                        format!("{}: {} vertices in", package, thousands(counts.vertices_in));
+                    if job.metadata.is_mesh {
                         message += &format!(
-                            ", {} faces in, {} faces out in {} {}",
-                            thousands(summary.faces_in),
-                            thousands(summary.faces_out),
-                            thousands(summary.entities_out),
-                            if summary.entities_out == 1 {
+                            ", {} faces in, {} vertices out, {} faces out",
+                            thousands(counts.faces_in),
+                            thousands(counts.vertices_out),
+                            thousands(counts.faces_out)
+                        );
+                    } else {
+                        message += &format!(", {} points out", thousands(counts.points_out));
+                    }
+                    if counts.entities_out > 0 {
+                        message += &format!(
+                            " in {} {}",
+                            thousands(counts.entities_out),
+                            if counts.entities_out == 1 {
                                 "DXF entity"
                             } else {
                                 "DXF entities"
                             }
                         );
-                    } else {
-                        message += &format!(", {} points out", thousands(summary.points_out));
                     }
-                    if summary.colors_preserved {
-                        message += ", colors preserved";
-                    }
-                    if summary.resumed {
+                    if job.dxf_summary.as_ref().map(|s| s.resumed).unwrap_or(false) {
                         message += ", resumed from checkpoint";
                     }
                     message += &format!(
                         ". Output {} bytes in {:.2}s.",
-                        thousands(summary.output_bytes),
-                        summary.elapsed_secs
+                        thousands(counts.output_bytes),
+                        started.elapsed().as_secs_f64()
                     );
+                    let files: Vec<String> = job
+                        .files
+                        .iter()
+                        .map(|f| {
+                            f.file_name()
+                                .map(|n| n.to_string_lossy().into_owned())
+                                .unwrap_or_else(|| f.display().to_string())
+                        })
+                        .collect();
                     results.push(FileResultDto {
                         input: input.clone(),
-                        output: output_path.display().to_string(),
+                        output: job.folder.display().to_string(),
                         ok: true,
                         message,
-                        notes: summary.notes,
+                        notes: counts.notes.clone(),
+                        folder: job.folder.display().to_string(),
+                        files,
+                        destination: job.destination.map(|d| d.name().to_string()),
+                        destination_label: job.destination.map(|d| d.label().to_string()),
+                        formats: job.formats.iter().map(|f| f.name().to_string()).collect(),
+                        format_labels: job.formats.iter().map(|f| f.label().to_string()).collect(),
+                        metadata_description: job.metadata.describe(),
+                        converted: counts.converted.clone(),
+                        not_convertible: counts.not_convertible.clone(),
+                        vertices_in: counts.vertices_in,
+                        faces_in: counts.faces_in,
+                        vertices_out: counts.vertices_out,
+                        points_out: counts.points_out,
+                        faces_out: counts.faces_out,
+                        entities_out: counts.entities_out,
+                        output_bytes: counts.output_bytes,
                     });
                 }
                 Err(error) => {
+                    let resolved = options.resolved_formats();
                     results.push(FileResultDto {
                         input: input.clone(),
                         output: output_path.display().to_string(),
                         ok: false,
                         message: error.message,
                         notes: Vec::new(),
+                        folder: output_path.display().to_string(),
+                        files: Vec::new(),
+                        destination: options.destination.map(|d| d.name().to_string()),
+                        destination_label: options.destination.map(|d| d.label().to_string()),
+                        formats: resolved.iter().map(|f| f.name().to_string()).collect(),
+                        format_labels: resolved.iter().map(|f| f.label().to_string()).collect(),
+                        metadata_description: String::new(),
+                        converted: Vec::new(),
+                        not_convertible: Vec::new(),
+                        vertices_in: 0,
+                        faces_in: 0,
+                        vertices_out: 0,
+                        points_out: 0,
+                        faces_out: 0,
+                        entities_out: 0,
+                        output_bytes: 0,
                     });
                 }
             }
@@ -296,7 +485,6 @@ async fn convert_files(
 
     Ok(batch)
 }
-
 
 /// Output-history persistence (v0.5.0): the frontend owns the entry
 /// schema/caps (gui/history.js, 8 MiB budget); Rust only stores the
@@ -339,10 +527,8 @@ fn history_save(app: AppHandle, text: String) -> Result<(), String> {
     }
     let path = history_path(&app)?;
     let tmp = path.with_extension("json.tmp");
-    std::fs::write(&tmp, &text)
-        .map_err(|e| format!("Cannot save output history: {e}"))?;
-    std::fs::rename(&tmp, &path)
-        .map_err(|e| format!("Cannot save output history: {e}"))
+    std::fs::write(&tmp, &text).map_err(|e| format!("Cannot save output history: {e}"))?;
+    std::fs::rename(&tmp, &path).map_err(|e| format!("Cannot save output history: {e}"))
 }
 
 #[tauri::command]
@@ -541,7 +727,21 @@ async fn generate_views(
                 file_name,
                 last_emit: Instant::now() - Duration::from_secs(1),
             };
-            match views_job_file(&input_path, output_root.as_deref(), &options, &mut sink) {
+            // Views are PLY-only; name that limit per file instead of
+            // failing inside the PLY parser.
+            let views_result = match InputFormat::from_label(input) {
+                Some(format) if format != InputFormat::Ply => {
+                    Err(scanforge_core::PlyError::unsupported_input(format!(
+                        "Views are generated from PLY files only, and {input} is {}. \
+                         Convert it for its destination, or export a PLY from the \
+                         source application (Metashape, Geomagic, Blender, ZBrush) \
+                         and generate views from the PLY.",
+                        format.label()
+                    )))
+                }
+                _ => views_job_file(&input_path, output_root.as_deref(), &options, &mut sink),
+            };
+            match views_result {
                 Ok((output_dir, summary)) => {
                     done += 1;
                     let message = format!(
@@ -638,4 +838,37 @@ fn open_folder(path: String) -> Result<(), String> {
         .spawn()
         .map(|_| ())
         .map_err(|e| format!("Cannot open folder \"{path}\": {e}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn destination_resolution_defaults_conflicts_and_parses() {
+        // Neither: default AutoCAD package.
+        let (destination, formats) = resolve_destination(None, None).unwrap();
+        assert_eq!(destination, Some(Destination::AutoCad));
+        assert!(formats.is_empty());
+        let (destination, _) = resolve_destination(Some(""), Some("")).unwrap();
+        assert_eq!(destination, Some(Destination::AutoCad));
+
+        // Destination only / formats only.
+        let (destination, _) = resolve_destination(Some("recap"), None).unwrap();
+        assert_eq!(destination, Some(Destination::ReCap));
+        let (destination, formats) = resolve_destination(None, Some("dxf,glb")).unwrap();
+        assert_eq!(destination, None);
+        assert_eq!(formats, vec![OutFormat::Dxf, OutFormat::Glb]);
+
+        // Both: choose-one error. Invalid values list the valid ones.
+        assert!(resolve_destination(Some("autocad"), Some("dxf"))
+            .unwrap_err()
+            .contains("Choose one"));
+        assert!(resolve_destination(Some("blender"), None)
+            .unwrap_err()
+            .contains("autocad"));
+        assert!(resolve_destination(None, Some("banana"))
+            .unwrap_err()
+            .contains("dxf, obj"));
+    }
 }

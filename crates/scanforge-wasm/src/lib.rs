@@ -1,15 +1,19 @@
 //! WebAssembly bindings for the ScanForge web version.
 //!
-//! The browser reads the user's PLY file locally and hands the bytes to
-//! [`convert_ply`]; the DXF bytes come back for download. Nothing is
-//! uploaded anywhere — conversion happens entirely in the tab, using the
-//! same `scanforge-core` engine as the desktop app and CLI. The only
+//! The browser reads the user's file locally (PLY, OBJ, E57, LAS, or
+//! GLB) and hands the bytes to [`convert_hub`]; a job-folder ZIP for
+//! the chosen destination package (AutoCAD / ReCap / 3ds Max) or
+//! explicit format list comes back for download. Nothing is uploaded
+//! anywhere — conversion happens entirely in the tab, using the same
+//! `scanforge-core` engine as the desktop app and CLI. The only
 //! desktop feature the web version lacks is checkpoint/resume (a browser
 //! tab has nowhere durable to keep a checkpoint), and the page says so.
+//! [`inspect_ply`] / [`convert_ply`] remain as delegating aliases.
 
 use scanforge_core::{
-    convert_job_bytes, help_topics_json, inspect_bytes, views_job_bytes, ConvertOptions, Mode,
-    Progress, ProgressSink, Reduce, Units, VERSION,
+    convert_hub_bytes, help_topics_json, inspect_any_bytes, parse_formats, views_job_bytes,
+    ConvertOptions, Destination, HubBytesSummary, HubOptions, Metadata, Mode, Progress,
+    ProgressSink, Reduce, Unit, Units, VERSION,
 };
 use wasm_bindgen::prelude::*;
 
@@ -34,72 +38,271 @@ impl ProgressSink for JsSink {
     }
 }
 
-/// Parse the shared option strings exactly as the CLI does, so web, GUI,
-/// and CLI accept identical values and produce identical errors.
-fn parse_options(units: &str, mode: &str, reduce: &str) -> Result<ConvertOptions, JsValue> {
-    let units = if units.trim().is_empty() {
-        return Err(JsValue::from_str(
-            &scanforge_core::units::missing_units_error().message,
-        ));
-    } else {
-        Units::parse(units).map_err(|e| JsValue::from_str(&e.message))?
+/// Escape a string for inclusion in JSON (quotes, backslashes, and
+/// control characters; everything else passes through as UTF-8).
+fn json_escape(text: &str) -> String {
+    let mut out = String::with_capacity(text.len() + 2);
+    for ch in text.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+fn json_string(text: &str) -> String {
+    format!("\"{}\"", json_escape(text))
+}
+
+fn json_opt_string(text: Option<&str>) -> String {
+    match text {
+        Some(text) => json_string(text),
+        None => "null".to_string(),
+    }
+}
+
+fn json_string_array(items: &[String]) -> String {
+    format!(
+        "[{}]",
+        items
+            .iter()
+            .map(|item| json_string(item))
+            .collect::<Vec<_>>()
+            .join(",")
+    )
+}
+
+/// Metadata inventory as JSON (shared by `inspect_any` and the hub
+/// conversion summary).
+fn metadata_json(info: &Metadata) -> String {
+    let declared_units = info.declared_units.map(|unit| unit.symbol());
+    let declared_units_name = info.declared_units.map(|unit| unit.name());
+    let dims = match info.dims {
+        Some(dims) => format!("[{},{},{}]", dims[0], dims[1], dims[2]),
+        None => "null".to_string(),
     };
-    let mode = Mode::parse(mode).map_err(|e| JsValue::from_str(&e.message))?;
-    let reduce = if reduce.trim().is_empty() {
+    let classification_values = match info.classification_values {
+        Some(values) => values.to_string(),
+        None => "null".to_string(),
+    };
+    format!(
+        "{{\"format\":{},\"description\":{},\"detail\":{},\"is_mesh\":{},\
+         \"vertex_count\":{},\"face_count\":{},\"dims\":{},\
+         \"declared_units\":{},\"declared_units_name\":{},\
+         \"has_vertex_color\":{},\"has_face_color\":{},\"has_alpha\":{},\
+         \"has_normals\":{},\"has_uv\":{},\"texture_files\":{},\
+         \"classification_values\":{},\"fields\":{},\"crs\":{},\"gps\":{},\
+         \"lighting\":{},\"lights\":{},\"cameras\":{},\"material_count\":{},\
+         \"comments\":{},\"notes\":{}}}",
+        json_string(&info.format),
+        json_string(&info.describe()),
+        json_string_array(&info.detail_lines()),
+        info.is_mesh,
+        info.vertex_count,
+        info.face_count,
+        dims,
+        json_opt_string(declared_units),
+        json_opt_string(declared_units_name),
+        info.has_vertex_color,
+        info.has_face_color,
+        info.has_alpha,
+        info.has_normals,
+        info.has_uv,
+        json_string_array(&info.texture_files),
+        classification_values,
+        json_string_array(&info.fields),
+        json_opt_string(info.crs.as_deref()),
+        info.gps,
+        info.lighting,
+        info.lights,
+        info.cameras,
+        info.material_count,
+        json_string_array(&info.comments),
+        json_string_array(&info.notes),
+    )
+}
+
+/// Inspect any hub input (PLY/OBJ/E57/LAS/GLB; LAZ throws the honest
+/// LASzip error); returns a JSON metadata inventory for the file
+/// list, or throws the descriptive error message as a string.
+/// Includes `description` (the compact one-line metadata line),
+/// `detail` (full inventory lines), `declared_units` (symbol, e.g.
+/// `"m"`) and `declared_units_name` (e.g. `"meters"`) when the file
+/// declares units, else `null`; the frontend shows them in the file
+/// metadata and prepopulates "Units in file" (output stays "Same").
+#[wasm_bindgen]
+pub fn inspect_any(bytes: &[u8], label: &str) -> Result<String, JsValue> {
+    let info = inspect_any_bytes(bytes, label).map_err(|e| JsValue::from_str(&e.message))?;
+    // Keep the declared-units fields visible in this surface's own
+    // text (the JSON itself is built by metadata_json).
+    let _ = info.declared_units;
+    Ok(metadata_json(&info))
+}
+
+/// Inspect PLY bytes (legacy name; delegates to [`inspect_any`], so
+/// every hub input format works through it too).
+#[wasm_bindgen]
+pub fn inspect_ply(bytes: &[u8], label: &str) -> Result<String, JsValue> {
+    inspect_any(bytes, label)
+}
+
+/// Resolve hub options from the web option strings, parsed exactly
+/// as the CLI parses them so values and errors match everywhere.
+///
+/// * `units_source` — unit symbol/name (`m`), `m:ft` (source:target),
+///   or `` to use the units the file itself declares.
+/// * `units_target` — `` or `same` for label-only, else the target.
+/// * `mode` — `auto`, `mesh`, or `point`.
+/// * `reduce_kind` / `reduce_value` — `` (none), `percent` + `25`,
+///   or `count` + `500000`.
+/// * `destination` — ``, `autocad`, `recap`, or `3dsmax`.
+/// * `formats_csv` — `` or an explicit list (`dxf,obj,glb,e57,las`).
+///
+/// Destination and formats together are an error (choose one);
+/// neither means the default AutoCAD package.
+#[allow(clippy::too_many_arguments)]
+fn parse_hub_options(
+    bytes: &[u8],
+    label: &str,
+    units_source: &str,
+    units_target: &str,
+    mode: &str,
+    reduce_kind: &str,
+    reduce_value: &str,
+    destination: &str,
+    formats_csv: &str,
+) -> Result<HubOptions, JsValue> {
+    let err = |e: scanforge_core::PlyError| JsValue::from_str(&e.message);
+    let units = resolve_units(bytes, label, units_source, units_target)?;
+    let mode = Mode::parse(mode).map_err(err)?;
+    let reduce = parse_reduce(reduce_kind, reduce_value)?;
+    let destination = if destination.trim().is_empty() {
         None
     } else {
-        Some(Reduce::parse(reduce).map_err(|e| JsValue::from_str(&e.message))?)
+        Some(Destination::parse(destination).map_err(err)?)
     };
-    Ok(ConvertOptions {
-        mode,
-        units,
-        reduce,
-        restart: false,
+    let formats = if formats_csv.trim().is_empty() {
+        Vec::new()
+    } else {
+        parse_formats(formats_csv).map_err(err)?
+    };
+    if destination.is_some() && !formats.is_empty() {
+        return Err(JsValue::from_str(
+            "Choose one: a destination package (autocad = DXF + E57, recap = \
+             E57 + LAS, 3dsmax = GLB + OBJ) or an explicit format list \
+             (dxf,obj,glb,e57,las). Giving both is ambiguous, so ScanForge \
+             refuses rather than silently ignoring one.",
+        ));
+    }
+    let destination = match (destination, formats.is_empty()) {
+        (Some(destination), _) => Some(destination),
+        (None, true) => Some(Destination::AutoCad),
+        (None, false) => None,
+    };
+    Ok(HubOptions {
+        destination,
+        formats,
+        convert: ConvertOptions {
+            mode,
+            units,
+            reduce,
+            restart: false,
+        },
     })
 }
 
-/// Inspect PLY bytes; returns a JSON description for the file list, or
-/// throws the descriptive error message as a string. Includes
-/// `declared_units` (symbol, e.g. `"m"`) and `declared_units_name`
-/// (e.g. `"meters"`) when the file header declares units, else `null`;
-/// the frontend shows them in the file metadata and prepopulates
-/// "Units in file" (output stays "Same").
-#[wasm_bindgen]
-pub fn inspect_ply(bytes: &[u8], label: &str) -> Result<String, JsValue> {
-    let info = inspect_bytes(bytes, label).map_err(|e| JsValue::from_str(&e.message))?;
-    let declared_units = match info.declared_units {
-        Some(unit) => format!("{:?}", unit.symbol()),
-        None => "null".to_string(),
+fn resolve_units(
+    bytes: &[u8],
+    label: &str,
+    units_source: &str,
+    units_target: &str,
+) -> Result<Units, JsValue> {
+    let err = |e: scanforge_core::PlyError| JsValue::from_str(&e.message);
+    let source = units_source.trim();
+    let target = units_target.trim();
+    // Tolerate the CLI's combined `m:ft` form in the source field.
+    let (source, combined_target) = match source.split_once(':') {
+        Some((from, to)) => (from.trim(), Some(to.trim())),
+        None => (source, None),
     };
-    let declared_units_name = match info.declared_units {
-        Some(unit) => format!("{:?}", unit.name()),
-        None => "null".to_string(),
+    let target = if target.is_empty() {
+        combined_target.unwrap_or("")
+    } else {
+        target
     };
-    Ok(format!(
-        "{{\"format\":{:?},\"vertex_count\":{},\"face_count\":{},\"is_mesh\":{},\"has_vertex_color\":{},\"declared_units\":{},\"declared_units_name\":{},\"description\":{:?}}}",
-        info.format,
-        info.vertex_count,
-        info.face_count,
-        info.is_mesh,
-        info.has_vertex_color,
-        declared_units,
-        declared_units_name,
-        info.describe()
-    ))
+    let source_unit = if source.is_empty() {
+        // No explicit source: use the file's declared units, else
+        // the standard missing-units refusal (never guess).
+        let info = inspect_any_bytes(bytes, label).map_err(err)?;
+        match info.declared_units {
+            Some(unit) => unit,
+            None => {
+                return Err(JsValue::from_str(
+                    &scanforge_core::units::missing_units_error().message,
+                ))
+            }
+        }
+    } else {
+        Unit::parse(source).map_err(err)?
+    };
+    if target.is_empty() || target.eq_ignore_ascii_case("same") {
+        Ok(Units::label_only(source_unit))
+    } else {
+        Ok(Units {
+            source: source_unit,
+            target: Unit::parse(target).map_err(err)?,
+        })
+    }
 }
 
-/// Result of a web conversion: DXF bytes plus a human summary. Exposed
-/// as a JS object with `dxf` (Uint8Array) and `summary` (string) fields
-/// via getters.
+fn parse_reduce(kind: &str, value: &str) -> Result<Option<Reduce>, JsValue> {
+    let err = |e: scanforge_core::PlyError| JsValue::from_str(&e.message);
+    let kind = kind.trim().to_ascii_lowercase();
+    let value = value.trim();
+    match kind.as_str() {
+        "" | "none" => {
+            if value.is_empty() {
+                Ok(None)
+            } else {
+                // Tolerate a bare CLI-style value (`25%` / `500000`).
+                Ok(Some(Reduce::parse(value).map_err(err)?))
+            }
+        }
+        "percent" | "%" => Ok(Some(Reduce::parse(&format!("{value}%")).map_err(err)?)),
+        "count" => Ok(Some(Reduce::parse(value).map_err(err)?)),
+        // Tolerate the CLI-style combined form in the kind field.
+        _ if value.is_empty() => Ok(Some(Reduce::parse(&kind).map_err(err)?)),
+        other => Err(JsValue::from_str(&format!(
+            "Unknown reduce kind \"{other}\". Use percent (keep a percentage, \
+             e.g. percent + 25) or count (target faces/points, e.g. count + \
+             500000), or leave it empty for no reduction."
+        ))),
+    }
+}
+
+/// Result of a web conversion: job-folder ZIP bytes, a human
+/// summary, and a machine-readable summary JSON. Exposed as a JS
+/// object via getters.
 #[wasm_bindgen]
 pub struct ConvertResult {
     zip: Vec<u8>,
     summary: String,
+    summary_json: String,
+    folder: String,
+    destination: String,
+    formats: String,
 }
 
 #[wasm_bindgen]
 impl ConvertResult {
-    /// The job-folder ZIP bytes (<name>_scanforge/ with DXF + report).
+    /// The job-folder ZIP bytes (<name>_scanforge/ with package
+    /// files, sidecars, and scanforge-report.txt).
     #[wasm_bindgen(getter)]
     pub fn zip(&self) -> Vec<u8> {
         self.zip.clone()
@@ -110,9 +313,211 @@ impl ConvertResult {
     pub fn summary(&self) -> String {
         self.summary.clone()
     }
+
+    /// Machine-readable summary JSON: `{folder, report, files,
+    /// destination, destination_label, formats, format_labels,
+    /// metadata_description, metadata, vertices_in, faces_in,
+    /// vertices_out, points_out, faces_out, entities_out,
+    /// output_bytes, converted, not_convertible, notes}`.
+    /// `destination` is `autocad`/`recap`/`3dsmax` or `null` for an
+    /// explicit format list; `formats` are canonical names.
+    #[wasm_bindgen(getter)]
+    pub fn summary_json(&self) -> String {
+        self.summary_json.clone()
+    }
+
+    /// Job folder name inside the ZIP (`<name>_scanforge`).
+    #[wasm_bindgen(getter)]
+    pub fn folder(&self) -> String {
+        self.folder.clone()
+    }
+
+    /// Destination name (`autocad`/`recap`/`3dsmax`), or empty for
+    /// an explicit format list.
+    #[wasm_bindgen(getter)]
+    pub fn destination(&self) -> String {
+        self.destination.clone()
+    }
+
+    /// Comma-separated canonical format names written (`dxf,e57`).
+    #[wasm_bindgen(getter)]
+    pub fn formats(&self) -> String {
+        self.formats.clone()
+    }
 }
 
-/// Convert PLY bytes to DXF bytes.
+/// Hub summary as JSON (see `ConvertResult::summary_json`).
+fn hub_summary_json(summary: &HubBytesSummary) -> String {
+    let counts = &summary.summary;
+    format!(
+        "{{\"folder\":{},\"report\":{},\"files\":{},\"destination\":{},\
+         \"destination_label\":{},\"formats\":{},\"format_labels\":{},\
+         \"metadata_description\":{},\"metadata\":{},\"vertices_in\":{},\
+         \"faces_in\":{},\"vertices_out\":{},\"points_out\":{},\
+         \"faces_out\":{},\"entities_out\":{},\"output_bytes\":{},\
+         \"converted\":{},\"not_convertible\":{},\"notes\":{}}}",
+        json_string(&summary.folder),
+        json_string(&summary.report),
+        json_string_array(&summary.files),
+        json_opt_string(summary.destination.map(|d| d.name())),
+        json_opt_string(summary.destination.map(|d| d.label())),
+        json_string_array(
+            &summary
+                .formats
+                .iter()
+                .map(|f| f.name().to_string())
+                .collect::<Vec<_>>()
+        ),
+        json_string_array(
+            &summary
+                .formats
+                .iter()
+                .map(|f| f.label().to_string())
+                .collect::<Vec<_>>()
+        ),
+        json_string(&summary.metadata.describe()),
+        metadata_json(&summary.metadata),
+        counts.vertices_in,
+        counts.faces_in,
+        counts.vertices_out,
+        counts.points_out,
+        counts.faces_out,
+        counts.entities_out,
+        counts.output_bytes,
+        json_string_array(&counts.converted),
+        json_string_array(&counts.not_convertible),
+        json_string_array(&counts.notes),
+    )
+}
+
+/// Human-readable hub summary (same wording as CLI/GUI).
+fn hub_summary_text(label: &str, options: &HubOptions, summary: &HubBytesSummary) -> String {
+    let counts = &summary.summary;
+    let package = match summary.destination {
+        Some(destination) => format!(
+            "{} package ({})",
+            destination.label(),
+            summary
+                .formats
+                .iter()
+                .map(|f| f.label())
+                .collect::<Vec<_>>()
+                .join(" + ")
+        ),
+        None => summary
+            .formats
+            .iter()
+            .map(|f| f.label())
+            .collect::<Vec<_>>()
+            .join(", "),
+    };
+    let mut text = format!(
+        "Converted {} -> {} ({}, {}): {} vertices in",
+        label,
+        summary.folder,
+        package,
+        options.convert.units.describe(),
+        scanforge_core::thousands(counts.vertices_in)
+    );
+    if summary.metadata.is_mesh {
+        text += &format!(
+            ", {} faces in, {} vertices out, {} faces out",
+            scanforge_core::thousands(counts.faces_in),
+            scanforge_core::thousands(counts.vertices_out),
+            scanforge_core::thousands(counts.faces_out)
+        );
+    } else {
+        text += &format!(
+            ", {} points out",
+            scanforge_core::thousands(counts.points_out)
+        );
+    }
+    if counts.entities_out > 0 {
+        text += &format!(
+            " in {} {}",
+            scanforge_core::thousands(counts.entities_out),
+            if counts.entities_out == 1 {
+                "DXF entity"
+            } else {
+                "DXF entities"
+            }
+        );
+    }
+    text += &format!(
+        ". Output {} bytes. Files: {}",
+        scanforge_core::thousands(counts.output_bytes),
+        summary.files.join(", ")
+    );
+    for note in &counts.notes {
+        text += &format!("\nNote: {note}");
+    }
+    for item in &counts.not_convertible {
+        text += &format!("\nNot convertible: {item}");
+    }
+    text
+}
+
+/// Convert any hub input (PLY/OBJ/E57/LAS/GLB) to a destination
+/// package or explicit format list, as a job-folder ZIP.
+///
+/// * `units_source` — `m`, `m:ft`, or `` (file-declared units).
+/// * `units_target` — ``/`same` (label only) or target unit.
+/// * `mode` — `auto`, `mesh`, or `point`.
+/// * `reduce_kind`/`reduce_value` — ``, `percent`+`25`, `count`+`500000`.
+/// * `destination` — ``, `autocad`, `recap`, or `3dsmax`.
+/// * `formats_csv` — `` or `dxf,obj,glb,e57,las` (subset).
+///   Destination + formats together error; neither = AutoCAD package.
+/// * `progress` — optional JS callback `(stage, done, total, bytes)`.
+///
+/// Throws the descriptive error message as a string on failure.
+#[wasm_bindgen]
+#[allow(clippy::too_many_arguments)]
+pub fn convert_hub(
+    bytes: &[u8],
+    label: &str,
+    units_source: &str,
+    units_target: &str,
+    mode: &str,
+    reduce_kind: &str,
+    reduce_value: &str,
+    destination: &str,
+    formats_csv: &str,
+    progress: Option<js_sys::Function>,
+) -> Result<ConvertResult, JsValue> {
+    let options = parse_hub_options(
+        bytes,
+        label,
+        units_source,
+        units_target,
+        mode,
+        reduce_kind,
+        reduce_value,
+        destination,
+        formats_csv,
+    )?;
+    let mut sink = JsSink { callback: progress };
+    let (zip, summary) = convert_hub_bytes(bytes, label, &options, &mut sink)
+        .map_err(|e| JsValue::from_str(&e.message))?;
+    Ok(ConvertResult {
+        zip,
+        summary: hub_summary_text(label, &options, &summary),
+        summary_json: hub_summary_json(&summary),
+        folder: summary.folder.clone(),
+        destination: summary
+            .destination
+            .map(|d| d.name().to_string())
+            .unwrap_or_default(),
+        formats: summary
+            .formats
+            .iter()
+            .map(|f| f.name())
+            .collect::<Vec<_>>()
+            .join(","),
+    })
+}
+
+/// Convert PLY bytes (legacy name/signature; delegates to
+/// [`convert_hub`] with the default AutoCAD package).
 ///
 /// * `units` — `m` (label only) or `m:ft` (scale), required.
 /// * `mode` — `auto`, `mesh`, or `point`.
@@ -129,45 +534,12 @@ pub fn convert_ply(
     reduce: &str,
     progress: Option<js_sys::Function>,
 ) -> Result<ConvertResult, JsValue> {
-    let options = parse_options(units, mode, reduce)?;
-    let mut sink = JsSink { callback: progress };
-    let (zip, summary) = convert_job_bytes(bytes, label, &options, &mut sink)
-        .map_err(|e| JsValue::from_str(&e.message))?;
-
-    let mut text = format!(
-        "Converted {} -> DXF ({}): {} vertices in",
-        label,
-        options.units.describe(),
-        scanforge_core::thousands(summary.vertices_in)
-    );
-    if summary.mode_used == Mode::Mesh {
-        text += &format!(
-            ", {} faces in, {} faces out in {} {}",
-            scanforge_core::thousands(summary.faces_in),
-            scanforge_core::thousands(summary.faces_out),
-            scanforge_core::thousands(summary.entities_out),
-            if summary.entities_out == 1 {
-                "DXF entity"
-            } else {
-                "DXF entities"
-            }
-        );
-    } else {
-        text += &format!(
-            ", {} points out",
-            scanforge_core::thousands(summary.points_out)
-        );
+    if units.trim().is_empty() {
+        return Err(JsValue::from_str(
+            &scanforge_core::units::missing_units_error().message,
+        ));
     }
-    text += &format!(
-        ". Output {} bytes in {:.2}s.",
-        scanforge_core::thousands(summary.output_bytes),
-        summary.elapsed_secs
-    );
-    for note in &summary.notes {
-        text += &format!("\nNote: {note}");
-    }
-
-    Ok(ConvertResult { zip, summary: text })
+    convert_hub(bytes, label, units, "", mode, "", reduce, "", "", progress)
 }
 
 /// The shared help topics as JSON — the one help content source
@@ -333,4 +705,79 @@ pub fn views_ply(
         preview_names,
         previews: summary.previews.into_iter().map(|(_, png)| png).collect(),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use scanforge_core::HubCounts;
+
+    #[test]
+    fn json_escaping_is_proper() {
+        assert_eq!(
+            json_escape("a\"b\\c\nd\te\u{1}"),
+            "a\\\"b\\\\c\\nd\\te\\u0001"
+        );
+        assert_eq!(json_string("x"), "\"x\"");
+        assert_eq!(json_opt_string(None), "null");
+        assert_eq!(
+            json_string_array(&["a\"b".to_string(), "c".to_string()]),
+            "[\"a\\\"b\",\"c\"]"
+        );
+    }
+
+    #[test]
+    fn metadata_and_summary_json_carry_hub_fields() {
+        let info = Metadata {
+            format: "OBJ".to_string(),
+            is_mesh: true,
+            vertex_count: 4,
+            face_count: 4,
+            declared_units: Some(Unit::Meter),
+            texture_files: vec!["wall \"a\".png".to_string()],
+            ..Metadata::default()
+        };
+        let json = metadata_json(&info);
+        assert!(json.contains("\"format\":\"OBJ\""), "{json}");
+        assert!(json.contains("\"declared_units\":\"m\""), "{json}");
+        assert!(
+            json.contains("\"declared_units_name\":\"meters\""),
+            "{json}"
+        );
+        assert!(json.contains("\"is_mesh\":true"), "{json}");
+        assert!(json.contains("wall \\\"a\\\".png"), "{json}");
+        assert!(json.contains("\"description\":\"mesh"), "{json}");
+
+        let summary = HubBytesSummary {
+            folder: "house_scanforge".to_string(),
+            report: "scanforge-report.txt".to_string(),
+            files: vec!["house.dxf".to_string(), "house.e57".to_string()],
+            summary: HubCounts {
+                vertices_in: 4,
+                notes: vec!["a note".to_string()],
+                not_convertible: vec!["DXF: normals".to_string()],
+                ..HubCounts::default()
+            },
+            metadata: info,
+            destination: Some(Destination::AutoCad),
+            formats: vec![
+                scanforge_core::OutFormat::Dxf,
+                scanforge_core::OutFormat::E57,
+            ],
+            dxf_summary: None,
+        };
+        let json = hub_summary_json(&summary);
+        assert!(json.contains("\"destination\":\"autocad\""), "{json}");
+        assert!(json.contains("\"formats\":[\"dxf\",\"e57\"]"), "{json}");
+        assert!(
+            json.contains("\"files\":[\"house.dxf\",\"house.e57\"]"),
+            "{json}"
+        );
+        assert!(json.contains("\"metadata_description\":\"mesh"), "{json}");
+        assert!(
+            json.contains("\"not_convertible\":[\"DXF: normals\"]"),
+            "{json}"
+        );
+        assert!(json.contains("\"notes\":[\"a note\"]"), "{json}");
+    }
 }

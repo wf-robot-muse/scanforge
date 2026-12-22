@@ -21,12 +21,17 @@
 // Engine loaded dynamically: if the WASM module fails to load, the UI
 // (including every help button) must still work — a static import
 // failure would kill the whole script before any handler registers.
-let init, convert_ply, inspect_ply, views_ply, help_topics, version;
+let init, convert_hub, inspect_any, views_ply, help_topics, version;
 
 const els = {
   dropzone: document.getElementById("dropzone"),
   fileInput: document.getElementById("file-input"),
   files: document.getElementById("files"),
+  destinationCard: document.getElementById("destination-card"),
+  destination: document.getElementById("destination"),
+  customFormats: document.getElementById("custom-formats"),
+  customFormatsHint: document.getElementById("custom-formats-hint"),
+  packagePreview: document.getElementById("package-preview"),
   unitsSource: document.getElementById("units-source"),
   unitsTarget: document.getElementById("units-target"),
   moreOptions: document.getElementById("more-options"),
@@ -101,6 +106,60 @@ function selectedViews() {
   );
 }
 
+// --- Destination package (Stage B) ---------------------------------------
+// AutoCAD (DXF + E57 + texture), ReCap (E57 + LAS), 3ds Max (GLB +
+// OBJ/MTL/textures), or a custom format matrix. The preview names the
+// job-folder contents for the first loaded file ("name" placeholder
+// before any file loads) and updates on destination/format/file
+// changes. Destination + formats are mutually exclusive in the core:
+// a package sends destination with formats null/empty, Custom sends
+// the checked formats with destination null/empty.
+function selectedCustomFormats() {
+  return [...els.customFormats.querySelectorAll(".custom-format:checked")].map(
+    (box) => box.value
+  );
+}
+
+function destinationReady() {
+  return (
+    appMode === "views" ||
+    els.destination.value !== "custom" ||
+    selectedCustomFormats().length > 0
+  );
+}
+
+function packagePreviewText() {
+  const first = files.find((f) => f.ok) || files[0];
+  const base =
+    (first ? first.name.replace(/\.[^.]+$/, "") : "") || "name";
+  const formatFiles = {
+    dxf: [`${base}.dxf`],
+    obj: [`${base}.obj`, `${base}.mtl`, "textures"],
+    glb: [`${base}.glb`],
+    e57: [`${base}.e57`],
+    las: [`${base}.las`],
+  };
+  let parts;
+  if (els.destination.value === "recap") {
+    parts = [...formatFiles.e57, ...formatFiles.las];
+  } else if (els.destination.value === "3dsmax") {
+    parts = [...formatFiles.glb, ...formatFiles.obj];
+  } else if (els.destination.value === "custom") {
+    parts = selectedCustomFormats().flatMap((f) => formatFiles[f] || []);
+  } else {
+    parts = [...formatFiles.dxf, ...formatFiles.e57, "texture"];
+  }
+  parts.push("scanforge-report.txt");
+  return `${parts.join(" · ")} → ${base}_scanforge/`;
+}
+
+function updatePackagePreview() {
+  const custom = els.destination.value === "custom";
+  els.customFormats.hidden = !custom;
+  els.customFormatsHint.hidden = !(custom && selectedCustomFormats().length === 0);
+  els.packagePreview.textContent = packagePreviewText();
+}
+
 function refreshConvertEnabled() {
   const viewsReady =
     appMode !== "views" ||
@@ -111,6 +170,7 @@ function refreshConvertEnabled() {
     !converting &&
     files.some((f) => f.ok) &&
     els.unitsSource.value !== "" &&
+    destinationReady() &&
     viewsReady;
   els.convert.disabled = !ready;
   const verb = appMode === "views" ? "generate views" : "convert";
@@ -125,12 +185,14 @@ function refreshConvertEnabled() {
       : els.unitsSource.value === ""
         ? `Select units to ${verb}`
         : files.length === 0
-          ? `Add PLY files to ${verb}`
-          : !viewsReady
-            ? "Select at least one view and format"
-            : appMode === "views"
-              ? "Generate Views"
-              : "Convert to DXF";
+          ? `Add files to ${verb}`
+          : !destinationReady()
+            ? "Select at least one format"
+            : !viewsReady
+              ? "Select at least one view and format"
+              : appMode === "views"
+                ? "Generate Views"
+                : "Convert";
 }
 
 
@@ -466,6 +528,7 @@ function setAppMode(mode) {
     btn.setAttribute("aria-pressed", String(on));
   }
   els.viewsOptions.hidden = mode !== "views";
+  els.destinationCard.hidden = mode === "views";
   els.modeField.hidden = mode === "views";
   refreshConvertEnabled();
 }
@@ -495,6 +558,7 @@ els.moreToggle.addEventListener("click", () => {
 
 // --- File list -------------------------------------------------------------
 function renderFiles() {
+  updatePackagePreview();
   els.files.replaceChildren();
   files.forEach((entry, index) => {
     const li = document.createElement("li");
@@ -531,7 +595,7 @@ async function addFiles(fileList) {
     }
     try {
       const bytes = new Uint8Array(await file.arrayBuffer());
-      const info = JSON.parse(inspect_ply(bytes, file.name));
+      const info = JSON.parse(inspect_any(bytes, file.name));
       const declared = applyDeclaredUnits(info);
       files.push({
         file,
@@ -585,6 +649,15 @@ els.unitsSource.addEventListener("change", () => {
   declaredUnitsApplied = false;
   refreshConvertEnabled();
 });
+els.destination.addEventListener("change", () => {
+  updatePackagePreview();
+  refreshConvertEnabled();
+});
+els.customFormats.addEventListener("change", () => {
+  updatePackagePreview();
+  refreshConvertEnabled();
+});
+updatePackagePreview();
 els.reduceKind.addEventListener("change", () => {
   els.reduceValue.disabled = els.reduceKind.value === "";
   els.reduceValue.placeholder =
@@ -635,7 +708,10 @@ function renderResults(results) {
   for (const result of results) {
     appendOutputLog(
       result.ok
-        ? `${appMode === "views" ? "Views" : "Converted"}: ${result.name} — ${result.message}`
+        ? `${appMode === "views" ? "Views" : "Converted"}: ${result.name} — ${result.message}` +
+          (result.files && result.files.length > 0
+            ? ` Files: ${result.files.join(" · ")}`
+            : "")
         : `Failed: ${result.name} — ${result.message}`,
       result.ok ? "ok" : "fail"
     );
@@ -654,6 +730,14 @@ function renderResults(results) {
     msg.className = "msg";
     msg.textContent = result.message;
     div.append(status, name, msg);
+    if (result.ok && result.files && result.files.length > 0) {
+      const list = document.createElement("div");
+      list.className = "files";
+      list.textContent =
+        (result.destinationLabel ? `${result.destinationLabel}: ` : "") +
+        result.files.join("  ·  ");
+      div.appendChild(list);
+    }
     if (result.ok && result.previews && result.previews.length > 0) {
       const grid = document.createElement("div");
       grid.className = "thumbs";
@@ -708,7 +792,7 @@ els.convert.addEventListener("click", async () => {
           `${eta} · output ${humanBytes(outputBytes)}`;
       };
       if (appMode === "views") {
-        const base = entry.name.replace(/\.ply$/i, "");
+        const base = entry.name.replace(/\.[^.]+$/, "");
         const result = views_ply(
           bytes,
           entry.name,
@@ -738,16 +822,38 @@ els.convert.addEventListener("click", async () => {
         await new Promise((resolve) => setTimeout(resolve, 0));
         continue;
       }
-      const result = convert_ply(
+      const result = convert_hub(
         bytes,
         entry.name,
-        unitsString(),
+        els.unitsSource.value,
+        els.unitsTarget.value,
         els.mode.value,
-        reduceString(),
+        els.reduceKind.value,
+        els.reduceKind.value ? els.reduceValue.value.trim() : "",
+        // Destination package XOR custom formats (core rejects both).
+        els.destination.value === "custom" ? "" : els.destination.value,
+        els.destination.value === "custom"
+          ? selectedCustomFormats().join(",")
+          : "",
         onProgress,
       );
-      download(entry.name.replace(/\.ply$/i, "") + "_scanforge.zip", result.zip, "application/zip");
-      results.push({ name: entry.name, ok: true, message: result.summary });
+      const base = entry.name.replace(/\.[^.]+$/, "");
+      download(
+        `${result.folder || `${base}_scanforge`}.zip`,
+        result.zip,
+        "application/zip"
+      );
+      let summary = {};
+      try { summary = JSON.parse(result.summary_json); } catch { summary = {}; }
+      results.push({
+        name: entry.name,
+        ok: true,
+        message: result.summary,
+        files: summary.files || [],
+        destinationLabel:
+          summary.destination_label ||
+          (summary.format_labels || []).join(", "),
+      });
       if (result.free) result.free(); // release WASM allocations
     } catch (error) {
       // One bad file does not stop the batch.
@@ -932,7 +1038,7 @@ initPromise = (async () => {
   try {
     const wasm = await import("./pkg/scanforge_wasm.js");
     init = wasm.default;
-    ({ convert_ply, inspect_ply, views_ply, help_topics, version } = wasm);
+    ({ convert_hub, inspect_any, views_ply, help_topics, version } = wasm);
     await init();
     wasmReady = true;
     els.about.textContent =

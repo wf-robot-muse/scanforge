@@ -1,6 +1,6 @@
 [package]
 name = "scanforge-gui"
-version = "1.0.2"
+version = "1.1.0"
 description = "ScanForge dual-mode app: GUI with no arguments, CLI with arguments. Convert PLY (mesh and point cloud) to AutoCAD DXF and generate six orthogonal views."
 authors = ["Wade Feltman"]
 edition = "2021"

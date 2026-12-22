@@ -1,13 +1,13 @@
 <!DOCTYPE html>
-<!-- ScanForge 1.0.2 adaptive UI -->
+<!-- ScanForge 1.1.0 adaptive UI -->
 <html lang="en">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>ScanForge</title>
-<link rel="stylesheet" href="style.css?v=1.0.2">
+<link rel="stylesheet" href="style.css?v=1.1.0">
 </head>
-<body data-version="1.0.2">
+<body data-version="1.1.0">
 <div class="app">
   <nav class="side-rail" aria-label="Primary">
     <img class="rail-logo" src="logo.png" alt="ScanForge logo">
@@ -46,11 +46,36 @@
                   aria-label="About: File">ⓘ</button>
         </div>
         <div id="dropzone" role="button" tabindex="0"
-             aria-label="Choose PLY files, or drop them here">
-          <strong>Drop .ply files here</strong><br>
+             aria-label="Choose scan files, or drop them here">
+          <strong>Drop .ply, .obj, .e57, .las, .laz, or .glb files here</strong><br>
           or click to choose files
         </div>
         <ul id="files"></ul>
+      </section>
+
+      <section class="card" id="destination-card" aria-labelledby="destination-label">
+        <div class="label-row">
+          <label class="section-label" id="destination-label" for="destination">Destination</label>
+          <button type="button" class="info-btn" data-help="destination"
+                  aria-label="About: Destination">ⓘ</button>
+        </div>
+        <select id="destination">
+          <option value="autocad" selected>AutoCAD</option>
+          <option value="recap">ReCap</option>
+          <option value="3dsmax">3ds Max</option>
+          <option value="custom">Custom formats…</option>
+        </select>
+        <div id="custom-formats" hidden>
+          <div class="custom-format-matrix" role="group" aria-label="Custom formats">
+            <label><input type="checkbox" class="custom-format" value="dxf" checked> DXF</label>
+            <label><input type="checkbox" class="custom-format" value="obj"> OBJ (+MTL)</label>
+            <label><input type="checkbox" class="custom-format" value="glb"> GLB</label>
+            <label><input type="checkbox" class="custom-format" value="e57"> E57</label>
+            <label><input type="checkbox" class="custom-format" value="las"> LAS</label>
+          </div>
+          <p class="package-hint" id="custom-formats-hint" hidden>Select at least one format to convert.</p>
+        </div>
+        <p class="package-preview" id="package-preview" aria-live="polite"></p>
       </section>
 
       <section class="card" aria-labelledby="units-label">
@@ -217,12 +242,12 @@
         </div>
       </section>
 
-      <button id="convert" type="button" disabled>Convert to DXF</button>
+      <button id="convert" type="button" disabled>Convert</button>
       <button id="cancel" type="button" hidden>Cancel</button>
       <button id="output-button" class="output-open-btn" type="button"
               aria-haspopup="dialog" aria-controls="output-overlay">Output <span class="output-indicator" aria-hidden="true"></span><span class="output-state-text"></span></button>
 
-      <footer id="about">ScanForge 1.0.2 · Convert scan data — mesh &amp; point cloud · © Wade Feltman · Apache 2.0</footer>
+      <footer id="about">ScanForge 1.1.0 · Convert scan data — mesh &amp; point cloud · © Wade Feltman · Apache 2.0</footer>
     </main>
   </div>
 </div>
@@ -283,7 +308,7 @@
   </div>
 </div>
 
-<script src="history.js?v=1.0.2"></script>
-<script src="app.js?v=1.0.2"></script>
+<script src="history.js?v=1.1.0"></script>
+<script src="app.js?v=1.1.0"></script>
 </body>
 </html>

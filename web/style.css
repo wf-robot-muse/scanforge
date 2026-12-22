@@ -262,6 +262,34 @@ ul#files button.remove:hover { color: var(--err); }
   }
 }
 
+/* --- Destination package ----------------------------------------------- */
+.package-preview {
+  color: var(--muted);
+  font-size: 0.9rem;
+  margin: 0.55rem 0 0;
+  overflow-wrap: anywhere;
+}
+#custom-formats { margin-top: 0.7rem; }
+.custom-format-matrix {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.45rem 1.1rem;
+}
+.custom-format-matrix label {
+  color: var(--text);
+  font-weight: 500;
+  font-size: 0.95rem;
+  cursor: pointer;
+  display: flex;
+  align-items: center;
+  gap: 0.45rem;
+}
+.package-hint {
+  color: var(--err);
+  font-size: 0.9rem;
+  margin: 0.55rem 0 0;
+}
+
 /* --- More options ------------------------------------------------------ */
 .more-options { padding: 0; }
 #more-toggle {

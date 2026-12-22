@@ -253,6 +253,33 @@ impl Header {
             .unwrap_or(false)
     }
 
+    /// True when vertices carry `nx`/`ny`/`nz` normals.
+    pub fn has_normals(&self) -> bool {
+        let v = &self.elements[self.vertex_element];
+        ["nx", "ny", "nz"]
+            .iter()
+            .all(|n| v.scalar_index(n).is_some())
+    }
+
+    /// True when vertices carry texture coordinates.
+    pub fn has_uv(&self) -> bool {
+        let v = &self.elements[self.vertex_element];
+        let has = |names: &[&str]| names.iter().any(|n| v.scalar_index(n).is_some());
+        has(&["u", "s", "texture_u"]) && has(&["v", "t", "texture_v"])
+    }
+
+    /// True when vertices or faces carry an alpha property.
+    pub fn has_alpha(&self) -> bool {
+        let has = |el: &Element| {
+            el.scalar_index("alpha").is_some() || el.scalar_index("diffuse_alpha").is_some()
+        };
+        has(&self.elements[self.vertex_element])
+            || self
+                .face_element
+                .map(|i| has(&self.elements[i]))
+                .unwrap_or(false)
+    }
+
     /// Index of the `edge` element, if present (vertex1/vertex2 pairs).
     pub fn edge_element(&self) -> Option<usize> {
         self.elements.iter().position(|e| e.name == "edge")
@@ -392,6 +419,10 @@ pub struct Vertex {
     pub alpha: Option<u8>,
     /// Texture coordinates if the PLY carries UVs.
     pub uv: Option<[f64; 2]>,
+    /// Vertex normal (`nx`/`ny`/`nz`) if the PLY carries normals.
+    /// DXF output cannot store these (report-only there), but the
+    /// Stage B hub formats (OBJ/GLB/E57) carry them.
+    pub normal: Option<[f64; 3]>,
     /// All other scalar properties, in header order.
     pub extras: Vec<(String, ScalarValue)>,
 }
@@ -636,17 +667,23 @@ impl ScalarValue {
     }
 }
 
-/// Build the extras/alpha/UV triple from a record's scalar values.
+/// Build the extras/alpha/UV/normal set from a record's scalar values.
 /// `values[i]` corresponds to `element.properties[i]`; list properties
 /// carry a placeholder and are skipped.
 #[allow(clippy::type_complexity)]
 fn record_extras(
     element: &Element,
     values: &[Option<ScalarValue>],
-) -> (Option<u8>, Option<[f64; 2]>, Vec<(String, ScalarValue)>) {
+) -> (
+    Option<u8>,
+    Option<[f64; 2]>,
+    Option<[f64; 3]>,
+    Vec<(String, ScalarValue)>,
+) {
     let mut alpha = None;
     let mut uv_u = None;
     let mut uv_v = None;
+    let mut normal = [None, None, None];
     let mut extras = Vec::new();
     for (i, prop) in element.properties.iter().enumerate() {
         let Property::Scalar { ty, name } = prop else {
@@ -661,6 +698,9 @@ fn record_extras(
             }
             "u" | "s" | "texture_u" => uv_u = Some(value.as_f64()),
             "v" | "t" | "texture_v" => uv_v = Some(value.as_f64()),
+            "nx" => normal[0] = Some(value.as_f64()),
+            "ny" => normal[1] = Some(value.as_f64()),
+            "nz" => normal[2] = Some(value.as_f64()),
             _ if is_reserved_property(name) => {}
             _ => extras.push((name.clone(), value)),
         }
@@ -669,7 +709,11 @@ fn record_extras(
         (Some(u), Some(v)) => Some([u, v]),
         _ => None,
     };
-    (alpha, uv, extras)
+    let normal = match normal {
+        [Some(x), Some(y), Some(z)] => Some([x, y, z]),
+        _ => None,
+    };
+    (alpha, uv, normal, extras)
 }
 
 /// Streaming PLY reader. After [`PlyReader::open`], call
@@ -1322,7 +1366,7 @@ impl<R: Read + Seek> PlyReader<R> {
             let values: Vec<Option<ScalarValue>> = (0..element.properties.len())
                 .map(|pi| Some(get(self, record, pi)))
                 .collect();
-            let (alpha, uv, extras) = record_extras(&element, &values);
+            let (alpha, uv, normal, extras) = record_extras(&element, &values);
             out.push(Vertex {
                 x: get(self, record, self.v_x).as_f64(),
                 y: get(self, record, self.v_y).as_f64(),
@@ -1330,6 +1374,7 @@ impl<R: Read + Seek> PlyReader<R> {
                 color,
                 alpha,
                 uv,
+                normal,
                 extras,
             });
         }
@@ -1445,7 +1490,7 @@ impl<R: Read + Seek> PlyReader<R> {
             ]
         });
         let opt_values: Vec<Option<ScalarValue>> = values.iter().map(|v| Some(*v)).collect();
-        let (alpha, uv, extras) = record_extras(&element, &opt_values);
+        let (alpha, uv, normal, extras) = record_extras(&element, &opt_values);
         Ok(Vertex {
             x: values[self.v_x].as_f64(),
             y: values[self.v_y].as_f64(),
@@ -1453,6 +1498,7 @@ impl<R: Read + Seek> PlyReader<R> {
             color,
             alpha,
             uv,
+            normal,
             extras,
         })
     }
@@ -1632,7 +1678,7 @@ impl<R: Read + Seek> PlyReader<R> {
                 color_values[b]?.as_color_channel(element.scalar_type(b)),
             ])
         });
-        let (alpha, _uv, extras) = record_extras(&element, &color_values);
+        let (alpha, _uv, _normal, extras) = record_extras(&element, &color_values);
         Ok(Face {
             indices,
             color,
@@ -1794,7 +1840,7 @@ impl<R: Read + Seek> PlyReader<R> {
                 values[bl]?.as_color_channel(element.scalar_type(bl)),
             ])
         });
-        let (alpha, _uv, extras) = record_extras(&element, &values);
+        let (alpha, _uv, _normal, extras) = record_extras(&element, &values);
         Ok(Edge {
             a,
             b,

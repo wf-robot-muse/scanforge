@@ -21,6 +21,11 @@ const { listen } = window.__TAURI__.event;
 const els = {
   dropzone: document.getElementById("dropzone"),
   files: document.getElementById("files"),
+  destinationCard: document.getElementById("destination-card"),
+  destination: document.getElementById("destination"),
+  customFormats: document.getElementById("custom-formats"),
+  customFormatsHint: document.getElementById("custom-formats-hint"),
+  packagePreview: document.getElementById("package-preview"),
   unitsSource: document.getElementById("units-source"),
   unitsTarget: document.getElementById("units-target"),
   moreOptions: document.getElementById("more-options"),
@@ -99,6 +104,60 @@ function selectedViews() {
   );
 }
 
+// --- Destination package (Stage B) ---------------------------------------
+// AutoCAD (DXF + E57 + texture), ReCap (E57 + LAS), 3ds Max (GLB +
+// OBJ/MTL/textures), or a custom format matrix. The preview names the
+// job-folder contents for the first loaded file ("name" placeholder
+// before any file loads) and updates on destination/format/file
+// changes. Destination + formats are mutually exclusive in the core:
+// a package sends destination with formats null/empty, Custom sends
+// the checked formats with destination null/empty.
+function selectedCustomFormats() {
+  return [...els.customFormats.querySelectorAll(".custom-format:checked")].map(
+    (box) => box.value
+  );
+}
+
+function destinationReady() {
+  return (
+    appMode === "views" ||
+    els.destination.value !== "custom" ||
+    selectedCustomFormats().length > 0
+  );
+}
+
+function packagePreviewText() {
+  const first = files.find((f) => f.ok) || files[0];
+  const base =
+    (first ? first.name.replace(/\.[^.]+$/, "") : "") || "name";
+  const formatFiles = {
+    dxf: [`${base}.dxf`],
+    obj: [`${base}.obj`, `${base}.mtl`, "textures"],
+    glb: [`${base}.glb`],
+    e57: [`${base}.e57`],
+    las: [`${base}.las`],
+  };
+  let parts;
+  if (els.destination.value === "recap") {
+    parts = [...formatFiles.e57, ...formatFiles.las];
+  } else if (els.destination.value === "3dsmax") {
+    parts = [...formatFiles.glb, ...formatFiles.obj];
+  } else if (els.destination.value === "custom") {
+    parts = selectedCustomFormats().flatMap((f) => formatFiles[f] || []);
+  } else {
+    parts = [...formatFiles.dxf, ...formatFiles.e57, "texture"];
+  }
+  parts.push("scanforge-report.txt");
+  return `${parts.join(" · ")} → ${base}_scanforge/`;
+}
+
+function updatePackagePreview() {
+  const custom = els.destination.value === "custom";
+  els.customFormats.hidden = !custom;
+  els.customFormatsHint.hidden = !(custom && selectedCustomFormats().length === 0);
+  els.packagePreview.textContent = packagePreviewText();
+}
+
 function refreshConvertEnabled() {
   const viewsReady =
     appMode !== "views" ||
@@ -108,6 +167,7 @@ function refreshConvertEnabled() {
     !converting &&
     files.some((f) => f.ok) &&
     els.unitsSource.value !== "" &&
+    destinationReady() &&
     viewsReady;
   els.convert.disabled = !ready;
   const verb = appMode === "views" ? "generate views" : "convert";
@@ -118,12 +178,14 @@ function refreshConvertEnabled() {
     : els.unitsSource.value === ""
       ? `Select units to ${verb}`
       : files.length === 0
-        ? `Add PLY files to ${verb}`
-        : !viewsReady
-          ? "Select at least one view and format"
-          : appMode === "views"
-            ? "Generate Views"
-            : "Convert to DXF";
+        ? `Add files to ${verb}`
+        : !destinationReady()
+          ? "Select at least one format"
+          : !viewsReady
+            ? "Select at least one view and format"
+            : appMode === "views"
+              ? "Generate Views"
+              : "Convert";
 }
 
 
@@ -457,6 +519,7 @@ function setAppMode(mode) {
     btn.setAttribute("aria-pressed", String(on));
   }
   els.viewsOptions.hidden = mode !== "views";
+  els.destinationCard.hidden = mode === "views";
   els.modeField.hidden = mode === "views";
   els.restartRow.hidden = mode === "views";
   els.cancel.textContent =
@@ -491,6 +554,7 @@ els.moreToggle.addEventListener("click", () => {
 
 // --- File list -------------------------------------------------------------
 function renderFiles() {
+  updatePackagePreview();
   els.files.replaceChildren();
   files.forEach((file, index) => {
     const li = document.createElement("li");
@@ -546,7 +610,10 @@ async function pickFiles() {
     options: {
       multiple: true,
       directory: false,
-      filters: [{ name: "PLY files", extensions: ["ply"] }],
+      filters: [{
+        name: "Scan files",
+        extensions: ["ply", "obj", "e57", "las", "laz", "glb"],
+      }],
     },
   });
   if (Array.isArray(selected)) await addPaths(selected);
@@ -581,6 +648,15 @@ els.unitsSource.addEventListener("change", () => {
   declaredUnitsApplied = false;
   refreshConvertEnabled();
 });
+els.destination.addEventListener("change", () => {
+  updatePackagePreview();
+  refreshConvertEnabled();
+});
+els.customFormats.addEventListener("change", () => {
+  updatePackagePreview();
+  refreshConvertEnabled();
+});
+updatePackagePreview();
 els.reduceKind.addEventListener("change", () => {
   els.reduceValue.disabled = els.reduceKind.value === "";
   els.reduceValue.placeholder =
@@ -643,7 +719,10 @@ function renderResults(batch) {
   for (const result of batch.results) {
     appendOutputLog(
       result.ok
-        ? `Converted: ${result.output} — ${result.message}`
+        ? `Converted: ${result.output} — ${result.message}` +
+          (result.files && result.files.length > 0
+            ? ` Files: ${result.files.join(" · ")}`
+            : "")
         : `Failed: ${result.input} — ${result.message}`,
       result.ok ? "ok" : "fail"
     );
@@ -658,6 +737,17 @@ function renderResults(batch) {
     msg.className = "msg";
     msg.textContent = result.message;
     div.append(status, name, msg);
+    if (result.ok && result.files && result.files.length > 0) {
+      const list = document.createElement("div");
+      list.className = "files";
+      const packageLabel =
+        result.destination_label ||
+        (result.format_labels || []).join(", ");
+      list.textContent =
+        (packageLabel ? `${packageLabel}: ` : "") +
+        result.files.join("  ·  ");
+      div.appendChild(list);
+    }
     if (result.notes && result.notes.length > 0) {
       const details = document.createElement("details");
       const summary = document.createElement("summary");
@@ -720,6 +810,13 @@ els.convert.addEventListener("click", async () => {
         mode: els.mode.value,
         reduce: reduceString(),
         restart: els.restart.checked,
+        // Destination package XOR custom formats (core rejects both).
+        destination:
+          els.destination.value === "custom" ? null : els.destination.value,
+        formats:
+          els.destination.value === "custom"
+            ? selectedCustomFormats().join(",")
+            : null,
       },
     });
     renderResults(batch);

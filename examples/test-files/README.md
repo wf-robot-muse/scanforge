@@ -12,11 +12,15 @@ dimension labels ScanForge draws.
 | `test-house-points-meters.ply` | Point cloud (200,533 points, binary), colored | meters | 12.0 × 8.0 × 5.8 |
 | `test-rotated-box-meters.ply` | Mesh, one color per face, rotated 30° about Z | meters | 10.0 × 6.0 × 4.0 |
 | `test-cube-10ft.ply` | Mesh cube | feet | 10 × 10 × 10 ft |
+| `test-house-mesh-meters.obj` | Mesh, vertex colors (OBJ) | meters | 12.0 × 8.0 × 5.8 |
+| `test-house-points-meters.e57` | Point cloud, 2,005 points, colored (E57) | meters | 12.0 × 8.0 × 5.8 |
+| `test-house-points-meters.las` | Point cloud, 2,005 points, colored (LAS 1.4) | meters (not declared in file) | 12.0 × 8.0 × 5.8 |
 
 ## Conversion tests
 
 Every conversion creates a job folder beside the input —
-`<name>_scanforge/` containing the DXF and `scanforge-report.txt`;
+`<name>_scanforge/` containing the destination package files and
+`scanforge-report.txt` (default: AutoCAD package = DXF + E57 + report);
 views create `<name>_views/` with the view files and report.
 
 Keep scale (label only) — DXF measures 12 × 8 × 5.8, units = meters:
@@ -101,3 +105,15 @@ Note: ScanForge auto-aligns and cannot know which facade you call
 table, the markers make that immediately visible; that is the known
 PCA ambiguity, not a rendering error. The rotated box is color-coded
 per face for the same check.
+
+## Hub / destination tests (Stage B)
+
+    scanforge inspect test-house-mesh-meters.obj
+    scanforge convert test-house-mesh-meters.obj --to 3dsmax -u m
+    scanforge convert test-house-points-meters.e57 --to recap
+    scanforge convert test-house-points-meters.las --to autocad -u m
+    scanforge convert test-house-mesh-meters.ply -f dxf,obj,glb,e57,las
+
+Expect each job folder to contain the package files plus
+`scanforge-report.txt` naming anything not convertible. LAZ input is
+refused with an explanation (export uncompressed `.las` instead).
