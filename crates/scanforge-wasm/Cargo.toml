@@ -1,17 +1,17 @@
 [package]
-name = "plyforge-wasm"
+name = "scanforge-wasm"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 authors.workspace = true
-description = "WebAssembly bindings for the PlyForge converter engine (web version)."
+description = "WebAssembly bindings for the ScanForge converter engine (web version)."
 repository.workspace = true
 
 [lib]
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
-plyforge-core = { path = "../plyforge-core" }
+scanforge-core = { path = "../scanforge-core" }
 # Pinned exactly: CI downloads the matching prebuilt wasm-bindgen CLI
 # (pages.yml) instead of compiling it with cargo install.
 wasm-bindgen = "=0.2.130"

@@ -1,4 +1,4 @@
-//! The one help content source shared by every PlyForge front-end.
+//! The one help content source shared by every ScanForge front-end.
 //!
 //! Wade's rule (2026-12-21): the CLI `-?`/`-h`/`--help` output, the
 //! desktop GUI's primary help modal and per-section ⓘ modals, and the
@@ -42,18 +42,21 @@ pub const HELP_TOPICS: &[HelpTopic] = &[
         group: "Tasks",
         title: "Convert",
         body: "Convert a PLY file (mesh or point cloud, detected automatically) \
-               to an AutoCAD-compatible DXF. Meshes become DXF polyface meshes; \
-               point clouds become DXF POINT entities. Geometry and true color \
-               (vertex colors, and face colors when the PLY has them) are \
-               preserved exactly. DXF mesh/point entities cannot store vertex \
-               normals, UV texture coordinates, or transparency, so those are \
-               reported in the summary and dropped.\n\n\
-               Large files stream with bounded memory, and interrupted \
-               conversions resume automatically (see Resume / restart). \
-               The finished .dxf only appears when conversion completes, so a \
-               partial file is never mistaken for a finished drawing.\n\n\
-                   PlyForge scan.ply -u m\n\
-                   PlyForge scan.ply -u m:ft -o site.dxf",
+               to an AutoCAD-compatible DXF, converting everything DXF can \
+               carry: geometry, vertex and face true color, alpha/\
+               transparency, classification/material layers, scalar fields \
+               and IDs as XDATA, UVs, the edge element as LINEs, texture \
+               via a MATERIAL object with the image copied alongside, and \
+               header metadata in the report. Vertex normals are the main \
+               exception (DXF derives shading normals); anything not \
+               convertible is named in the report with the reason.\n\n\
+               Every conversion creates a job folder — <name>_scanforge/ \
+               containing the DXF, any texture image, and \
+               scanforge-report.txt — even for a single file. Large files \
+               stream with bounded memory, and interrupted conversions \
+               resume automatically (see Resume / restart).\n\n\
+                   scanforge scan.ply -u m\n\
+                   scanforge scan.ply -u m:ft -o converted/",
     },
     HelpTopic {
         id: "views",
@@ -73,8 +76,8 @@ pub const HELP_TOPICS: &[HelpTopic] = &[
                view is a roof plan; use the section cut for a floor plan. Mesh \
                DXF linework is a visible-edge approximation, not full \
                hidden-line removal; the PNG is the exact-visibility reference.\n\n\
-                   PlyForge views house.ply -u m\n\
-                   PlyForge views house.ply -u m:ft --section 4 -o views/",
+                   scanforge views house.ply -u m\n\
+                   scanforge views house.ply -u m:ft --section 4 -o views/",
     },
     HelpTopic {
         id: "file",
@@ -86,7 +89,7 @@ pub const HELP_TOPICS: &[HelpTopic] = &[
                Forcing the wrong mode is an error, never a silent conversion — \
                a mesh converted as points would lose all its faces.\n\n\
                Input PLY may be ASCII or binary (little- or big-endian). \
-               Wildcards (*, ?) are expanded by PlyForge itself, so they work \
+               Wildcards (*, ?) are expanded by ScanForge itself, so they work \
                the same on Windows, macOS, and Linux. In a batch, one bad file \
                does not stop the rest; the summary lists failures with reasons.\n\n\
                    -m, --mode <auto|mesh|point>    (default: auto)",
@@ -95,19 +98,19 @@ pub const HELP_TOPICS: &[HelpTopic] = &[
         id: "units",
         group: "Options",
         title: "Units in file / output units",
-        body: "Required — PlyForge never guesses. The PLY format carries no \
+        body: "Required — ScanForge never guesses. The PLY format carries no \
                unit information, so a coordinate of 1.0 could be a meter, a \
                foot, or a millimeter, and guessing wrong would silently \
                produce a drawing at the wrong size. Conversion refuses to run \
                until the units are declared.\n\n\
                Declared in the file: some PLY files declare their units in a \
                header comment (for example \"units: meters\"). When a file \
-               does, PlyForge uses that unit as-is — output unchanged — and \
+               does, ScanForge uses that unit as-is — output unchanged — and \
                says so: \"Units: meters (declared in file) — output \
                unchanged.\" That applies per file in a batch. An explicit \
                units choice always overrides the file's declaration, and \
                conflicting declarations in a header are trusted neither way: \
-               PlyForge asks instead. Units are never guessed from the size \
+               ScanForge asks instead. Units are never guessed from the size \
                of the coordinates.\n\n\
                Same unit (label only): coordinates are copied unchanged and \
                the DXF is labelled with that unit (AutoCAD INSUNITS). Insert \
@@ -142,14 +145,15 @@ pub const HELP_TOPICS: &[HelpTopic] = &[
         id: "output",
         group: "Options",
         title: "Output folder",
-        body: "Where results are written. Default: beside each input file \
-               (conversion keeps the input name with a .dxf extension; views \
-               write <name>_<view>.png/.dxf beside the input). A folder given \
-               here is created if missing. On the command line, a single \
-               conversion input may name the exact output file; multiple \
-               inputs need a folder. In the web version, results download \
-               instead (views as one <name>_views.zip).\n\n\
-                   -o, --output <file|folder>",
+        body: "The output root: every job creates its own folder under it — \
+               <name>_scanforge/ for conversions (DXF + texture image + \
+               scanforge-report.txt) and <name>_views/ for views (view \
+               files + report). Default root: beside each input file. A \
+               root given here is created if missing. -o names the root \
+               folder, never a single file. In the web version the job \
+               folder downloads as one ZIP (<name>_scanforge.zip / \
+               <name>_views.zip).\n\n\
+                   -o, --output <folder>    output root for job folders",
     },
     HelpTopic {
         id: "resume",
@@ -159,7 +163,7 @@ pub const HELP_TOPICS: &[HelpTopic] = &[
                beside it. If a conversion is interrupted (crash, cancel, power \
                loss, disk full), running the same conversion again resumes \
                automatically from the last checkpoint. If the input or options \
-               changed since the interruption, PlyForge refuses to resume and \
+               changed since the interruption, ScanForge refuses to resume and \
                explains exactly what changed — resuming would splice two \
                different conversions into one DXF. Restart discards the \
                checkpoint and converts from scratch. Views have no checkpoint; \
@@ -175,7 +179,7 @@ pub const HELP_TOPICS: &[HelpTopic] = &[
                default (front, back, left, right, top, bottom), each as its \
                own file — not a contact sheet. Tap a chip to toggle a view.\n\n\
                    --views <front,back,left,right,top,bottom>\n\
-                   PlyForge views scan.ply -u ft --views top,front -f dxf",
+                   scanforge views scan.ply -u ft --views top,front -f dxf",
     },
     HelpTopic {
         id: "views-format",
@@ -248,7 +252,7 @@ pub const HELP_TOPICS: &[HelpTopic] = &[
         id: "errors",
         group: "Options",
         title: "Errors",
-        body: "Every failure explains what PlyForge was doing, why it failed, \
+        body: "Every failure explains what ScanForge was doing, why it failed, \
                and what to do about it — including the record index and byte \
                offset for corrupt files, and the correct form plus an example \
                for command-line mistakes. Command-line exit codes are stable \
@@ -264,14 +268,14 @@ pub const HELP_TOPICS: &[HelpTopic] = &[
         id: "cli",
         group: "Command line",
         title: "All switches",
-        body: "The same PlyForge file is the GUI and the CLI: open it with no \
+        body: "The same ScanForge file is the GUI and the CLI: open it with no \
                arguments for the window, run it with arguments for the command \
                line. Every switch has short and long forms that do exactly the \
                same thing, and accepts --name value or --name=value.\n\n\
-                   PlyForge [OPTIONS] <input.ply> [more.ply ...]   convert\n\
-                   PlyForge views [OPTIONS] <input.ply> [...]      views\n\n\
+                   scanforge [OPTIONS] <input.ply> [more.ply ...]   convert\n\
+                   scanforge views [OPTIONS] <input.ply> [...]      views\n\n\
                    -u, --units <unit|source:target>   declared units (required unless the file declares them)\n\
-                   -o, --output <file|folder>         output destination\n\
+                   -o, --output <folder>              output root for job folders\n\
                    -f, --format <format>              dxf (convert) / png,dxf (views)\n\
                    -m, --mode <auto|mesh|point>       geometry kind (convert)\n\
                    -r, --reduce <percent%|count>      reduce detail\n\
@@ -288,42 +292,42 @@ pub const HELP_TOPICS: &[HelpTopic] = &[
         id: "examples",
         group: "Command line",
         title: "Examples",
-        body: "    PlyForge scan.ply -u m\n\
-                   Convert scan.ply (meters) to scan.dxf, labelled meters, \
-               coordinates unchanged.\n\n\
-                   PlyForge scan.ply -u m:ft -o site.dxf\n\
-                   Convert meters to feet (coordinates scaled), write site.dxf.\n\n\
-                   PlyForge mesh.ply -u ft -r 25%\n\
+        body: "    scanforge scan.ply -u m\n\
+                   Convert scan.ply (meters) into scan_scanforge/ (scan.dxf + \
+               report), labelled meters, coordinates unchanged.\n\n\
+                   scanforge scan.ply -u m:ft -o converted/\n\
+                   Convert meters to feet (coordinates scaled), job folder under converted/.\n\n\
+                   scanforge mesh.ply -u ft -r 25%\n\
                    Keep 25% of the mesh faces for a lighter DXF.\n\n\
-                   PlyForge cloud.ply -u m -r 500000\n\
+                   scanforge cloud.ply -u m -r 500000\n\
                    Thin a point cloud to about 500,000 points.\n\n\
-                   PlyForge *.ply -u m -o converted/\n\
-                   Batch-convert every PLY into converted/. One bad file does \
+                   scanforge *.ply -u m -o converted/\n\
+                   Batch-convert every PLY into job folders under converted/. One bad file does \
                not stop the batch.\n\n\
-                   PlyForge views house.ply -u m\n\
+                   scanforge views house.ply -u m\n\
                    Six views, PNG + DXF, dimensions in meters.\n\n\
-                   PlyForge views house.ply -u m:ft --section 4 -o views/\n\
+                   scanforge views house.ply -u m:ft --section 4 -o views/\n\
                    Views scaled to feet, plus a floor-plan section 4 ft up.\n\n\
-                   PlyForge views scan.ply -u ft --views top,front -f dxf\n\
+                   scanforge views scan.ply -u ft --views top,front -f dxf\n\
                    Just the top and front DXF linework.",
     },
     HelpTopic {
         id: "about",
         group: "About",
         title: "Version / license",
-        body: "PlyForge {VERSION} — © Wade Feltman. Licensed under the Apache \
+        body: "ScanForge {VERSION} — © Wade Feltman. Licensed under the Apache \
                License, Version 2.0: you may use, copy, modify, and share this \
                code, including in commercial products, as long as you keep the \
                copyright and license notices and state what you changed. The \
                license includes an express patent grant and comes with no \
                warranty.\n\n\
-               One file, both jobs: open PlyForge with no arguments for the \
+               One file, both jobs: open ScanForge with no arguments for the \
                GUI; run it with arguments for the CLI. Windows needs the \
                Microsoft WebView2 runtime for the GUI (preinstalled on Windows \
                11 and current Windows 10). Linux is an AppImage (chmod +x \
                once; needs FUSE or --appimage-extract-and-run). On macOS the \
-               CLI is the executable inside PlyForge.app \
-               (Contents/MacOS/PlyForge) — symlink it as plyforge for \
+               CLI is the executable inside ScanForge.app \
+               (Contents/MacOS/ScanForge) — symlink it as scanforge for \
                convenience. The web version converts locally in your browser; \
                nothing is uploaded.",
     },
@@ -341,7 +345,7 @@ fn render_body(body: &str) -> String {
     body.lines()
         .map(|line| {
             let trimmed = line.trim_start();
-            let is_command = trimmed.starts_with("PlyForge ")
+            let is_command = trimmed.starts_with("scanforge ")
                 || trimmed.starts_with("--")
                 || (trimmed.starts_with('-')
                     && trimmed[1..2]
@@ -363,12 +367,12 @@ fn render_body(body: &str) -> String {
 pub fn help_text() -> String {
     let mut out = String::new();
     out.push_str(
-        "PlyForge — convert PLY files (mesh or point cloud) to AutoCAD DXF,\n\
+        "ScanForge — convert PLY files (mesh or point cloud) to AutoCAD DXF,\n\
          and generate six principal orthogonal views (PNG + DXF).\n\n\
          USAGE:\n    \
-             PlyForge [OPTIONS] <input.ply> [more.ply ...]     convert to DXF\n    \
-             PlyForge views [OPTIONS] <input.ply> [...]        orthogonal views\n\n    \
-             Open PlyForge with no arguments for the GUI window; run it with\n    \
+             scanforge [OPTIONS] <input.ply> [more.ply ...]     convert to DXF\n    \
+             scanforge views [OPTIONS] <input.ply> [...]        orthogonal views\n\n    \
+             Open ScanForge with no arguments for the GUI window; run it with\n    \
              arguments for the command line. Mesh vs. point cloud is detected\n    \
              automatically from the file.\n",
     );
@@ -548,7 +552,7 @@ mod tests {
             assert!(json.contains(&json_escape(topic.title)));
         }
         // Command lines carry the 4-space code indent for modals.
-        assert!(json.contains("\\n    PlyForge scan.ply -u m"), "{json}");
+        assert!(json.contains("\\n    scanforge scan.ply -u m"), "{json}");
         // No unescaped control characters inside the JSON text.
         assert!(!json.chars().any(|c| (c as u32) < 0x20));
     }

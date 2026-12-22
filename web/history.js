@@ -1,4 +1,4 @@
-// PlyForge output-history store (v0.5.0) — shared verbatim by the
+// ScanForge output-history store (v0.5.0) — shared verbatim by the
 // desktop GUI (gui/) and the web app (web/); keep the two copies
 // identical (gui/check-ui.mjs asserts this and unit-tests the logic).
 //
@@ -17,7 +17,7 @@
 // never throws into the UI.
 "use strict";
 
-const PlyForgeHistory = (() => {
+const ScanForgeHistory = (() => {
   const MAX_ENTRIES = 500;
   const MAX_LOG_LINES = 200;
   const MAX_LOG_CHARS = 20000;
@@ -197,5 +197,5 @@ const PlyForgeHistory = (() => {
 })();
 
 if (typeof globalThis !== "undefined") {
-  globalThis.PlyForgeHistory = PlyForgeHistory;
+  globalThis.ScanForgeHistory = ScanForgeHistory;
 }

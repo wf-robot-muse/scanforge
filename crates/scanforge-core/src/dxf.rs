@@ -3,7 +3,7 @@
 //!
 //! DXF is a text format of group-code/value pairs, one per line. A file
 //! that declares a modern version must carry that version's full
-//! structure, and PlyForge writes all of it:
+//! structure, and ScanForge writes all of it:
 //!
 //! * `HEADER`: `$ACADVER` (AC1024), `$INSUNITS` (the declared unit),
 //!   `$MEASUREMENT`, `$HANDSEED`, `$EXTMIN`/`$EXTMAX`,
@@ -23,7 +23,7 @@
 //! * `OBJECTS`: root dictionary, layouts, materials, and the other
 //!   standard objects, then `EOF`.
 //!
-//! Why so complete: PlyForge's first writer emitted only
+//! Why so complete: ScanForge's first writer emitted only
 //! HEADER/TABLES/ENTITIES; AutoCAD 2027 opened it as a black screen.
 //! A hand-completed skeleton with a 34-variable HEADER still opened
 //! black for mesh/view DXFs, while the identical entities inside a
@@ -50,7 +50,7 @@
 //!
 //! Polyface note: face records reference vertices by 1-based index
 //! within their own `POLYLINE`, and several readers treat those indices
-//! as 16-bit. PlyForge therefore splits large meshes into multiple
+//! as 16-bit. ScanForge therefore splits large meshes into multiple
 //! polyface entities of at most [`MAX_POLYFACE_VERTICES`] vertices
 //! each.
 
@@ -63,7 +63,7 @@ use crate::units::Unit;
 /// index ceiling some DXF readers enforce).
 pub const MAX_POLYFACE_VERTICES: usize = 30_000;
 
-/// Layer every PlyForge conversion entity is written to.
+/// Layer every ScanForge conversion entity is written to.
 pub const LAYER: &str = "0";
 
 /// Handle of the `*Model_Space` BLOCK_RECORD: the owner (330) of every
@@ -171,6 +171,9 @@ enum Patch {
 #[derive(Debug, Clone)]
 pub struct DxfState {
     next_handle: u64,
+    /// Texture image file name for the MATERIAL object, if the source
+    /// declared one (written into OBJECTS by [`write_footer`]).
+    texture: Option<String>,
     bounds_min: [f64; 3],
     bounds_max: [f64; 3],
     has_bounds: bool,
@@ -184,6 +187,13 @@ impl DxfState {
         let handle = self.next_handle;
         self.next_handle += 1;
         format!("{handle:X}")
+    }
+
+    /// Declare a texture image: the footer adds a `ScanForgeTexture`
+    /// MATERIAL object (diffuse map = this file name, copied into the
+    /// job folder by the caller) to the ACAD_MATERIAL dictionary.
+    pub fn set_texture(&mut self, file_name: &str) {
+        self.texture = Some(file_name.to_string());
     }
 
     /// The next handle that will be allocated (for tests/diagnostics).
@@ -394,6 +404,7 @@ pub fn write_header_with_layers<W: Write>(
     w.write_all(&buf)?;
     let mut state = DxfState {
         next_handle: FIRST_ENTITY_HANDLE,
+        texture: None,
         bounds_min: [0.0; 3],
         bounds_max: [0.0; 3],
         has_bounds: false,
@@ -421,6 +432,7 @@ pub fn resumed_state(
     let (_, patches) = prepare_skeleton(render_skeleton(unit, layers));
     let mut state = DxfState {
         next_handle,
+        texture: None,
         bounds_min: [0.0; 3],
         bounds_max: [0.0; 3],
         has_bounds: false,
@@ -472,6 +484,140 @@ fn entity_head_owned<W: Write>(
         pair(w, 420, &true_color(rgb).to_string())?;
     }
     Ok(handle)
+}
+
+/// Per-entity data beyond geometry/color: layer, transparency, and
+/// XDATA name=value pairs (scalar fields, IDs, UVs). XDATA is written
+/// under the registered `SCANFORGE` APPID.
+#[derive(Debug, Clone, Default)]
+pub struct EntityExtras {
+    /// Layer name (classification/material/EDGES/...); `None` = "0".
+    pub layer: Option<String>,
+    /// Alpha opacity 0-255; written as DXF transparency (440) when
+    /// below 255.
+    pub alpha: Option<u8>,
+    /// XDATA entries as (name, value) text pairs.
+    pub xdata: Vec<(String, String)>,
+}
+
+impl EntityExtras {
+    fn layer(&self) -> &str {
+        self.layer.as_deref().unwrap_or(LAYER)
+    }
+}
+
+/// Sanitize a layer name for DXF: strip characters AutoCAD forbids in
+/// layer names and cap length. Input-derived, so treat as untrusted.
+pub fn sanitize_layer(name: &str) -> String {
+    let clean: String = name
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '$' | '.') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .take(255)
+        .collect();
+    if clean.is_empty() {
+        LAYER.to_string()
+    } else {
+        clean
+    }
+}
+
+/// Write transparency (440) + XDATA trailer for an entity. Must be
+/// called after the entity's subclass geometry records.
+fn entity_trailer<W: Write>(w: &mut W, extras: &EntityExtras) -> std::io::Result<()> {
+    if let Some(alpha) = extras.alpha {
+        if alpha < 255 {
+            // 440: 0x02000000 | opacity byte.
+            pair(w, 440, &(0x0200_0000u32 | alpha as u32).to_string())?;
+        }
+    }
+    if !extras.xdata.is_empty() {
+        pair(w, 1001, "SCANFORGE")?;
+        for (name, value) in &extras.xdata {
+            let clean_name: String = name
+                .chars()
+                .filter(|c| !matches!(c, '\n' | '\r' | '='))
+                .take(64)
+                .collect();
+            let clean_value: String = value
+                .chars()
+                .filter(|c| !matches!(c, '\n' | '\r'))
+                .take(240)
+                .collect();
+            pair(w, 1000, &format!("{clean_name}={clean_value}"))?;
+        }
+    }
+    Ok(())
+}
+
+/// Write one `POINT` entity with layer/transparency/XDATA.
+pub fn write_point_ex<W: Write>(
+    w: &mut W,
+    state: &mut DxfState,
+    xyz: [f64; 3],
+    color: Option<[u8; 3]>,
+    extras: &EntityExtras,
+) -> std::io::Result<()> {
+    state.observe(xyz);
+    entity_head(w, state, "POINT", extras.layer(), color)?;
+    pair(w, 100, "AcDbPoint")?;
+    pair(w, 10, &format_coord(xyz[0]))?;
+    pair(w, 20, &format_coord(xyz[1]))?;
+    pair(w, 30, &format_coord(xyz[2]))?;
+    entity_trailer(w, extras)
+}
+
+/// Write one `LINE` entity with layer/transparency/XDATA (edges).
+pub fn write_line_ex<W: Write>(
+    w: &mut W,
+    state: &mut DxfState,
+    from: [f64; 3],
+    to: [f64; 3],
+    color: Option<[u8; 3]>,
+    extras: &EntityExtras,
+) -> std::io::Result<()> {
+    state.observe(from);
+    state.observe(to);
+    entity_head(w, state, "LINE", extras.layer(), color)?;
+    pair(w, 100, "AcDbLine")?;
+    pair(w, 10, &format_coord(from[0]))?;
+    pair(w, 20, &format_coord(from[1]))?;
+    pair(w, 30, &format_coord(from[2]))?;
+    pair(w, 11, &format_coord(to[0]))?;
+    pair(w, 21, &format_coord(to[1]))?;
+    pair(w, 31, &format_coord(to[2]))?;
+    entity_trailer(w, extras)
+}
+
+/// Write one `3DFACE` entity: a single triangle/quad face with its
+/// own true color, layer, transparency, and XDATA. Used when faces
+/// carry per-face data a polyface cannot express per-face.
+pub fn write_3dface<W: Write>(
+    w: &mut W,
+    state: &mut DxfState,
+    corners: &[[f64; 3]],
+    color: Option<[u8; 3]>,
+    extras: &EntityExtras,
+) -> std::io::Result<()> {
+    debug_assert!(corners.len() == 3 || corners.len() == 4);
+    for xyz in corners {
+        state.observe(*xyz);
+    }
+    entity_head(w, state, "3DFACE", extras.layer(), color)?;
+    pair(w, 100, "AcDbFace")?;
+    let codes = [(10, 20, 30), (11, 21, 31), (12, 22, 32), (13, 23, 33)];
+    for (i, (cx, cy, cz)) in codes.iter().enumerate() {
+        let xyz = corners.get(i).copied().unwrap_or(corners[2]);
+        pair(w, *cx, &format_coord(xyz[0]))?;
+        pair(w, *cy, &format_coord(xyz[1]))?;
+        pair(w, *cz, &format_coord(xyz[2]))?;
+    }
+    entity_trailer(w, extras)
 }
 
 /// Write one `POINT` entity (point-cloud output).
@@ -557,7 +703,7 @@ pub fn write_text<W: Write>(
     pair(w, 20, &format_coord(anchor[1]))?;
     pair(w, 30, &format_coord(anchor[2]))?;
     pair(w, 40, &format_coord(height))?;
-    // DXF text cannot contain newlines; labels PlyForge generates never
+    // DXF text cannot contain newlines; labels ScanForge generates never
     // do, but sanitize anyway because file-derived names reach here.
     let clean: String = text
         .chars()
@@ -683,6 +829,25 @@ fn viewport_framing(min: [f64; 3], max: [f64; 3]) -> (f64, f64, f64) {
     )
 }
 
+/// MATERIAL object records for the texture, or empty. The handle is
+/// allocated from the entity range so $HANDSEED stays ahead of it;
+/// the ACAD_MATERIAL dictionary entry is spliced by the skeleton
+/// template placeholders.
+fn texture_material_records(state: &DxfState) -> String {
+    let Some(texture) = &state.texture else {
+        return String::new();
+    };
+    let clean: String = texture
+        .chars()
+        .filter(|c| !matches!(c, '\n' | '\r'))
+        .take(512)
+        .collect();
+    format!(
+        "  0\nMATERIAL\n  5\n{handle:X}\n102\n{{ACAD_REACTORS\n330\nE\n102\n}}\n330\nE\n100\nAcDbMaterial\n  1\nScanForgeTexture\n  2\nPLY texture (copied into the job folder; AutoCAD texture display on DXF mesh is fragile)\n 70\n0\n 40\n1.0\n 71\n1\n 41\n1.0\n 91\n-1023410177\n 42\n1.0\n 72\n2\n  3\n{clean}\n 73\n1\n 74\n1\n 75\n1\n 44\n0.5\n 73\n0\n 45\n1.0\n 46\n1.0\n 77\n1\n  4\n\n 78\n1\n 79\n1\n170\n1\n 48\n1.0\n171\n1\n  6\n\n172\n1\n173\n1\n174\n1\n140\n1.0\n141\n1.0\n175\n1\n  7\n\n176\n1\n177\n1\n178\n1\n143\n1.0\n179\n1\n  8\n\n270\n1\n271\n1\n",
+        handle = state.next_handle
+    )
+}
+
 /// Close ENTITIES, write OBJECTS and EOF, then patch the header/VPORT
 /// placeholders with the final bounds and framing.
 ///
@@ -696,6 +861,15 @@ pub fn write_footer<W: Write + Seek>(
     let (min, max) = state.framing_bounds();
     pair(w, 0, "ENDSEC")?;
     let objects = dxf_skeleton::OBJECTS_SECTION
+        .replace(
+            "{{TEXTURE_MATERIAL_ENTRY}}",
+            &if state.texture.is_some() {
+                format!("  3\nScanForgeTexture\n350\n{:X}\n", state.next_handle)
+            } else {
+                String::new()
+            },
+        )
+        .replace("{{TEXTURE_MATERIAL}}", &texture_material_records(state))
         .replace("{{EXTMIN_X}}", &format_coord(min[0]))
         .replace("{{EXTMIN_Y}}", &format_coord(min[1]))
         .replace("{{EXTMIN_Z}}", &format_coord(min[2]))
@@ -725,7 +899,8 @@ pub fn write_footer<W: Write + Seek>(
             // allocate from 0x100 up; skeleton/layer handles are below
             // that), right-aligned hex in the fixed-width slot.
             inner.seek(SeekFrom::Start(*offset))?;
-            inner.write_all(format!("{:>PATCH_WIDTH$X}", state.next_handle).as_bytes())?;
+            let seed = state.next_handle + u64::from(state.texture.is_some());
+            inner.write_all(format!("{:>PATCH_WIDTH$X}", seed).as_bytes())?;
             continue;
         }
         let value = match patch {

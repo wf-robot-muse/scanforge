@@ -1,4 +1,4 @@
-// PlyForge desktop GUI frontend (Tauri webview).
+// ScanForge desktop GUI frontend (Tauri webview).
 //
 // Adaptive layout (v0.3.0): wide window = side rail + work area;
 // narrow window or large platform font = top bar + segmented
@@ -194,7 +194,7 @@ let selectedRunId = null;
 let declaredUnitsApplied = false;
 // Desktop persistence: app-data history.json via Tauri commands
 // (8 MiB budget). The Rust side caps size and writes atomically.
-const historyStore = PlyForgeHistory.createHistoryStore({
+const historyStore = ScanForgeHistory.createHistoryStore({
   budgetBytes: 8 * 1024 * 1024,
   load: () => invoke("history_load"),
   save: (text) => invoke("history_save", { text }),
@@ -237,7 +237,7 @@ function renderHistoryList() {
     const meta = document.createElement("span");
     meta.className = "history-meta";
     const when = new Date(entry.startedAt).toLocaleString();
-    const duration = PlyForgeHistory.formatDuration(entry.durationMs);
+    const duration = ScanForgeHistory.formatDuration(entry.durationMs);
     meta.textContent = `${when} · `;
     const status = document.createElement("span");
     status.className = `status-${entry.status}`;
@@ -303,10 +303,10 @@ function persistRun(entry) {
 function appendOutputLog(text, kind) {
   if (currentRun) {
     currentRun.log.push({ text: String(text), kind: kind || "" });
-    if (currentRun.log.length > PlyForgeHistory.MAX_LOG_LINES) {
+    if (currentRun.log.length > ScanForgeHistory.MAX_LOG_LINES) {
       currentRun.log.splice(
         0,
-        currentRun.log.length - PlyForgeHistory.MAX_LOG_LINES
+        currentRun.log.length - ScanForgeHistory.MAX_LOG_LINES
       );
     }
   }
@@ -601,7 +601,7 @@ function reduceString() {
 }
 
 // --- Progress ------------------------------------------------------------
-listen("plyforge-progress", (event) => {
+listen("scanforge-progress", (event) => {
   const p = event.payload;
   const stageKey = `${p.file_index}:${p.stage}`;
   if (stageKey !== lastStageKey) {
@@ -991,7 +991,7 @@ for (const btn of [els.railHelp, els.helpBtn]) {
 // --- Startup ---------------------------------------------------------------
 (async () => {
   const version = await invoke("version");
-  els.about.textContent = `PlyForge ${version} · © Wade Feltman · Apache 2.0`;
+  els.about.textContent = `ScanForge ${version} · © Wade Feltman · Apache 2.0`;
   refreshConvertEnabled();
   ensureHelpTopics(); // preload so the first click-open is instant
 })();

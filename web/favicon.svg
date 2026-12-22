@@ -1,12 +1,11 @@
-<!-- PlyForge logo A: faceted P. Dark slate #1f2937 + forge orange #f97316.
-     Master vector; PNG/ICO/ICNS icon sets are generated from this geometry. -->
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100">
-  <rect x="2" y="2" width="96" height="96" rx="22" fill="#1f2937"/>
-  <polygon points="30,20 45,20 45,80 30,80" fill="#e5e7eb"/>
-  <polygon points="45,20 66,20 56,34 45,34" fill="#f97316"/>
-  <polygon points="66,20 82,34 70,34 56,34" fill="#fdba74"/>
-  <polygon points="82,34 82,50 70,50 70,34" fill="#e5e7eb"/>
-  <polygon points="82,50 66,62 56,50 70,50" fill="#9ca3af"/>
-  <polygon points="45,50 56,50 66,62 45,62" fill="#d1d5db"/>
-  <polygon points="56,34 70,34 70,50 56,50" fill="#1f2937"/>
-</svg>
+<!-- ScanForge logo A3c-4: tile (rounded slate, for exe/AppImage/ICNS/favicon).
+     S outline extracted from Noto Sans Black 900, x1.2 wide to match
+     Arial Black proportions; font-independent. Regenerate with
+     assets/generate-logo-assets.py. -->
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
+<defs><clipPath id="s"><path transform="translate(32 54) scale(0.072000 -0.060000) translate(-288.5 0)" d="M544 217Q544 159 514.5 107.0Q485 55 423.5 22.5Q362 -10 264 -10Q215 -10 178.5 -5.5Q142 -1 110.0 9.0Q78 19 44 35V207Q102 178 161.0 162.5Q220 147 268 147Q311 147 331.0 162.0Q351 177 351 200Q351 228 321.5 245.5Q292 263 222 294Q169 319 130.0 346.5Q91 374 70.0 414.0Q49 454 49 515Q49 584 83.0 630.5Q117 677 177.5 700.5Q238 724 318 724Q388 724 444.0 708.5Q500 693 544 673L485 524Q439 545 394.5 557.5Q350 570 312 570Q275 570 257.5 557.0Q240 544 240 524Q240 507 253.0 494.0Q266 481 296.5 465.5Q327 450 380 426Q432 403 468.5 375.5Q505 348 524.5 310.5Q544 273 544 217Z"/></clipPath></defs>
+<rect width="64" height="64" rx="14" fill="#1f2937"/>
+<g clip-path="url(#s)">
+<rect y="4" width="64" height="11" fill="#ffedd5"/><rect y="15" width="64" height="10" fill="#fed7aa"/><rect y="25" width="64" height="10" fill="#fdba74"/><rect y="35" width="64" height="10" fill="#fb923c"/><rect y="45" width="64" height="10" fill="#ea580c"/><rect y="55" width="64" height="9" fill="#c2410c"/>
+<g stroke="#1f2937" stroke-width="1.4"><path d="M7 4L30 64M28 4L51 64M49 4L64 42M5 31L59 5M5 54L59 28" fill="none"/></g>
+</g></svg>

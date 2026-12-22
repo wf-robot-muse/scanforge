@@ -1,7 +1,7 @@
 //! Descriptive errors.
 //!
-//! Every failure PlyForge can hit is one of these categories, and every
-//! message follows the same contract: what PlyForge was doing, **why** it
+//! Every failure ScanForge can hit is one of these categories, and every
+//! message follows the same contract: what ScanForge was doing, **why** it
 //! failed, and what the user can do about it. There are no bare error
 //! codes and no silent failures. The CLI maps each category to a distinct
 //! process exit code so scripts can react to the *kind* of failure; the
@@ -14,7 +14,7 @@ use std::fmt;
 pub enum ErrorKind {
     /// Command-line usage problem (unknown switch, missing value, ...).
     Usage,
-    /// Units were not declared. PlyForge never guesses units.
+    /// Units were not declared. ScanForge never guesses units.
     MissingUnits,
     /// An option value was present but invalid (bad unit name, bad
     /// `--reduce` value, unsupported `--format`, ...).
@@ -25,7 +25,7 @@ pub enum ErrorKind {
     InvalidPly,
     /// The PLY header promises more data than the file contains.
     TruncatedPly,
-    /// The PLY uses a feature PlyForge does not support (named in the
+    /// The PLY uses a feature ScanForge does not support (named in the
     /// message).
     UnsupportedPly,
     /// `--mode` disagrees with what the file actually contains.
@@ -42,7 +42,7 @@ pub enum ErrorKind {
     ReduceTargetTooLarge,
     /// The user cancelled. The checkpoint is kept; re-running resumes.
     Cancelled,
-    /// Something unexpected inside PlyForge itself.
+    /// Something unexpected inside ScanForge itself.
     Internal,
 }
 
@@ -90,7 +90,7 @@ impl ErrorKind {
     }
 }
 
-/// A PlyForge failure: a category plus a full descriptive message.
+/// A ScanForge failure: a category plus a full descriptive message.
 #[derive(Debug, Clone)]
 pub struct PlyError {
     /// Failure category (drives the CLI exit code).
@@ -123,7 +123,7 @@ impl PlyError {
         Self::new(ErrorKind::InvalidPly, message)
     }
 
-    /// Convenience constructor for internal errors (bugs in PlyForge).
+    /// Convenience constructor for internal errors (bugs in ScanForge).
     pub fn internal(message: impl Into<String>) -> Self {
         Self::new(ErrorKind::Internal, message)
     }
@@ -141,7 +141,7 @@ impl std::error::Error for PlyError {}
 pub type Result<T> = std::result::Result<T, PlyError>;
 
 /// Map an `io::Error` hit while *reading the input* to a descriptive
-/// PlyForge error. `context` names the file/stage, e.g. the input path.
+/// ScanForge error. `context` names the file/stage, e.g. the input path.
 pub fn input_io_error(context: &str, err: &std::io::Error) -> PlyError {
     use std::io::ErrorKind as Io;
     let why = match err.kind() {
@@ -149,7 +149,7 @@ pub fn input_io_error(context: &str, err: &std::io::Error) -> PlyError {
                           drive or network share holding it is connected)"
             .to_string(),
         Io::PermissionDenied => {
-            "PlyForge does not have permission to read it (check the file's permissions, \
+            "ScanForge does not have permission to read it (check the file's permissions, \
              or copy it somewhere readable and convert the copy)"
                 .to_string()
         }
@@ -167,7 +167,7 @@ pub fn input_io_error(context: &str, err: &std::io::Error) -> PlyError {
 }
 
 /// Map an `io::Error` hit while *writing output* (the partial file, the
-/// spill file, or the checkpoint) to a descriptive PlyForge error.
+/// spill file, or the checkpoint) to a descriptive ScanForge error.
 pub fn output_io_error(context: &str, err: &std::io::Error) -> PlyError {
     use std::io::ErrorKind as Io;
     // ENOSPC on Unix (28), ERROR_DISK_FULL on Windows (112). Rust's
@@ -182,7 +182,7 @@ pub fn output_io_error(context: &str, err: &std::io::Error) -> PlyError {
                 "Ran out of disk space while writing {context}. DXF is a text format and \
                  is usually much larger than the PLY it came from. Free up space (or \
                  choose an output folder on a larger drive with -o/--output) and run \
-                 PlyForge again — the checkpoint is saved, so the conversion resumes \
+                 ScanForge again — the checkpoint is saved, so the conversion resumes \
                  where it stopped instead of starting over."
             ),
         );

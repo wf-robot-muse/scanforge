@@ -35,10 +35,10 @@ jobs:
         run: cargo clippy --workspace --all-targets -- -D warnings
 
       - name: Unit + integration tests
-        run: cargo test --workspace --exclude plyforge-wasm
+        run: cargo test --workspace --exclude scanforge-wasm
 
       - name: Build web engine (WebAssembly)
-        run: cargo build -p plyforge-wasm --target wasm32-unknown-unknown --release
+        run: cargo build -p scanforge-wasm --target wasm32-unknown-unknown --release
 
       - name: Set up Node
         uses: actions/setup-node@v4
@@ -90,8 +90,8 @@ jobs:
 
       - name: CLI smoke test (help, exit codes, units gate, convert, views)
         run: |
-          cargo build --release -p plyforge-cli
-          ./target/release/plyforge --help | head -5
+          cargo build --release -p scanforge-cli
+          ./target/release/scanforge --help | head -5
           mkdir -p /tmp/smoke
           printf 'ply\nformat ascii 1.0\nelement vertex 3\nproperty float x\nproperty float y\nproperty float z\nend_header\n0 0 0\n1 1 1\n2 2 2\n' > /tmp/smoke/cloud.ply
 
@@ -118,13 +118,13 @@ jobs:
               exit 1
             fi
           }
-          PF=./target/release/plyforge
+          PF=./target/release/scanforge
 
           # -? help: top level, convert (input named, then -?), views.
           expect 0 'usage:' $PF '-?'
           expect 0 'usage:' $PF /tmp/smoke/cloud.ply '-?'
           expect 0 'views:' $PF views '-?'
-          expect 0 'plyforge' $PF --version
+          expect 0 'scanforge' $PF --version
 
           # Documented per-category exit codes:
           #   2 usage (unknown switch, with a did-you-mean suggestion)
@@ -136,37 +136,38 @@ jobs:
           expect 4 'mm' $PF /tmp/smoke/cloud.ply -u furlongs
           expect 5 'does not exist' $PF /tmp/smoke/no-such-file.ply -u m
 
-          if ./target/release/plyforge /tmp/smoke/cloud.ply; then
+          if ./target/release/scanforge /tmp/smoke/cloud.ply; then
             echo "units gate failed: conversion ran without declared units"
             exit 1
           fi
-          ./target/release/plyforge /tmp/smoke/cloud.ply -u m
-          test -f /tmp/smoke/cloud.dxf
-          grep -q "POINT" /tmp/smoke/cloud.dxf
+          ./target/release/scanforge /tmp/smoke/cloud.ply -u m
+          test -f /tmp/smoke/cloud_scanforge/cloud.dxf
+          test -f /tmp/smoke/cloud_scanforge/scanforge-report.txt
+          grep -q "POINT" /tmp/smoke/cloud_scanforge/cloud.dxf
           # Views smoke: units gate, six views + section, PNG signature.
-          if ./target/release/plyforge views /tmp/smoke/cloud.ply; then
+          if ./target/release/scanforge views /tmp/smoke/cloud.ply; then
             echo "views units gate failed"
             exit 1
           fi
-          ./target/release/plyforge views examples/tetrahedron.ply -u m --section 0.4 --size 512 -o /tmp/smoke/views
+          ./target/release/scanforge views examples/tetrahedron.ply -u m --section 0.4 --size 512 -o /tmp/smoke/views
           for v in front back left right top bottom section; do
-            test -f "/tmp/smoke/views/tetrahedron_$v.png"
-            test -f "/tmp/smoke/views/tetrahedron_$v.dxf"
+            test -f "/tmp/smoke/views/tetrahedron_views/tetrahedron_$v.png"
+            test -f "/tmp/smoke/views/tetrahedron_views/tetrahedron_$v.dxf"
           done
-          head -c 8 /tmp/smoke/views/tetrahedron_front.png | grep -q "PNG"
-          grep -q "SECTION AT" /tmp/smoke/views/tetrahedron_section.dxf
+          head -c 8 /tmp/smoke/views/tetrahedron_views/tetrahedron_front.png | grep -q "PNG"
+          grep -q "SECTION AT" /tmp/smoke/views/tetrahedron_views/tetrahedron_section.dxf
           # Known-size test files: rotated box must auto-align to
           # exactly 10 x 6 x 4 m; house mesh views + section in feet.
-          ./target/release/plyforge views examples/test-files/test-rotated-box-meters.ply -u m --size 256 -o /tmp/smoke/box | grep -q "10 m wide x 6 m deep x 4 m high"
-          ./target/release/plyforge views examples/test-files/test-house-mesh-meters.ply -u m:ft --section 4 --size 256 -o /tmp/smoke/house | grep -q "39.37 ft wide x 26.25 ft deep x 19.03 ft high"
-          test -f /tmp/smoke/house/test-house-mesh-meters_section.dxf
-          ./target/release/plyforge examples/test-files/test-cube-10ft.ply -u ft:m -o /tmp/smoke/cube.dxf
-          grep -q "POINT\|POLYLINE" /tmp/smoke/cube.dxf
+          ./target/release/scanforge views examples/test-files/test-rotated-box-meters.ply -u m --size 256 -o /tmp/smoke/box | grep -q "10 m wide x 6 m deep x 4 m high"
+          ./target/release/scanforge views examples/test-files/test-house-mesh-meters.ply -u m:ft --section 4 --size 256 -o /tmp/smoke/house | grep -q "39.37 ft wide x 26.25 ft deep x 19.03 ft high"
+          test -f /tmp/smoke/house/test-house-mesh-meters_views/test-house-mesh-meters_section.dxf
+          ./target/release/scanforge examples/test-files/test-cube-10ft.ply -u ft:m -o /tmp/smoke
+          grep -q "POINT\|POLYLINE" /tmp/smoke/test-cube-10ft_scanforge/test-cube-10ft.dxf
           # Declared units (v0.4.0): test files declare units in PLY
           # header comments, so no -u is needed; output stays same
           # and the CLI says so. Explicit -u still overrides (above).
-          expect 0 'declared in file.*output unchanged' $PF examples/test-files/test-house-mesh-meters.ply -o /tmp/smoke/house-declared.dxf
-          test -f /tmp/smoke/house-declared.dxf
+          expect 0 'declared in file.*output unchanged' $PF examples/test-files/test-house-mesh-meters.ply -o /tmp/smoke
+          test -f /tmp/smoke/test-house-mesh-meters_scanforge/test-house-mesh-meters.dxf
           expect 0 'declared in file' $PF views examples/test-files/test-rotated-box-meters.ply --size 256 -o /tmp/smoke/box-declared
 
       # DXF structure audit (v0.4.2 skeleton, v0.4.3 entities):
@@ -181,17 +182,17 @@ jobs:
       - name: Audit DXF structure with ezdxf
         run: |
           pip install --quiet ezdxf
-          ./target/release/plyforge examples/test-files/test-house-mesh-meters.ply -o /tmp/smoke/audit-house.dxf
-          ./target/release/plyforge examples/test-files/test-cube-10ft.ply -u ft:m -o /tmp/smoke/audit-cube.dxf
-          ./target/release/plyforge examples/test-files/test-house-points-meters.ply -r 10% -o /tmp/smoke/audit-points.dxf
-          ./target/release/plyforge views examples/test-files/test-house-mesh-meters.ply --views front --size 256 -o /tmp/smoke/audit-views
+          ./target/release/scanforge examples/test-files/test-house-mesh-meters.ply -o /tmp/smoke/audit
+          ./target/release/scanforge examples/test-files/test-cube-10ft.ply -u ft:m -o /tmp/smoke/audit
+          ./target/release/scanforge examples/test-files/test-house-points-meters.ply -r 10% -o /tmp/smoke/audit
+          ./target/release/scanforge views examples/test-files/test-house-mesh-meters.ply --views front --size 256 -o /tmp/smoke/audit-views
           python3 - <<'PYEOF'
           import ezdxf, sys
           files = [
-              "/tmp/smoke/audit-house.dxf",
-              "/tmp/smoke/audit-cube.dxf",
-              "/tmp/smoke/audit-points.dxf",
-              "/tmp/smoke/audit-views/test-house-mesh-meters_front.dxf",
+              "/tmp/smoke/audit/test-house-mesh-meters_scanforge/test-house-mesh-meters.dxf",
+              "/tmp/smoke/audit/test-cube-10ft_scanforge/test-cube-10ft.dxf",
+              "/tmp/smoke/audit/test-house-points-meters_scanforge/test-house-points-meters.dxf",
+              "/tmp/smoke/audit-views/test-house-mesh-meters_views/test-house-mesh-meters_front.dxf",
           ]
           failed = False
           for path in files:

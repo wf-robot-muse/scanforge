@@ -2141,7 +2141,7 @@ pub fn generate_views_file(
         .file_stem()
         .map(|s| s.to_string_lossy().into_owned())
         .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "plyforge".to_string());
+        .unwrap_or_else(|| "scanforge".to_string());
     let file =
         File::open(input).map_err(|e| input_io_error(&format!("\"{}\"", input.display()), &e))?;
     let mut reader = PlyReader::open(Source::new(file, format!("\"{}\"", input.display())))?;

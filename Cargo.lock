@@ -56,26 +56,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f120c8d5021b34abd2f2ffd7ee96687cbcd6c54a3e68d86b6169f4a5cd480ffe"
 
 [[package]]
-name = "plyforge-cli"
-version = "0.5.0"
-dependencies = [
- "plyforge-core",
-]
-
-[[package]]
-name = "plyforge-core"
-version = "0.5.0"
-
-[[package]]
-name = "plyforge-wasm"
-version = "0.5.0"
-dependencies = [
- "js-sys",
- "plyforge-core",
- "wasm-bindgen",
-]
-
-[[package]]
 name = "proc-macro2"
 version = "1.0.107"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -98,6 +78,26 @@ name = "rustversion"
 version = "1.0.23"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "cf54715a573b99ac80df0bc206da022bcd442c974952c7b9720069370852e21f"
+
+[[package]]
+name = "scanforge-cli"
+version = "1.0.0"
+dependencies = [
+ "scanforge-core",
+]
+
+[[package]]
+name = "scanforge-core"
+version = "1.0.0"
+
+[[package]]
+name = "scanforge-wasm"
+version = "1.0.0"
+dependencies = [
+ "js-sys",
+ "scanforge-core",
+ "wasm-bindgen",
+]
 
 [[package]]
 name = "slab"

@@ -1,19 +1,19 @@
 name: Build
 
 # Platform builds: single-file dual-mode executables (v0.3.0+).
-#   Windows: PlyForge.exe — no installer. Double-click opens the GUI;
+#   Windows: ScanForge.exe — no installer. Double-click opens the GUI;
 #            run from a terminal with arguments for the CLI
-#            (PlyForge.exe -? for help). Signed with Wade's self-signed
+#            (ScanForge.exe -? for help). Signed with Wade's self-signed
 #            certificate; the job FAILS if the signing secret is
 #            missing — no unsigned shipping.
-#   Linux:   PlyForge.AppImage — chmod +x and run; same dual mode.
+#   Linux:   ScanForge.AppImage — chmod +x and run; same dual mode.
 # macOS lives in macos.yml on its own so a scarce macOS runner can
 # never hold a release hostage (standing 5-minute rule: if a macOS job
 # has not acquired a runner in 5 minutes, cancel that run and move
 # forward with the platforms that are working; no retry watches).
 #
 # Push to main builds artifacts; pushing a v* tag also publishes a
-# GitHub Release with PlyForge.exe + PlyForge.AppImage attached. The
+# GitHub Release with ScanForge.exe + ScanForge.AppImage attached. The
 # macOS DMG is attached to the release when its workflow lands.
 
 on:
@@ -34,10 +34,10 @@ jobs:
         include:
           - name: Windows
             platform: windows-latest
-            artifact: plyforge-windows
+            artifact: scanforge-windows
           - name: Linux x64
             platform: ubuntu-latest
-            artifact: plyforge-linux-x64
+            artifact: scanforge-linux-x64
 
     steps:
       - uses: actions/checkout@v4
@@ -113,39 +113,39 @@ jobs:
         if: runner.os == 'Linux'
         run: npx tauri build --bundles appimage
 
-      - name: Stage PlyForge.exe
+      - name: Stage ScanForge.exe
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
           New-Item -ItemType Directory -Force dist-artifacts | Out-Null
-          $built = "src-tauri/target/release/PlyForge.exe"
+          $built = "src-tauri/target/release/ScanForge.exe"
           if (-not (Test-Path $built)) {
             # Transitional fallback while the binary rename lands.
-            $fallback = "src-tauri/target/release/plyforge-gui.exe"
+            $fallback = "src-tauri/target/release/scanforge-gui.exe"
             if (Test-Path $fallback) {
-              Write-Warning "Built binary is still named plyforge-gui.exe - staging it as PlyForge.exe"
+              Write-Warning "Built binary is still named scanforge-gui.exe - staging it as ScanForge.exe"
               $built = $fallback
             } else {
               Get-ChildItem "src-tauri/target/release/*.exe" -ErrorAction SilentlyContinue |
                 ForEach-Object { Write-Host "found: $($_.FullName)" }
-              Write-Error "No PlyForge.exe (or plyforge-gui.exe) in src-tauri/target/release"
+              Write-Error "No ScanForge.exe (or scanforge-gui.exe) in src-tauri/target/release"
               exit 1
             }
           }
-          Copy-Item $built "dist-artifacts/PlyForge.exe"
+          Copy-Item $built "dist-artifacts/ScanForge.exe"
           Get-ChildItem dist-artifacts
 
       # The exe must carry its embedded icon + version resources
       # (tauri-build embeds them from tauri.conf.json: bundle.icon
       # .ico, version, productName, bundle.publisher,
       # bundle.copyright). Verify instead of assuming.
-      - name: Verify PlyForge.exe icon and version resources
+      - name: Verify ScanForge.exe icon and version resources
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          $exe = (Resolve-Path "dist-artifacts/PlyForge.exe").Path
+          $exe = (Resolve-Path "dist-artifacts/ScanForge.exe").Path
           $config = Get-Content "src-tauri/tauri.conf.json" -Raw | ConvertFrom-Json
           $version = $config.version
           $info = (Get-Item $exe).VersionInfo
@@ -154,8 +154,8 @@ jobs:
           Write-Host "ProductVersion: $($info.ProductVersion)"
           Write-Host "CompanyName:    $($info.CompanyName)"
           Write-Host "LegalCopyright: $($info.LegalCopyright)"
-          if ($info.ProductName -ne "PlyForge") {
-            Write-Error "VersionInfo ProductName is '$($info.ProductName)', expected 'PlyForge'"
+          if ($info.ProductName -ne "ScanForge") {
+            Write-Error "VersionInfo ProductName is '$($info.ProductName)', expected 'ScanForge'"
             exit 1
           }
           if (-not $info.FileVersion.StartsWith($version)) {
@@ -194,7 +194,7 @@ jobs:
           try {
             $icon = [PeResource]::FindResource($module, [IntPtr]32512, [IntPtr]14)
             if ($icon -eq [IntPtr]::Zero) {
-              Write-Error "PlyForge.exe has no embedded application icon resource (RT_GROUP_ICON 32512)"
+              Write-Error "ScanForge.exe has no embedded application icon resource (RT_GROUP_ICON 32512)"
               exit 1
             }
             Write-Host "Embedded application icon resource present"
@@ -202,23 +202,23 @@ jobs:
             [void][PeResource]::FreeLibrary($module)
           }
 
-      # Dual-mode smoke test: PlyForge.exe is a GUI-subsystem binary,
-      # so a plain `& .\PlyForge.exe -?` in pwsh neither waits reliably
+      # Dual-mode smoke test: ScanForge.exe is a GUI-subsystem binary,
+      # so a plain `& .\ScanForge.exe -?` in pwsh neither waits reliably
       # nor captures output. Start-Process with redirected standard
       # handles + an explicit wait (with timeout, so an accidental GUI
       # launch fails instead of hanging the job) gives both the exit
       # code and the CLI output. This also proves output redirection
       # works for users piping CLI output.
-      - name: Smoke-test PlyForge.exe CLI mode
+      - name: Smoke-test ScanForge.exe CLI mode
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          $exe = (Resolve-Path "dist-artifacts/PlyForge.exe").Path
+          $exe = (Resolve-Path "dist-artifacts/ScanForge.exe").Path
           $config = Get-Content "src-tauri/tauri.conf.json" -Raw | ConvertFrom-Json
           $version = $config.version
 
-          function Invoke-PlyForge([string[]]$CliArgs) {
+          function Invoke-ScanForge([string[]]$CliArgs) {
             $outFile = [System.IO.Path]::GetTempFileName()
             $errFile = [System.IO.Path]::GetTempFileName()
             try {
@@ -227,7 +227,7 @@ jobs:
                 -NoNewWindow -PassThru
               if (-not $proc.WaitForExit(30000)) {
                 $proc.Kill()
-                throw "PlyForge.exe $($CliArgs -join ' ') did not exit within 30s (GUI launched instead of CLI?)"
+                throw "ScanForge.exe $($CliArgs -join ' ') did not exit within 30s (GUI launched instead of CLI?)"
               }
               $proc.WaitForExit()  # flush redirected output
               $output = ""
@@ -240,20 +240,20 @@ jobs:
           }
 
           function Assert-Cli([string[]]$CliArgs, [int]$WantExit, [string]$WantPattern) {
-            $result = Invoke-PlyForge $CliArgs
-            Write-Host "--- PlyForge.exe $($CliArgs -join ' ') -> exit $($result.ExitCode)"
+            $result = Invoke-ScanForge $CliArgs
+            Write-Host "--- ScanForge.exe $($CliArgs -join ' ') -> exit $($result.ExitCode)"
             Write-Host $result.Output
             if ($result.ExitCode -ne $WantExit) {
-              Write-Error "PlyForge.exe $($CliArgs -join ' '): exit $($result.ExitCode), expected $WantExit"
+              Write-Error "ScanForge.exe $($CliArgs -join ' '): exit $($result.ExitCode), expected $WantExit"
               exit 1
             }
             if ($WantPattern -and $result.Output -notmatch $WantPattern) {
-              Write-Error "PlyForge.exe $($CliArgs -join ' '): output does not match /$WantPattern/"
+              Write-Error "ScanForge.exe $($CliArgs -join ' '): output does not match /$WantPattern/"
               exit 1
             }
           }
 
-          Assert-Cli @('-?') 0 'PlyForge'
+          Assert-Cli @('-?') 0 'ScanForge'
           Assert-Cli @('--version') 0 ([regex]::Escape($version))
           Assert-Cli @('--unit', 'm') 2 '(?i)did you mean'
           Assert-Cli @('no-such-file.ply', '-u', 'm') 5 'does not exist'
@@ -265,16 +265,16 @@ jobs:
       # fingerprint is verified before signing, and the signature on
       # the signed exe is verified against the same fingerprint after.
       # A missing secret FAILS the job (checked again here as defense
-      # in depth) — PlyForge.exe never ships unsigned. Self-signing is
+      # in depth) — ScanForge.exe never ships unsigned. Self-signing is
       # tamper evidence only — SmartScreen may still warn.
-      - name: Sign PlyForge.exe
+      - name: Sign ScanForge.exe
         if: runner.os == 'Windows'
         shell: pwsh
         env:
           WINDOWS_CERT_PASSWORD: ${{ secrets.WINDOWS_CERT_PASSWORD }}
         run: |
           if ([string]::IsNullOrWhiteSpace($env:WINDOWS_CERT_PASSWORD)) {
-            Write-Error "WINDOWS_CERT_PASSWORD secret is missing or empty - refusing to ship an unsigned PlyForge.exe"
+            Write-Error "WINDOWS_CERT_PASSWORD secret is missing or empty - refusing to ship an unsigned ScanForge.exe"
             exit 1
           }
           $expected = "AFFAFC91081572F081C9F0783A59595E61F4BE00D8F377CA5582DD3D52CE62B3"
@@ -287,22 +287,22 @@ jobs:
           }
           $signtool = Get-ChildItem "C:\Program Files (x86)\Windows Kits\10\bin\*\x64\signtool.exe" | Sort-Object FullName -Descending | Select-Object -First 1 -ExpandProperty FullName
           if (-not $signtool) { Write-Error "signtool.exe not found"; exit 1 }
-          $target = Get-Item "dist-artifacts/PlyForge.exe"
+          $target = Get-Item "dist-artifacts/ScanForge.exe"
           & $signtool sign /sha1 $cert.Thumbprint /fd SHA256 /tr http://timestamp.digicert.com /td SHA256 $target.FullName
           if ($LASTEXITCODE -ne 0) { Write-Error "signtool failed for $($target.FullName)"; exit 1 }
           $sig = Get-AuthenticodeSignature $target.FullName
           if (-not $sig.SignerCertificate) {
-            Write-Error "PlyForge.exe carries no Authenticode signature after signing"
+            Write-Error "ScanForge.exe carries no Authenticode signature after signing"
             exit 1
           }
           $signerSha = [System.BitConverter]::ToString($sig.SignerCertificate.GetCertHash([System.Security.Cryptography.HashAlgorithmName]::SHA256)).Replace("-", "")
           if ($signerSha -ne $expected) {
-            Write-Error "Signed PlyForge.exe does not carry the expected certificate"
+            Write-Error "Signed ScanForge.exe does not carry the expected certificate"
             exit 1
           }
-          Write-Host "Signed and verified: PlyForge.exe (signature status: $($sig.Status); self-signed, so a trust warning status is expected)"
+          Write-Host "Signed and verified: ScanForge.exe (signature status: $($sig.Status); self-signed, so a trust warning status is expected)"
 
-      - name: Stage, verify, and smoke-test PlyForge.AppImage
+      - name: Stage, verify, and smoke-test ScanForge.AppImage
         if: runner.os == 'Linux'
         run: |
           set -euo pipefail
@@ -314,12 +314,12 @@ jobs:
             ls -la src-tauri/target/release/bundle/appimage/ || true
             exit 1
           fi
-          cp "${appimages[0]}" dist-artifacts/PlyForge.AppImage
-          chmod +x dist-artifacts/PlyForge.AppImage
+          cp "${appimages[0]}" dist-artifacts/ScanForge.AppImage
+          chmod +x dist-artifacts/ScanForge.AppImage
           ls -la dist-artifacts
 
           VERSION=$(python3 -c "import json; print(json.load(open('src-tauri/tauri.conf.json'))['version'])")
-          APP="$GITHUB_WORKSPACE/dist-artifacts/PlyForge.AppImage"
+          APP="$GITHUB_WORKSPACE/dist-artifacts/ScanForge.AppImage"
 
           # Verify the AppImage carries a desktop file and an icon.
           # --appimage-extract needs no FUSE, so this is reliable on
@@ -349,18 +349,18 @@ jobs:
             shift 2
             local out code
             out=$(timeout 60 "$APP" --appimage-extract-and-run "$@" 2>&1) && code=0 || code=$?
-            echo "--- PlyForge.AppImage $* -> exit $code"
+            echo "--- ScanForge.AppImage $* -> exit $code"
             echo "$out"
             if [ "$code" -ne "$want_exit" ]; then
-              echo "FAIL: PlyForge.AppImage $*: exit $code, expected $want_exit"
+              echo "FAIL: ScanForge.AppImage $*: exit $code, expected $want_exit"
               exit 1
             fi
             if [ -n "$want_pattern" ] && ! printf '%s' "$out" | grep -qiE -- "$want_pattern"; then
-              echo "FAIL: PlyForge.AppImage $*: output does not match /$want_pattern/"
+              echo "FAIL: ScanForge.AppImage $*: output does not match /$want_pattern/"
               exit 1
             fi
           }
-          expect 0 'plyforge' '-?'
+          expect 0 'scanforge' '-?'
           expect 0 "${VERSION//./\\.}" --version
           expect 2 'did you mean' --unit m
           expect 5 'does not exist' no-such-file.ply -u m
@@ -395,17 +395,17 @@ jobs:
           path: release-assets
           merge-multiple: true
 
-      # The release carries exactly PlyForge.exe + PlyForge.AppImage
+      # The release carries exactly ScanForge.exe + ScanForge.AppImage
       # from this workflow; the macOS DMG is attached separately by
       # macos.yml when it lands.
       - name: Assert release assets
         run: |
           ls -la release-assets
-          test -f release-assets/PlyForge.exe
-          test -f release-assets/PlyForge.AppImage
+          test -f release-assets/ScanForge.exe
+          test -f release-assets/ScanForge.AppImage
           count=$(find release-assets -type f | wc -l)
           if [ "$count" -ne 2 ]; then
-            echo "Expected exactly 2 release assets (PlyForge.exe, PlyForge.AppImage), found $count"
+            echo "Expected exactly 2 release assets (ScanForge.exe, ScanForge.AppImage), found $count"
             exit 1
           fi
 
@@ -415,43 +415,45 @@ jobs:
           files: release-assets/*
           generate_release_notes: true
           body: |
-            PlyForge converts PLY mesh / point-cloud files to AutoCAD DXF
+            ScanForge converts PLY mesh / point-cloud files to AutoCAD DXF
             and generates the six principal orthogonal views (PNG + DXF).
 
             Each download is a single dual-mode file: open it normally
             for the graphical app, or run it from a terminal with
-            arguments for the command-line interface. `PlyForge -?`
+            arguments for the command-line interface. `ScanForge -?`
             (or `--help`) prints the full CLI help.
 
-            - **Windows — `PlyForge.exe`**: no installer; just download
-              and run. From a terminal: `.\PlyForge.exe -?`. Requires
+            - **Windows — `ScanForge.exe`**: no installer; just download
+              and run. From a terminal: `.\ScanForge.exe -?`. Requires
               the Microsoft Edge WebView2 runtime (preinstalled on
               Windows 11 and most Windows 10 systems; if the GUI does
               not open, install WebView2 from Microsoft). The exe is
               signed with a self-signed certificate, so SmartScreen
               may warn on first run.
-            - **Linux — `PlyForge.AppImage`**: `chmod +x
-              PlyForge.AppImage`, then `./PlyForge.AppImage` for the
-              GUI or `./PlyForge.AppImage -?` for the CLI. Needs FUSE;
-              without it, use `./PlyForge.AppImage
+            - **Linux — `ScanForge.AppImage`**: `chmod +x
+              ScanForge.AppImage`, then `./ScanForge.AppImage` for the
+              GUI or `./ScanForge.AppImage -?` for the CLI. Needs FUSE;
+              without it, use `./ScanForge.AppImage
               --appimage-extract-and-run -?`.
             - **macOS — DMG** (attached when the macOS build lands):
-              open the DMG and drag PlyForge to Applications. CLI:
-              `/Applications/PlyForge.app/Contents/MacOS/PlyForge -?`.
-            - **Web**: https://wf-robot-muse.github.io/plyforge/
+              open the DMG and drag ScanForge to Applications. CLI:
+              `/Applications/ScanForge.app/Contents/MacOS/ScanForge -?`.
+            - **Web**: https://wf-robot-muse.github.io/scanforge/
             - **Test files**: known-size models (house mesh/points,
               rotated box, 10 ft cube) with expected dimensions and
               view markers are in `examples/test-files/` in the repo;
               see its README for check commands.
 
-            New in v0.5.0: output execution history and upload
-            cleanup. The Output button opens a history of every
-            Convert / Generate Views run (newest first, current run
-            pinned live, full log per run), persisted across
-            restarts with capped size and Clear history. After a
-            file succeeds it leaves the upload box and its memory
-            is released; failed files stay for retry. Includes the
-            v0.4.3 DXF fixes verified in AutoCAD 2027.
+            New in v1.0.0 — ScanForge (formerly PlyForge): everything
+            DXF can carry is converted (face color, alpha,
+            classification/material layers, scalar fields and IDs as
+            XDATA, UVs, edges, texture MATERIAL + image, header
+            metadata), and every job creates a folder —
+            <name>_scanforge/ or <name>_views/ — containing all
+            destination files plus scanforge-report.txt. New S logo
+            and branding throughout; CLI is `scanforge`, -o names
+            the output root for job folders. Web downloads the job
+            folder as one ZIP.
 
             Units: `-u m` labels, `-u m:ft` scales; files that
             declare units in header comments need no `-u`. See the

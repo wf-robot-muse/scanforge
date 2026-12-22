@@ -1,0 +1,19 @@
+[package]
+name = "scanforge-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "ScanForge command-line interface as a library (dual-mode binary dispatch) plus a standalone test binary: PLY (mesh and point cloud) to AutoCAD DXF and orthogonal views."
+repository.workspace = true
+
+[lib]
+name = "scanforge_cli"
+path = "src/lib.rs"
+
+[[bin]]
+name = "scanforge"
+path = "src/main.rs"
+
+[dependencies]
+scanforge-core = { path = "../scanforge-core" }

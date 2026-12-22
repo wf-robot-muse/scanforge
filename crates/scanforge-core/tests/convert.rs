@@ -1,4 +1,4 @@
-//! Integration tests for the PlyForge engine: real PLY fixtures (ASCII
+//! Integration tests for the ScanForge engine: real PLY fixtures (ASCII
 //! and binary, mesh and point cloud) converted end to end, with the DXF
 //! output parsed back and checked structurally — entity counts, units
 //! labelling vs. scaling, reduction, resume, and descriptive errors.
@@ -6,7 +6,7 @@
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use plyforge_core::{
+use scanforge_core::{
     convert_bytes, convert_file, inspect_bytes, ConvertOptions, ErrorKind, Mode, NullSink,
     Progress, ProgressSink, Reduce, Unit, Units,
 };
@@ -15,7 +15,7 @@ static COUNTER: AtomicUsize = AtomicUsize::new(0);
 
 fn temp_dir(name: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!(
-        "plyforge-test-{}-{}-{}",
+        "scanforge-test-{}-{}-{}",
         std::process::id(),
         name,
         COUNTER.fetch_add(1, Ordering::SeqCst)
@@ -378,7 +378,7 @@ fn resume_after_interruption_matches_uninterrupted() {
     assert_eq!(err.kind, ErrorKind::Cancelled);
     assert!(!output.exists(), "no finished-looking output after cancel");
     assert!(
-        dir.join("grid.dxf.plyforge-checkpoint.json").exists()
+        dir.join("grid.dxf.scanforge-checkpoint.json").exists()
             || dir.join("grid.dxf.partial").exists(),
         "resume state kept"
     );
@@ -388,7 +388,7 @@ fn resume_after_interruption_matches_uninterrupted() {
     assert!(output.exists());
     let resumed_bytes = std::fs::read(&output).unwrap();
     assert!(
-        !dir.join("grid.dxf.plyforge-checkpoint.json").exists(),
+        !dir.join("grid.dxf.scanforge-checkpoint.json").exists(),
         "checkpoint cleaned up after success"
     );
     assert!(!dir.join("grid.dxf.partial").exists());
@@ -484,7 +484,7 @@ fn inspect_reports_declared_units() {
 /// (v0.4.2: v0.4.1's hand-completed skeleton with a 34-variable
 /// HEADER still opened black in AutoCAD 2027 for mesh/view DXFs,
 /// while identical entities in a reference library's skeleton
-/// opened). Every DXF PlyForge writes — mesh, point cloud, views —
+/// opened). Every DXF ScanForge writes — mesh, point cloud, views —
 /// must carry the full 250-variable HEADER, all sections/tables,
 /// the reference table/object inventory, unique handles with
 /// $HANDSEED exactly one past the largest, owner + subclass markers
@@ -582,7 +582,7 @@ fn assert_complete_dxf_skeleton(pairs: &[(i32, String)], ext_min: [f64; 3], ext_
             "HEADER {var} present"
         );
     }
-    for appid in ["ACAD", "HATCHBACKGROUNDCOLOR", "PLYFORGE"] {
+    for appid in ["ACAD", "HATCHBACKGROUNDCOLOR", "SCANFORGE"] {
         assert!(
             pairs.iter().any(|(c, v)| *c == 2 && v == appid),
             "APPID {appid} present"

@@ -16,7 +16,7 @@
 //!   honestly (clustering is approximate by nature).
 //!
 //! **Resume.** Output is written to `<output>.partial` beside the final
-//! destination, with a `<output>.plyforge-checkpoint.json` recording the
+//! destination, with a `<output>.scanforge-checkpoint.json` recording the
 //! input identity (path, size, mtime, header hash), the options, the
 //! next record index, the input byte offset, and the durable output byte
 //! count. Checkpoints are written at chunk boundaries after flushing. A
@@ -36,9 +36,9 @@ use std::fs::File;
 use std::io::{BufWriter, Cursor, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
-use crate::dxf::{self, CountingWriter, PolyfaceFace, MAX_POLYFACE_VERTICES};
+use crate::dxf::{self, CountingWriter, EntityExtras, PolyfaceFace, MAX_POLYFACE_VERTICES};
 use crate::error::{input_io_error, output_io_error, ErrorKind, PlyError, Result};
-use crate::ply::{Face, PlyReader, Source, Vertex};
+use crate::ply::{is_layer_property, Face, PlyReader, ScalarValue, Source, Vertex};
 use crate::units::Units;
 
 /// Wall-clock timer. `std::time::Instant` panics on
@@ -314,6 +314,18 @@ pub struct Summary {
     pub notes: Vec<String>,
     /// Wall-clock seconds for the conversion.
     pub elapsed_secs: f64,
+    /// Edge LINE entities written (PLY `edge` element).
+    pub edges_out: u64,
+    /// DXF layers created for classification/material/edges.
+    pub layers: Vec<String>,
+    /// What was converted beyond geometry (face colors, alpha,
+    /// scalar fields to XDATA, texture MATERIAL, ...), for the
+    /// job report.
+    pub converted: Vec<String>,
+    /// Texture image named by the PLY header, if any.
+    pub texture_file: Option<String>,
+    /// Header comment/obj_info lines (drawing metadata).
+    pub header_comments: Vec<String>,
 }
 
 /// Header facts for file lists / inspect displays, without converting.
@@ -409,18 +421,50 @@ pub fn inspect_bytes(bytes: &[u8], label: &str) -> Result<HeaderInfo> {
 // where the input already lives in RAM by definition.
 // ---------------------------------------------------------------------------
 
-/// One spilled vertex: position + packed color (0 = no color, otherwise
-/// 0xFF_RR_GG_BB). Fixed 32-byte record on disk.
-#[derive(Debug, Clone, Copy, Default)]
+/// Max per-vertex scalar fields carried through the mesh spill
+/// (points stream directly and have no cap). Fields beyond this are
+/// named in the report.
+const MAX_SPILL_EXTRAS: usize = 8;
+/// Spill record size: xyz(24) color(4) alpha(4) uv(16) extras(64)
+/// layer-value(8) + padding.
+const SPILL_RECORD: usize = 128;
+
+/// One spilled vertex: position, packed color, alpha, UV, up to
+/// [`MAX_SPILL_EXTRAS`] scalar-field values, and the
+/// classification/material value used for layer assignment.
+#[derive(Debug, Clone, Copy)]
 struct SpillVertex {
     x: f64,
     y: f64,
     z: f64,
     color: u32,
+    alpha: Option<u8>,
+    uv: Option<[f64; 2]>,
+    extras: [f64; MAX_SPILL_EXTRAS],
+    layer_value: Option<f64>,
+}
+
+impl Default for SpillVertex {
+    fn default() -> Self {
+        SpillVertex {
+            x: 0.0,
+            y: 0.0,
+            z: 0.0,
+            color: 0,
+            alpha: None,
+            uv: None,
+            extras: [f64::NAN; MAX_SPILL_EXTRAS],
+            layer_value: None,
+        }
+    }
 }
 
 impl SpillVertex {
     fn from_vertex(v: &Vertex) -> Self {
+        let mut extras = [f64::NAN; MAX_SPILL_EXTRAS];
+        for (i, (_, value)) in v.extras.iter().take(MAX_SPILL_EXTRAS).enumerate() {
+            extras[i] = value.as_f64();
+        }
         SpillVertex {
             x: v.x,
             y: v.y,
@@ -429,6 +473,10 @@ impl SpillVertex {
                 Some([r, g, b]) => 0xFF00_0000 | ((r as u32) << 16) | ((g as u32) << 8) | b as u32,
                 None => 0,
             },
+            alpha: v.alpha,
+            uv: v.uv,
+            extras,
+            layer_value: v.layer_value().map(|(_, value)| value.as_f64()),
         }
     }
 
@@ -444,22 +492,52 @@ impl SpillVertex {
         }
     }
 
-    fn encode(&self, out: &mut [u8; 32]) {
+    fn encode(&self, out: &mut [u8; SPILL_RECORD]) {
+        out.fill(0);
         out[0..8].copy_from_slice(&self.x.to_le_bytes());
         out[8..16].copy_from_slice(&self.y.to_le_bytes());
         out[16..24].copy_from_slice(&self.z.to_le_bytes());
         out[24..28].copy_from_slice(&self.color.to_le_bytes());
-        out[28..32].copy_from_slice(&0u32.to_le_bytes());
+        out[28..32].copy_from_slice(&self.alpha.map(|a| a as i32).unwrap_or(-1).to_le_bytes());
+        let (u, v) = self
+            .uv
+            .map(|uv| (uv[0], uv[1]))
+            .unwrap_or((f64::NAN, f64::NAN));
+        out[32..40].copy_from_slice(&u.to_le_bytes());
+        out[40..48].copy_from_slice(&v.to_le_bytes());
+        for (i, value) in self.extras.iter().enumerate() {
+            out[48 + i * 8..56 + i * 8].copy_from_slice(&value.to_le_bytes());
+        }
+        out[112..120].copy_from_slice(&self.layer_value.unwrap_or(f64::NAN).to_le_bytes());
     }
 
     fn decode(bytes: &[u8]) -> Self {
         let f =
             |range: std::ops::Range<usize>| f64::from_le_bytes(bytes[range].try_into().unwrap());
+        let alpha_raw = i32::from_le_bytes(bytes[28..32].try_into().unwrap());
+        let (u, v) = (f(32..40), f(40..48));
+        let mut extras = [f64::NAN; MAX_SPILL_EXTRAS];
+        for (i, slot) in extras.iter_mut().enumerate() {
+            *slot = f(48 + i * 8..56 + i * 8);
+        }
+        let layer = f(112..120);
         SpillVertex {
             x: f(0..8),
             y: f(8..16),
             z: f(16..24),
             color: u32::from_le_bytes(bytes[24..28].try_into().unwrap()),
+            alpha: if alpha_raw < 0 {
+                None
+            } else {
+                Some(alpha_raw as u8)
+            },
+            uv: if u.is_nan() && v.is_nan() {
+                None
+            } else {
+                Some([u, v])
+            },
+            extras,
+            layer_value: if layer.is_nan() { None } else { Some(layer) },
         }
     }
 }
@@ -490,7 +568,7 @@ impl Spill {
             file,
             path,
             count: 0,
-            write_buf: Vec::with_capacity(CHUNK * 32),
+            write_buf: Vec::with_capacity(CHUNK * SPILL_RECORD),
         })
     }
 
@@ -506,11 +584,11 @@ impl Spill {
                 count,
                 write_buf,
             } => {
-                let mut record = [0u8; 32];
+                let mut record = [0u8; SPILL_RECORD];
                 vertex.encode(&mut record);
                 write_buf.extend_from_slice(&record);
                 *count += 1;
-                if write_buf.len() >= CHUNK * 32 {
+                if write_buf.len() >= CHUNK * SPILL_RECORD {
                     file.write_all(write_buf).map_err(|e| {
                         output_io_error(&format!("temporary file \"{}\"", path.display()), &e)
                     })?;
@@ -546,8 +624,8 @@ impl Spill {
         match self {
             Spill::Memory(vec) => Ok(vec[index as usize]),
             Spill::File { file, path, .. } => {
-                let mut record = [0u8; 32];
-                file.seek(SeekFrom::Start(index as u64 * 32))
+                let mut record = [0u8; SPILL_RECORD];
+                file.seek(SeekFrom::Start(index as u64 * SPILL_RECORD as u64))
                     .and_then(|_| file.read_exact(&mut record))
                     .map_err(|e| {
                         output_io_error(&format!("temporary file \"{}\"", path.display()), &e)
@@ -574,14 +652,15 @@ impl Spill {
                 })?;
                 let total = *count;
                 let mut index = 0u64;
-                let mut buf = vec![0u8; CHUNK * 32];
+                let mut buf = vec![0u8; CHUNK * SPILL_RECORD];
                 while index < total {
-                    let want = ((total - index).min(CHUNK as u64) as usize) * 32;
+                    let want = ((total - index).min(CHUNK as u64) as usize) * SPILL_RECORD;
                     file.read_exact(&mut buf[..want]).map_err(|e| {
                         output_io_error(&format!("temporary file \"{}\"", path.display()), &e)
                     })?;
-                    for i in 0..want / 32 {
-                        let vertex = SpillVertex::decode(&buf[i * 32..(i + 1) * 32]);
+                    for i in 0..want / SPILL_RECORD {
+                        let vertex =
+                            SpillVertex::decode(&buf[i * SPILL_RECORD..(i + 1) * SPILL_RECORD]);
                         visit(index, &vertex)?;
                         index += 1;
                     }
@@ -701,6 +780,8 @@ struct Checkpoint {
     faces_out: u64,
     points_out: u64,
     vertices_out: u64,
+    /// DXF handles allocated to entities so far (resume allocator).
+    handles_out: u64,
     /// Geometry bounds written so far (for DXF extents/viewport
     /// framing after resume); `None` before any entity is written.
     bounds: Option<([f64; 3], [f64; 3])>,
@@ -709,7 +790,7 @@ struct Checkpoint {
 impl Checkpoint {
     fn to_json(&self) -> String {
         format!(
-            "{{\n  \"plyforge_checkpoint\": 3,\n  \"input_path\": {},\n  \"input_size\": {},\n  \"input_mtime_secs\": {},\n  \"header_hash\": {},\n  \"options\": {},\n  \"stage\": {},\n  \"next_index\": {},\n  \"input_offset\": {},\n  \"output_bytes\": {},\n  \"entities_out\": {},\n  \"faces_out\": {},\n  \"points_out\": {},\n  \"vertices_out\": {},\n  \"bounds_valid\": {},\n  \"bounds_min_x\": {},\n  \"bounds_min_y\": {},\n  \"bounds_min_z\": {},\n  \"bounds_max_x\": {},\n  \"bounds_max_y\": {},\n  \"bounds_max_z\": {}\n}}\n",
+            "{{\n  \"scanforge_checkpoint\": 4,\n  \"input_path\": {},\n  \"input_size\": {},\n  \"input_mtime_secs\": {},\n  \"header_hash\": {},\n  \"options\": {},\n  \"stage\": {},\n  \"next_index\": {},\n  \"input_offset\": {},\n  \"output_bytes\": {},\n  \"entities_out\": {},\n  \"faces_out\": {},\n  \"points_out\": {},\n  \"vertices_out\": {},\n  \"handles_out\": {},\n  \"bounds_valid\": {},\n  \"bounds_min_x\": {},\n  \"bounds_min_y\": {},\n  \"bounds_min_z\": {},\n  \"bounds_max_x\": {},\n  \"bounds_max_y\": {},\n  \"bounds_max_z\": {}\n}}\n",
             json_string(&self.input_path),
             self.input_size,
             self.input_mtime_secs,
@@ -723,6 +804,7 @@ impl Checkpoint {
             self.faces_out,
             self.points_out,
             self.vertices_out,
+            self.handles_out,
             if self.bounds.is_some() { 1 } else { 0 },
             crate::dxf::format_coord(self.bounds.map(|b| b.0[0]).unwrap_or(0.0)),
             crate::dxf::format_coord(self.bounds.map(|b| b.0[1]).unwrap_or(0.0)),
@@ -748,6 +830,7 @@ impl Checkpoint {
             faces_out: json_get_u64(text, "faces_out")?,
             points_out: json_get_u64(text, "points_out")?,
             vertices_out: json_get_u64(text, "vertices_out")?,
+            handles_out: json_get_u64(text, "handles_out").unwrap_or(0),
             bounds: match json_get_u64(text, "bounds_valid")? {
                 0 => None,
                 _ => Some((
@@ -845,13 +928,13 @@ fn json_get_f64(text: &str, key: &str) -> Option<f64> {
 /// exact match so two different conversions never mix.
 fn options_fingerprint(options: &ConvertOptions) -> String {
     format!(
-        // dxf=4: entity-level writer fixes (v0.4.3) — polyface VERTEX
+        // dxf=5: entity-level writer fixes (v0.4.3) — polyface VERTEX
         // records owned by their POLYLINE, face-record subclass
         // corrected, layer 0 always declared. A partial file from an
         // older writer must never be resumed onto (its entities carry
         // the defects AutoCAD 2027 rejected), so the fingerprint
         // change forces a clean restart instead.
-        "mode={};units={}:{};reduce={};dxf=4",
+        "mode={};units={}:{};reduce={};dxf=5",
         options.mode.name(),
         options.units.source.symbol(),
         options.units.target.symbol(),
@@ -867,13 +950,13 @@ fn partial_path(output: &Path) -> PathBuf {
     sibling_with_suffix(output, ".partial")
 }
 fn checkpoint_path(output: &Path) -> PathBuf {
-    sibling_with_suffix(output, ".plyforge-checkpoint.json")
+    sibling_with_suffix(output, ".scanforge-checkpoint.json")
 }
 fn spill_path(output: &Path) -> PathBuf {
-    sibling_with_suffix(output, ".plyforge-spill")
+    sibling_with_suffix(output, ".scanforge-spill")
 }
 fn remap_path(output: &Path) -> PathBuf {
-    sibling_with_suffix(output, ".plyforge-remap")
+    sibling_with_suffix(output, ".scanforge-remap")
 }
 
 fn sibling_with_suffix(output: &Path, suffix: &str) -> PathBuf {
@@ -899,6 +982,7 @@ struct CheckpointState {
     faces_out: u64,
     points_out: u64,
     vertices_out: u64,
+    handles_out: u64,
     bounds: Option<([f64; 3], [f64; 3])>,
 }
 
@@ -911,6 +995,7 @@ struct ResumeState {
     faces_out: u64,
     points_out: u64,
     vertices_out: u64,
+    handles_out: u64,
     bounds: Option<([f64; 3], [f64; 3])>,
 }
 
@@ -938,7 +1023,7 @@ fn plan(
                         "{label} is a point cloud ({} vertices, no faces), but \
                          --mode mesh was requested. There are no faces to write as a \
                          mesh. Use --mode point, or --mode auto (the default) to let \
-                         PlyForge detect it.",
+                         ScanForge detect it.",
                         thousands(header.vertex_count())
                     ),
                 ));
@@ -952,7 +1037,7 @@ fn plan(
                     format!(
                         "{label} is a mesh ({} vertices, {} faces), but --mode point \
                          was requested. Converting it as points would silently discard \
-                         all {} faces, so PlyForge refuses. Use --mode mesh, or \
+                         all {} faces, so ScanForge refuses. Use --mode mesh, or \
                          --mode auto (the default).",
                         thousands(header.vertex_count()),
                         thousands(header.face_count()),
@@ -1032,6 +1117,206 @@ fn cancelled_error() -> PlyError {
     )
 }
 
+/// Cap on classification/material layers created in one drawing.
+const MAX_LAYERS: usize = 512;
+
+/// Layer name for a classification/material value, e.g.
+/// `CLASSIFICATION_2`, `MATERIAL_7`.
+fn layer_name(prop: &str, value: ScalarValue) -> String {
+    let prefix = match prop {
+        "classification" | "class" => "CLASSIFICATION",
+        _ => "MATERIAL",
+    };
+    let v = value.as_f64();
+    let text = if v == v.trunc() && v.abs() < 1e15 {
+        format!("{}", v as i64)
+    } else {
+        format!("{v}")
+    };
+    dxf::sanitize_layer(&format!("{prefix}_{text}"))
+}
+
+/// Format a scalar field value for XDATA.
+fn xdata_value(value: ScalarValue) -> String {
+    match value {
+        ScalarValue::Int(i) => i.to_string(),
+        ScalarValue::Float(f) => crate::dxf::format_coord(f),
+    }
+}
+
+/// XDATA pairs from extras + UV.
+fn extras_xdata(extras: &[(String, ScalarValue)], uv: Option<[f64; 2]>) -> Vec<(String, String)> {
+    let mut out: Vec<(String, String)> = extras
+        .iter()
+        .map(|(n, v)| (n.clone(), xdata_value(*v)))
+        .collect();
+    if let Some([u, v]) = uv {
+        out.push(("u".into(), crate::dxf::format_coord(u)));
+        out.push(("v".into(), crate::dxf::format_coord(v)));
+    }
+    out
+}
+
+/// Discover classification/material layers by pre-scanning the
+/// relevant element (only when such a property exists; deterministic,
+/// so resume rebuilds the identical layer table). Returns layer
+/// names in first-seen order, capped at [`MAX_LAYERS`].
+fn discover_layers<R: Read + Seek>(
+    reader: &mut PlyReader<R>,
+    mode_used: Mode,
+) -> Result<Vec<String>> {
+    let header = reader.header.clone();
+    let has_layer_prop = |element_index: usize| {
+        header.elements[element_index]
+            .properties
+            .iter()
+            .any(|p| is_layer_property(p.name()))
+    };
+    let mut layers: Vec<String> = Vec::new();
+    let push = |name: String, layers: &mut Vec<String>| {
+        if !layers.contains(&name) && layers.len() < MAX_LAYERS {
+            layers.push(name);
+        }
+    };
+    match mode_used {
+        Mode::Point => {
+            if has_layer_prop(header.vertex_element) {
+                reader.seek_element(header.vertex_element, 0)?;
+                let mut chunk: Vec<Vertex> = Vec::new();
+                loop {
+                    let read = reader.read_vertex_chunk(&mut chunk, CHUNK)?;
+                    if read == 0 {
+                        break;
+                    }
+                    for vertex in &chunk {
+                        if let Some((prop, value)) = vertex.layer_value() {
+                            push(layer_name(&prop, value), &mut layers);
+                        }
+                    }
+                }
+            }
+        }
+        Mode::Mesh => {
+            if let Some(face_element) = header.face_element {
+                if has_layer_prop(face_element) {
+                    reader.seek_element(face_element, 0)?;
+                    let mut chunk: Vec<Face> = Vec::new();
+                    loop {
+                        let read = reader.read_face_chunk(&mut chunk, CHUNK)?;
+                        if read == 0 {
+                            break;
+                        }
+                        for face in &chunk {
+                            if let Some((prop, value)) = face.layer_value() {
+                                push(layer_name(&prop, value), &mut layers);
+                            }
+                        }
+                    }
+                }
+            }
+            // Vertex classification on a mesh: faces inherit the layer
+            // of their first corner; discover from vertices too.
+            if layers.is_empty() && has_layer_prop(header.vertex_element) {
+                reader.seek_element(header.vertex_element, 0)?;
+                let mut chunk: Vec<Vertex> = Vec::new();
+                loop {
+                    let read = reader.read_vertex_chunk(&mut chunk, CHUNK)?;
+                    if read == 0 {
+                        break;
+                    }
+                    for vertex in &chunk {
+                        if let Some((prop, value)) = vertex.layer_value() {
+                            push(layer_name(&prop, value), &mut layers);
+                        }
+                    }
+                }
+            }
+        }
+        Mode::Auto => {}
+    }
+    if header.edge_element().is_some() {
+        push("EDGES".to_string(), &mut layers);
+    }
+    Ok(layers)
+}
+
+/// True when faces/vertices carry per-face or per-vertex data a
+/// polyface cannot express (face color/alpha/extras/texcoords, or
+/// vertex alpha/UV/extras) — those meshes write 3DFACE entities.
+fn mesh_needs_3dface(header: &crate::ply::Header) -> bool {
+    if header.has_face_color() {
+        return true;
+    }
+    let vertex = &header.elements[header.vertex_element];
+    let vertex_extra = vertex.properties.iter().any(|p| {
+        matches!(
+            p.name(),
+            "alpha" | "diffuse_alpha" | "u" | "v" | "s" | "t" | "texture_u" | "texture_v"
+        ) || (matches!(p, crate::ply::Property::Scalar { .. })
+            && !crate::ply::is_reserved_property(p.name()))
+    });
+    if vertex_extra {
+        return true;
+    }
+    if let Some(face_element) = header.face_element {
+        let face = &header.elements[face_element];
+        return face.properties.iter().any(|p| {
+            matches!(
+                p.name(),
+                "alpha" | "diffuse_alpha" | "texcoord" | "texture_coords"
+            ) || (matches!(p, crate::ply::Property::Scalar { .. })
+                && !crate::ply::is_reserved_property(p.name()))
+        });
+    }
+    false
+}
+
+/// Human list of everything converted beyond geometry, for the
+/// summary and job report.
+fn converted_notes(header: &crate::ply::Header, layers: &[String]) -> Vec<String> {
+    let mut out = Vec::new();
+    if header.has_vertex_color() {
+        out.push("vertex true color".to_string());
+    }
+    if header.has_face_color() {
+        out.push("face true color (3DFACE)".to_string());
+    }
+    let has_alpha = header.elements.iter().any(|el| {
+        el.properties
+            .iter()
+            .any(|p| matches!(p.name(), "alpha" | "diffuse_alpha"))
+    });
+    if has_alpha {
+        out.push("alpha/transparency (DXF entity transparency)".to_string());
+    }
+    let fields = header.scalar_field_names();
+    if !fields.is_empty() {
+        out.push(format!("scalar fields to XDATA: {}", fields.join(", ")));
+    }
+    if !layers.is_empty() {
+        out.push(format!(
+            "classification/material/edge layers: {}",
+            layers.join(", ")
+        ));
+    }
+    if let Some(texture) = header.texture_file() {
+        out.push(format!(
+            "texture {texture} (MATERIAL diffuse map + image copied into the job folder; \
+             AutoCAD texture display on DXF mesh is fragile)"
+        ));
+    }
+    if header.edge_element().is_some() {
+        out.push("edge element to LINE entities on EDGES layer".to_string());
+    }
+    if !header.comments.is_empty() {
+        out.push(format!(
+            "header metadata ({} comment/obj_info lines, in report)",
+            header.comments.len()
+        ));
+    }
+    out
+}
+
 /// The shared engine. `save_checkpoint` is `None` for in-memory (web)
 /// conversions. `spill`/`remap` storage is chosen by the caller.
 #[allow(clippy::too_many_arguments)]
@@ -1065,6 +1350,11 @@ fn run_engine<R: Read + Seek, W: Write + Seek>(
         resumed,
         notes: Vec::new(),
         elapsed_secs: 0.0,
+        edges_out: 0,
+        layers: Vec::new(),
+        converted: Vec::new(),
+        texture_file: header.texture_file(),
+        header_comments: header.comments.clone(),
     };
     for dropped in header.data_dxf_cannot_carry() {
         summary
@@ -1085,22 +1375,33 @@ fn run_engine<R: Read + Seek, W: Write + Seek>(
     // already written (points: one handle each; mesh: polyline +
     // vertices + face records + SEQEND per entity), bounds restored
     // from the checkpoint.
+    // Classification/material/edge layers must be declared in the
+    // LAYER table before any entity uses them, so discover them by
+    // pre-scan (deterministic; resume rebuilds the identical table).
+    let layers = discover_layers(reader, mode_used)?;
+    summary.layers = layers.clone();
+    summary.converted = converted_notes(&header, &layers);
+    summary.colors_preserved = header.has_vertex_color() || header.has_face_color();
+    let layer_table: Vec<(&str, i32)> = layers.iter().map(|name| (name.as_str(), 7)).collect();
     let mut dxf_state = if resumed {
         let state = resume.as_ref().expect("resumed implies resume state");
-        let written_handles = match mode_used {
-            Mode::Point => state.points_out,
-            _ => state.vertices_out + state.faces_out + 2 * state.entities_out,
-        };
         dxf::resumed_state(
             options.units.target,
-            &[(dxf::LAYER, 7)],
-            dxf::FIRST_ENTITY_HANDLE + written_handles,
+            &layer_table,
+            dxf::FIRST_ENTITY_HANDLE + state.handles_out,
             state.bounds,
         )
     } else {
-        dxf::write_header(writer, options.units.target, None)
+        dxf::write_header_with_layers(writer, options.units.target, None, &layer_table)
             .map_err(|e| output_io_error("the output file", &e))?
     };
+    if let Some(texture) = &summary.texture_file {
+        let base = texture
+            .rsplit(['/', '\\'])
+            .next()
+            .unwrap_or(texture.as_str());
+        dxf_state.set_texture(base);
+    }
 
     // Fresh run: checkpoint immediately after the header, so even a
     // cancellation during the first pass leaves resumable state (the
@@ -1121,6 +1422,7 @@ fn run_engine<R: Read + Seek, W: Write + Seek>(
                 faces_out: 0,
                 points_out: 0,
                 vertices_out: 0,
+                handles_out: 0,
                 bounds: None,
             })?;
         }
@@ -1147,9 +1449,9 @@ fn run_engine<R: Read + Seek, W: Write + Seek>(
                 reduce_target,
                 scale,
                 &mut summary,
+                spill,
+                remap,
             )?;
-            spill.cleanup();
-            remap.cleanup();
         }
         Mode::Mesh => {
             run_mesh(
@@ -1191,6 +1493,53 @@ fn run_engine<R: Read + Seek, W: Write + Seek>(
 type CheckpointSaver<'a> = Option<&'a mut dyn FnMut(&CheckpointState) -> Result<()>>;
 type CheckpointFn = dyn FnMut(&CheckpointState, &mut CheckpointSaver) -> Result<()>;
 
+/// Write the PLY `edge` element as LINE entities on the EDGES layer.
+/// Vertex positions come from the spill (both pipelines spill when an
+/// edge element exists).
+fn write_edges<R: Read + Seek, W: Write>(
+    reader: &mut PlyReader<R>,
+    writer: &mut CountingWriter<W>,
+    dxf_state: &mut dxf::DxfState,
+    spill: &mut Spill,
+    scale: f64,
+    summary: &mut Summary,
+) -> Result<()> {
+    let Some(edge_element) = reader.header.edge_element() else {
+        return Ok(());
+    };
+    reader.seek_element(edge_element, 0)?;
+    let mut chunk: Vec<crate::ply::Edge> = Vec::new();
+    let mut edges_out = 0u64;
+    loop {
+        let read = reader.read_edge_chunk(&mut chunk, CHUNK)?;
+        if read == 0 {
+            break;
+        }
+        for edge in &chunk {
+            let a = spill.get(edge.a)?;
+            let b = spill.get(edge.b)?;
+            let extras = EntityExtras {
+                layer: Some("EDGES".to_string()),
+                alpha: edge.alpha,
+                xdata: extras_xdata(&edge.extras, None),
+            };
+            dxf::write_line_ex(
+                writer,
+                dxf_state,
+                [a.x * scale, a.y * scale, a.z * scale],
+                [b.x * scale, b.y * scale, b.z * scale],
+                edge.color,
+                &extras,
+            )
+            .map_err(|e| output_io_error("the output file", &e))?;
+            edges_out += 1;
+        }
+    }
+    summary.edges_out = edges_out;
+    summary.entities_out += edges_out;
+    Ok(())
+}
+
 /// Point-cloud pipeline: single streaming pass, stride reduction.
 #[allow(clippy::too_many_arguments)]
 fn run_points<R: Read + Seek, W: Write + Seek>(
@@ -1205,9 +1554,29 @@ fn run_points<R: Read + Seek, W: Write + Seek>(
     reduce_target: Option<u64>,
     scale: f64,
     summary: &mut Summary,
+    mut spill: Spill,
+    remap: Remap,
 ) -> Result<()> {
     let label = reader.label().to_string();
     let total = reader.header.vertex_count();
+    let has_edges = reader.header.edge_element().is_some();
+    // Edges need vertex positions after the point pass; spill them.
+    // On resume the spill is rebuilt by a pre-pass (scratch, like mesh).
+    if has_edges {
+        let vertex_element = reader.header.vertex_element;
+        reader.seek_element(vertex_element, 0)?;
+        let mut spill_chunk: Vec<Vertex> = Vec::with_capacity(CHUNK);
+        loop {
+            let read = reader.read_vertex_chunk(&mut spill_chunk, CHUNK)?;
+            if read == 0 {
+                break;
+            }
+            for vertex in &spill_chunk {
+                spill.push(SpillVertex::from_vertex(vertex))?;
+            }
+        }
+        spill.finish_writing()?;
+    }
     let vertex_element = reader.header.vertex_element;
     let (start_index, mut points_out, mut entities_out) = match &resume {
         Some(state) => {
@@ -1243,11 +1612,20 @@ fn run_points<R: Read + Seek, W: Write + Seek>(
             let keep_this = ((index as u128 + 1) * keep as u128) / total as u128
                 > (index as u128 * keep as u128) / total as u128;
             if keep_this {
-                dxf::write_point(
+                let extras = EntityExtras {
+                    layer: vertex
+                        .layer_value()
+                        .map(|(prop, value)| layer_name(&prop, value))
+                        .filter(|name| summary.layers.contains(name)),
+                    alpha: vertex.alpha,
+                    xdata: extras_xdata(&vertex.extras, vertex.uv),
+                };
+                dxf::write_point_ex(
                     writer,
                     dxf_state,
                     [vertex.x * scale, vertex.y * scale, vertex.z * scale],
                     vertex.color,
+                    &extras,
                 )
                 .map_err(|e| output_io_error("the output file", &e))?;
                 points_out += 1;
@@ -1268,6 +1646,7 @@ fn run_points<R: Read + Seek, W: Write + Seek>(
                 faces_out: 0,
                 points_out,
                 vertices_out: points_out,
+                handles_out: dxf_state.next_handle() - dxf::FIRST_ENTITY_HANDLE,
                 bounds: dxf_state.bounds(),
             },
             save_checkpoint,
@@ -1284,6 +1663,11 @@ fn run_points<R: Read + Seek, W: Write + Seek>(
     summary.points_out = points_out;
     summary.entities_out = entities_out;
     summary.vertices_out = points_out;
+    if has_edges {
+        write_edges(reader, writer, dxf_state, &mut spill, scale, summary)?;
+    }
+    spill.cleanup();
+    remap.cleanup();
     if reduce_target.is_some() {
         summary.notes.push(format!(
             "Reduced point cloud from {} to {} points (evenly spread thinning).",
@@ -1300,6 +1684,9 @@ struct PendingFace {
     ids: [u32; 4],
     count: usize, // 3 or 4
     color: Option<[u8; 3]>,
+    alpha: Option<u8>,
+    extras: Vec<(String, ScalarValue)>,
+    texcoords: Vec<f64>,
 }
 
 /// Mesh pipeline: spill vertices, optionally cluster-simplify, stream
@@ -1382,6 +1769,16 @@ fn run_mesh<R: Read + Seek, W: Write + Seek>(
         )?;
     }
     let reducing = reduce_target.is_some();
+    let needs_3dface = mesh_needs_3dface(&reader.header);
+    let vertex_extra_names: Vec<String> = reader.header.elements[reader.header.vertex_element]
+        .properties
+        .iter()
+        .filter(|p| {
+            matches!(p, crate::ply::Property::Scalar { .. })
+                && !crate::ply::is_reserved_property(p.name())
+        })
+        .map(|p| p.name().to_string())
+        .collect();
 
     // Pass 2: faces.
     let (start_face, mut entities_out, mut faces_out, mut vertices_out) = match &resume {
@@ -1443,6 +1840,9 @@ fn run_mesh<R: Read + Seek, W: Write + Seek>(
                         ids: [tri_ids[0], tri_ids[1], tri_ids[2], 0],
                         count: 3,
                         color: face.color,
+                        alpha: face.alpha,
+                        extras: face.extras.clone(),
+                        texcoords: face.texcoords.clone(),
                     });
                 }
             } else if face.indices.len() <= 4 {
@@ -1452,6 +1852,9 @@ fn run_mesh<R: Read + Seek, W: Write + Seek>(
                     ids,
                     count: face.indices.len(),
                     color: face.color,
+                    alpha: face.alpha,
+                    extras: face.extras.clone(),
+                    texcoords: face.texcoords.clone(),
                 });
             } else {
                 // Fan-triangulate n-gons (polyface faces hold at most 4).
@@ -1460,6 +1863,9 @@ fn run_mesh<R: Read + Seek, W: Write + Seek>(
                         ids: [face.indices[0], face.indices[tri], face.indices[tri + 1], 0],
                         count: 3,
                         color: face.color,
+                        alpha: face.alpha,
+                        extras: face.extras.clone(),
+                        texcoords: face.texcoords.clone(),
                     });
                 }
             }
@@ -1475,6 +1881,9 @@ fn run_mesh<R: Read + Seek, W: Write + Seek>(
                 &clusters,
                 reducing,
                 scale,
+                needs_3dface,
+                &vertex_extra_names,
+                &summary.layers.clone(),
             )?;
             entities_out += e;
             faces_out += f;
@@ -1492,6 +1901,7 @@ fn run_mesh<R: Read + Seek, W: Write + Seek>(
                     faces_out,
                     points_out: 0,
                     vertices_out,
+                    handles_out: dxf_state.next_handle() - dxf::FIRST_ENTITY_HANDLE,
                     bounds: dxf_state.bounds(),
                 },
                 save_checkpoint,
@@ -1515,6 +1925,9 @@ fn run_mesh<R: Read + Seek, W: Write + Seek>(
             &clusters,
             reducing,
             scale,
+            needs_3dface,
+            &vertex_extra_names,
+            &summary.layers.clone(),
         )?;
         entities_out += e;
         faces_out += f;
@@ -1542,24 +1955,121 @@ fn run_mesh<R: Read + Seek, W: Write + Seek>(
             ));
         }
     }
-    if entities_out > 1 {
+    if entities_out > 1 && !needs_3dface {
         summary.notes.push(format!(
             "Mesh written as {} polyface entities (DXF polyface vertex indices are \
-             16-bit in some readers, so PlyForge caps each entity at {} vertices; \
+             16-bit in some readers, so ScanForge caps each entity at {} vertices; \
              AutoCAD shows them as one continuous mesh).",
             thousands(entities_out),
             thousands(MAX_POLYFACE_VERTICES as u64)
         ));
     }
 
+    if reader.header.edge_element().is_some() {
+        write_edges(reader, writer, dxf_state, &mut spill, scale, summary)?;
+    }
     spill.cleanup();
     remap.cleanup();
     Ok(())
 }
 
+/// Emit pending faces as individual 3DFACE entities carrying
+/// per-face color/alpha/layer/XDATA plus per-corner vertex
+/// alpha/UV/scalar fields in XDATA (v0_*, v1_*, ...).
+#[allow(clippy::too_many_arguments)]
+fn emit_3dfaces<W: Write>(
+    writer: &mut CountingWriter<W>,
+    dxf_state: &mut dxf::DxfState,
+    pending: &mut Vec<PendingFace>,
+    spill: &mut Spill,
+    clusters: &[Cluster],
+    reducing: bool,
+    scale: f64,
+    vertex_extra_names: &[String],
+    layers: &[String],
+) -> Result<(u64, u64, u64)> {
+    let mut entities = 0u64;
+    let mut vertices_written = 0u64;
+    for face in pending.iter() {
+        let mut corners: Vec<[f64; 3]> = Vec::with_capacity(face.count);
+        let mut xdata = extras_xdata(&face.extras, None);
+        if !face.texcoords.is_empty() {
+            xdata.push((
+                "texcoord".to_string(),
+                face.texcoords
+                    .iter()
+                    .map(|v| crate::dxf::format_coord(*v))
+                    .collect::<Vec<_>>()
+                    .join(" "),
+            ));
+        }
+        let mut layer: Option<String> = face
+            .extras
+            .iter()
+            .find(|(n, _)| is_layer_property(n))
+            .map(|(n, v)| layer_name(n, *v))
+            .filter(|name| layers.contains(name));
+        let mut alpha = face.alpha;
+        for (corner, id) in face.ids[..face.count].iter().enumerate() {
+            if reducing {
+                let cluster = &clusters[*id as usize];
+                corners.push([
+                    cluster.centroid[0] * scale,
+                    cluster.centroid[1] * scale,
+                    cluster.centroid[2] * scale,
+                ]);
+            } else {
+                let vertex = spill.get(*id)?;
+                corners.push([vertex.x * scale, vertex.y * scale, vertex.z * scale]);
+                if alpha.is_none() {
+                    alpha = vertex.alpha;
+                }
+                if layer.is_none() {
+                    if let Some(value) = vertex.layer_value {
+                        // Layer property name is among vertex extras.
+                        if let Some(prop) = vertex_extra_names.iter().find(|n| is_layer_property(n))
+                        {
+                            let name = layer_name(prop, ScalarValue::Float(value));
+                            if layers.contains(&name) {
+                                layer = Some(name);
+                            }
+                        }
+                    }
+                }
+                if let Some([u, v]) = vertex.uv {
+                    xdata.push((format!("v{corner}_u"), crate::dxf::format_coord(u)));
+                    xdata.push((format!("v{corner}_v"), crate::dxf::format_coord(v)));
+                }
+                for (i, name) in vertex_extra_names.iter().take(MAX_SPILL_EXTRAS).enumerate() {
+                    let value = vertex.extras[i];
+                    if value.is_finite() {
+                        xdata.push((format!("v{corner}_{name}"), crate::dxf::format_coord(value)));
+                    }
+                }
+            }
+        }
+        // Face color wins; otherwise first corner color is not
+        // applied (vertex colors on a 3DFACE would misrepresent the
+        // gradient) — vertex colors are noted in the report.
+        let extras = EntityExtras {
+            layer,
+            alpha,
+            xdata,
+        };
+        dxf::write_3dface(writer, dxf_state, &corners, face.color, &extras)
+            .map_err(|e| output_io_error("the output file", &e))?;
+        entities += 1;
+        vertices_written += face.count as u64;
+    }
+    let faces_written = pending.len() as u64;
+    pending.clear();
+    Ok((entities, faces_written, vertices_written))
+}
+
 /// Emit all pending faces as one or more polyface entities, splitting so
 /// no entity exceeds the polyface vertex cap. Returns
 /// (entities, faces, vertices) written.
+#[allow(clippy::too_many_arguments)]
 fn emit_pending<W: Write>(
     writer: &mut CountingWriter<W>,
     dxf_state: &mut dxf::DxfState,
@@ -1568,7 +2078,23 @@ fn emit_pending<W: Write>(
     clusters: &[Cluster],
     reducing: bool,
     scale: f64,
+    needs_3dface: bool,
+    vertex_extra_names: &[String],
+    layers: &[String],
 ) -> Result<(u64, u64, u64)> {
+    if needs_3dface {
+        return emit_3dfaces(
+            writer,
+            dxf_state,
+            pending,
+            spill,
+            clusters,
+            reducing,
+            scale,
+            vertex_extra_names,
+            layers,
+        );
+    }
     // Drop exact duplicate faces within this batch (common after
     // clustering merges neighboring triangles into the same triple).
     {
@@ -1825,7 +2351,7 @@ fn build_clusters(
 
     Err(PlyError::new(
         ErrorKind::Internal,
-        "Mesh simplification could not fit the target within PlyForge's memory cap \
+        "Mesh simplification could not fit the target within ScanForge's memory cap \
          even after repeated coarsening. Try a smaller --reduce target."
             .to_string(),
     ))
@@ -1854,8 +2380,8 @@ pub fn convert_file(
         return Err(PlyError::new(
             ErrorKind::InputUnreadable,
             format!(
-                "{input_label} is a folder, not a PLY file. Give PlyForge the .ply \
-                 files inside it (for example: plyforge \"{}\"/*.ply -u m).",
+                "{input_label} is a folder, not a PLY file. Give ScanForge the .ply \
+                 files inside it (for example: scanforge \"{}\"/*.ply -u m).",
                 input.display()
             ),
         ));
@@ -1894,7 +2420,7 @@ pub fn convert_file(
             PlyError::new(
                 ErrorKind::CheckpointMismatch,
                 format!(
-                    "The checkpoint file \"{}\" is unreadable or corrupt, so PlyForge \
+                    "The checkpoint file \"{}\" is unreadable or corrupt, so ScanForge \
                      cannot safely resume. Delete it and the partial file \"{}\", or \
                      re-run with --restart to convert from scratch.",
                     checkpoint_file.display(),
@@ -1969,6 +2495,7 @@ pub fn convert_file(
             faces_out: saved.faces_out,
             points_out: saved.points_out,
             vertices_out: saved.vertices_out,
+            handles_out: saved.handles_out,
             bounds: saved.bounds,
         });
         already_written = saved.output_bytes;
@@ -2020,6 +2547,7 @@ pub fn convert_file(
             faces_out: state.faces_out,
             points_out: state.points_out,
             vertices_out: state.vertices_out,
+            handles_out: state.handles_out,
             bounds: state.bounds,
         };
         let temp = sibling_with_suffix(&checkpoint_for_save, ".tmp");

@@ -1,4 +1,4 @@
-// PlyForge web frontend.
+// ScanForge web frontend.
 //
 // Identical adaptive layout to the desktop GUI (v0.3.0): wide window =
 // side rail + work area; narrow window or large platform font = top bar
@@ -24,7 +24,7 @@ import init, {
   views_ply,
   help_topics,
   version,
-} from "./pkg/plyforge_wasm.js";
+} from "./pkg/scanforge_wasm.js";
 
 const els = {
   dropzone: document.getElementById("dropzone"),
@@ -204,8 +204,8 @@ let selectedRunId = null;
 let declaredUnitsApplied = false;
 // Web persistence: localStorage (2 MiB budget, safely under the
 // ~5 MiB browser quota; quota errors prune + retry in history.js).
-const HISTORY_KEY = "plyforge-history-v1";
-const historyStore = PlyForgeHistory.createHistoryStore({
+const HISTORY_KEY = "scanforge-history-v1";
+const historyStore = ScanForgeHistory.createHistoryStore({
   budgetBytes: 2 * 1024 * 1024,
   load: async () => localStorage.getItem(HISTORY_KEY),
   save: async (text) => localStorage.setItem(HISTORY_KEY, text),
@@ -249,7 +249,7 @@ function renderHistoryList() {
     const meta = document.createElement("span");
     meta.className = "history-meta";
     const when = new Date(entry.startedAt).toLocaleString();
-    const duration = PlyForgeHistory.formatDuration(entry.durationMs);
+    const duration = ScanForgeHistory.formatDuration(entry.durationMs);
     meta.textContent = `${when} · `;
     const status = document.createElement("span");
     status.className = `status-${entry.status}`;
@@ -315,10 +315,10 @@ function persistRun(entry) {
 function appendOutputLog(text, kind) {
   if (currentRun) {
     currentRun.log.push({ text: String(text), kind: kind || "" });
-    if (currentRun.log.length > PlyForgeHistory.MAX_LOG_LINES) {
+    if (currentRun.log.length > ScanForgeHistory.MAX_LOG_LINES) {
       currentRun.log.splice(
         0,
-        currentRun.log.length - PlyForgeHistory.MAX_LOG_LINES
+        currentRun.log.length - ScanForgeHistory.MAX_LOG_LINES
       );
     }
   }
@@ -748,7 +748,7 @@ els.convert.addEventListener("click", async () => {
         reduceString(),
         onProgress,
       );
-      download(entry.name.replace(/\.ply$/i, "") + ".dxf", result.dxf, "application/dxf");
+      download(entry.name.replace(/\.ply$/i, "") + "_scanforge.zip", result.zip, "application/zip");
       results.push({ name: entry.name, ok: true, message: result.summary });
       if (result.free) result.free(); // release WASM allocations
     } catch (error) {
@@ -935,7 +935,7 @@ initPromise = (async () => {
     await init();
     wasmReady = true;
     els.about.textContent =
-      `PlyForge ${version()} · © Wade Feltman · Apache 2.0`;
+      `ScanForge ${version()} · © Wade Feltman · Apache 2.0`;
     ensureHelpTopics(); // preload so the first click-open is instant
   } catch (error) {
     wasmFailed = true;

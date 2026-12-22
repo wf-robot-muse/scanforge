@@ -2,7 +2,7 @@
 //! rotated box, PNG+DXF output, section cut, units label-vs-scale,
 //! subsets, point clouds, reduction, and determinism.
 
-use plyforge_core::{generate_views_bytes, NullSink, Units, ViewKind, ViewsOptions};
+use scanforge_core::{generate_views_bytes, NullSink, Units, ViewKind, ViewsOptions};
 
 /// ASCII PLY box mesh, `w`×`d`×`h`, rotated `degrees` about Z and
 /// translated, with vertex colors.
@@ -178,9 +178,9 @@ fn view_format_and_dimension_subsets() {
     }
     // Bad view names and formats are descriptive errors.
     assert!(ViewKind::parse_list("front,sideways").is_err());
-    assert!(plyforge_core::parse_view_formats("svg").is_err());
+    assert!(scanforge_core::parse_view_formats("svg").is_err());
     assert_eq!(
-        plyforge_core::parse_view_formats("png").unwrap(),
+        scanforge_core::parse_view_formats("png").unwrap(),
         (true, false)
     );
 }
@@ -214,7 +214,7 @@ fn reduce_thins_points_before_rendering() {
     let mut opts = options("m");
     opts.size = 256;
     opts.views = vec![ViewKind::Top];
-    opts.reduce = Some(plyforge_core::Reduce::parse("50").unwrap());
+    opts.reduce = Some(scanforge_core::Reduce::parse("50").unwrap());
     let (_, summary) =
         generate_views_bytes(&ply, "cloud.ply", "cloud", &opts, &mut NullSink).unwrap();
     assert!(summary.vertices_used <= 60, "{}", summary.vertices_used);
@@ -234,7 +234,7 @@ fn output_is_deterministic() {
         assert_eq!(x.dxf, y.dxf, "{} dxf deterministic", x.stem);
     }
     // ZIP bundle carries every file.
-    let zip = plyforge_core::bundle_zip(&a);
+    let zip = scanforge_core::bundle_zip(&a);
     assert_eq!(&zip[..4], &[0x50, 0x4B, 0x03, 0x04]);
     let text = String::from_utf8_lossy(&zip);
     assert!(text.contains("box_front.png"));
@@ -360,10 +360,10 @@ fn house_test_files_measure_exactly() {
         ("test-house-points-meters.ply", vec![ViewKind::Front]),
     ] {
         let bytes = std::fs::read(dir.join(file)).unwrap();
-        let info = plyforge_core::inspect_bytes(&bytes, file).unwrap();
+        let info = scanforge_core::inspect_bytes(&bytes, file).unwrap();
         assert_eq!(
             info.declared_units,
-            Some(plyforge_core::Unit::Meter),
+            Some(scanforge_core::Unit::Meter),
             "{file} declares meters"
         );
         let mut opts = options("m:ft");

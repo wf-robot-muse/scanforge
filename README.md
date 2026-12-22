@@ -1,8 +1,8 @@
-<img src="assets/logo-1024.png" alt="PlyForge logo" width="72" align="left">
+<img src="assets/logo-1024.png" alt="ScanForge logo" width="72" align="left">
 
-# PlyForge
+# ScanForge
 
-**Convert PLY files — mesh or point cloud — to AutoCAD-compatible DXF,
+**Convert scan data — mesh & point cloud — from PLY to AutoCAD-compatible DXF,
 and generate the six principal orthogonal views (front / back / left /
 right / top / bottom) as PNG renders + DXF linework.**
 
@@ -13,13 +13,13 @@ arguments for the CLI — plus a web version, all sharing one Rust engine. Large
 memory, interrupted conversions resume automatically, and every failure
 explains why it happened and what to do about it.
 
-- **Web version:** https://wf-robot-muse.github.io/plyforge/ — files convert
+- **Web version:** https://wf-robot-muse.github.io/scanforge/ — files convert
   locally in your browser; nothing is uploaded.
-- **Desktop + CLI downloads:** [GitHub Releases](https://github.com/wf-robot-muse/plyforge/releases)
+- **Desktop + CLI downloads:** [GitHub Releases](https://github.com/wf-robot-muse/scanforge/releases)
 
 ---
 
-## Why PlyForge exists
+## Why ScanForge exists
 
 PLY is the interchange format photogrammetry and scanning tools export
 (Metashape, CloudCompare, MeshLab, …). AutoCAD does not read PLY. The usual
@@ -28,12 +28,19 @@ file into RAM, or a web converter you upload client data to — are all worse
 than they need to be, especially when a scan is hundreds of megabytes and
 millions of faces.
 
-PlyForge does one job carefully:
+ScanForge does one job carefully:
 
-- **Mesh PLY → DXF polyface mesh**, **point-cloud PLY → DXF POINT entities**,
-  detected automatically from the file.
-- **Geometry and true color preserved exactly** (vertex colors, and face
-  colors when the PLY carries them).
+- **Mesh PLY → DXF polyface mesh** (or per-face 3DFACE when faces carry
+  their own data), **point-cloud PLY → DXF POINT entities**, detected
+  automatically from the file.
+- **Everything DXF can carry is converted:** geometry, vertex and face
+  true color, alpha/transparency, classification/material layers, scalar
+  fields and IDs as XDATA, UVs, the `edge` element as LINEs, texture via
+  a MATERIAL object with the image copied alongside, and header metadata
+  in the report. Anything not convertible is named in the report.
+- **Always a job folder:** `<name>_scanforge/` (DXF + texture +
+  `scanforge-report.txt`) for conversions, `<name>_views/` for views —
+  even for a single file. The web version downloads the folder as a ZIP.
 - **Streaming, bounded memory.** Records are processed in chunks; vertices
   spill to a temporary file during mesh conversion. A multi-gigabyte scan
   converts in roughly the same RAM as a kilobyte test file.
@@ -42,7 +49,7 @@ PlyForge does one job carefully:
   `.dxf` only appears when conversion completes — a partial file is never
   mistaken for a finished drawing.
 - **Units are never guessed** (see below).
-- **Descriptive errors.** Every failure says what PlyForge was doing, why it
+- **Descriptive errors.** Every failure says what ScanForge was doing, why it
   failed, and what to do — including the record index and byte offset for
   corrupt files.
 - **Progress everywhere:** bar + stage, counts, throughput, ETA, and output
@@ -50,13 +57,13 @@ PlyForge does one job carefully:
 - **Orthogonal views:** auto-align to principal axes (PCA) and produce the
   six principal views plus an optional section cut — shaded PNG renders and
   true-scale DXF linework, each annotated with a scale bar and overall
-  dimensions (see [Orthogonal views](#orthogonal-views-plyforge-views)).
+  dimensions (see [Orthogonal views](#orthogonal-views-scanforge-views)).
 
 DXF is the output because it is AutoCAD's open interchange format: AutoCAD
 opens it natively and can save-as DWG from there. DWG itself is proprietary
-and would require a commercial or GPL SDK, so PlyForge does not write it.
+and would require a commercial or GPL SDK, so ScanForge does not write it.
 
-PlyForge writes a **complete AC1024 (AutoCAD 2010) DXF drawing** — the
+ScanForge writes a **complete AC1024 (AutoCAD 2010) DXF drawing** — the
 full 250-variable header, classes, all symbol tables, model/paper-space
 blocks, entities with handles/owners/subclass markers, and the objects
 dictionary — with the drawing extents, limits, and active viewport
@@ -82,30 +89,30 @@ There is **no installer**. Each release is one file per platform, and
 that file is both the GUI and the CLI: open it with no arguments for
 the window, run it with arguments for the command line.
 
-- **Windows:** `PlyForge.exe` — double-click for the GUI;
-  `PlyForge.exe scan.ply -u m:ft` converts from a terminal. Signed
+- **Windows:** `ScanForge.exe` — double-click for the GUI;
+  `ScanForge.exe scan.ply -u m:ft` converts from a terminal. Signed
   with the author's self-signed certificate (tamper evidence;
   SmartScreen may still warn because the certificate is not from a
   commercial CA). The GUI needs the Microsoft **WebView2 runtime**,
   preinstalled on Windows 11 and current Windows 10. No Start-menu
   shortcut or uninstaller: put the file where you want it, delete it
   to uninstall, download the new file over the old to update. The
-  PlyForge logo is embedded as the file's icon, with version info.
-- **Linux:** `PlyForge.AppImage` — `chmod +x PlyForge.AppImage` once,
+  ScanForge logo is embedded as the file's icon, with version info.
+- **Linux:** `ScanForge.AppImage` — `chmod +x ScanForge.AppImage` once,
   then double-click for the GUI or
-  `./PlyForge.AppImage views house.ply -u m` for the CLI. The
+  `./ScanForge.AppImage views house.ply -u m` for the CLI. The
   AppImage bundles its GUI libraries (WebKitGTK/GTK) and carries the
   logo icon; it needs FUSE, or run it with
   `--appimage-extract-and-run`. It requires a glibc at least as new
   as the build machine's (Ubuntu 22.04-era or newer is fine).
-- **macOS:** `PlyForge_0.5.0_aarch64.dmg` (Apple Silicon) containing
-  `PlyForge.app` — drag to Applications, double-click for the GUI.
+- **macOS:** `ScanForge_1.0.0_aarch64.dmg` (Apple Silicon) containing
+  `ScanForge.app` — drag to Applications, double-click for the GUI.
   macOS GUI apps must be `.app` bundles, so there is no single-file
   executable; the CLI is the executable inside the bundle:
-  `PlyForge.app/Contents/MacOS/PlyForge scan.ply -u m` (symlink it as
-  `plyforge` on your PATH for convenience). Not notarized; on first
+  `ScanForge.app/Contents/MacOS/ScanForge scan.ply -u m` (symlink it as
+  `scanforge` on your PATH for convenience). Not notarized; on first
   launch, right-click → Open if Gatekeeper objects.
-- **Web:** https://wf-robot-muse.github.io/plyforge/ — no install.
+- **Web:** https://wf-robot-muse.github.io/scanforge/ — no install.
   The engine runs as WebAssembly in your tab; files never leave your
   machine. Both Convert and Views work on the web (views download as
   one `<name>_views.zip` containing the individual PNG/DXF files,
@@ -115,7 +122,7 @@ the window, run it with arguments for the command line.
   durable to keep a checkpoint), and very large files run faster in
   the desktop app.
 
-Downloads: [GitHub Releases](https://github.com/wf-robot-muse/plyforge/releases)
+Downloads: [GitHub Releases](https://github.com/wf-robot-muse/scanforge/releases)
 
 ## Using the GUI (desktop and web)
 
@@ -159,12 +166,12 @@ modal — and the **?** / Help button opens one closable modal with
 *all* help topics (tasks, every option, the complete CLI switch list
 with examples, version/license). That help content is a single source
 in the engine, shared identically by the GUI modal, the web modal,
-and `PlyForge -?` on the command line.
+and `scanforge -?` on the command line.
 
 ## Using the command line
 
 ```
-PlyForge [OPTIONS] <input.ply> [more.ply ...]   (no arguments = GUI)
+scanforge [OPTIONS] <input.ply> [more.ply ...]   (no arguments = GUI)
 ```
 
 Every switch has a short and long form that do exactly the same thing, and
@@ -172,7 +179,7 @@ accepts `--name value` or `--name=value`.
 
 | Switch | Meaning |
 |---|---|
-| `-o, --output <file\|folder>` | Output destination. Default: beside each input, same name, `.dxf`. Multiple inputs need a folder (created if missing). |
+| `-o, --output <folder>` | Output root: each job creates its `<name>_scanforge/` folder under it. Default: beside each input. Created if missing. |
 | `-f, --format <format>` | Output format. Conversion writes `dxf` (default and currently only choice); the switch exists so future formats don't break scripts. |
 | `-m, --mode <auto\|mesh\|point>` | Geometry kind. `auto` (default) detects from the file. Forcing the wrong mode is an error, not a silent conversion. |
 | `-r, --reduce <percent%\|count>` | Reduce detail: `-r 25%` keeps a quarter; `-r 500000` targets ~500k faces/points. |
@@ -185,32 +192,32 @@ accepts `--name value` or `--name=value`.
 ### Examples
 
 ```sh
-# Convert scan.ply (meters) to scan.dxf, labelled meters, coordinates unchanged
-plyforge scan.ply -u m
+# Convert scan.ply (meters) into scan_scanforge/ (scan.dxf + report), labelled meters
+scanforge scan.ply -u m
 
-# Convert meters to feet (coordinates scaled), write site.dxf
-plyforge scan.ply -u m:ft -o site.dxf
+# Convert meters to feet (coordinates scaled), job folder under converted/
+scanforge scan.ply -u m:ft -o converted/
 
 # Keep 25% of the mesh faces for a lighter DXF
-plyforge mesh.ply -u ft -r 25%
+scanforge mesh.ply -u ft -r 25%
 
 # Thin a point cloud to about 500,000 points
-plyforge cloud.ply -u m -r 500000
+scanforge cloud.ply -u m -r 500000
 
 # Batch-convert every PLY into converted/ (one bad file doesn't stop the batch)
-plyforge *.ply -u m -o converted/
+scanforge *.ply -u m -o converted/
 ```
 
-`PlyForge -?` (or `-h` / `--help`, also after `views`) prints the full
+`scanforge -?` (or `-h` / `--help`, also after `views`) prints the full
 help. Command-line mistakes — missing required switch, unknown switch
 (with a "Did you mean --units?" suggestion), invalid value (valid
 values listed), missing value, no input, nonexistent input — print one
 formatted block: what was wrong, the correct usage, a working example,
 and a pointer to `-?` help, on stderr with the documented exit code.
 
-Wildcards (`*`, `?`) are expanded by PlyForge itself, so they behave the
-same on Windows, macOS, and Linux. Output defaults to the input's folder and
-name with a `.dxf` extension.
+Wildcards (`*`, `?`) are expanded by ScanForge itself, so they behave the
+same on Windows, macOS, and Linux. Output defaults to a job folder beside
+the input.
 
 Progress is a single updating line on stderr (suppressed by `-q` and when
 stderr is not a terminal, so scripts and logs stay clean):
@@ -219,14 +226,14 @@ stderr is not a terminal, so scripts and logs stay clean):
 [2/5] scan.ply writing mesh [########------------] 42% 1,234,567/2,940,000 850,000/s ETA 2s out 48.2 MB elapsed 3.1s
 ```
 
-## Orthogonal views (`plyforge views`)
+## Orthogonal views (`scanforge views`)
 
 ```
-plyforge views house.ply -u m
+scanforge views house.ply -u m
 ```
 
 That one line auto-aligns the model to its principal axes and writes six
-PNG renders + six DXF drawings beside the input —
+PNG renders + six DXF drawings into `house_views/` beside the input —
 `house_front.png/.dxf`, `house_back.*`, `house_left.*`, `house_right.*`,
 `house_top.*`, `house_bottom.*` — each annotated with a scale bar and the
 overall dimensions. It works for meshes and point clouds, detected
@@ -235,7 +242,7 @@ automatically.
 | Switch | Meaning |
 |---|---|
 | `-u, --units <unit\|source:target>` | Declared units, same rules as conversion: `-u m` labels dimensions meters; `-u m:ft` scales to feet first. May be omitted when the file declares its units. |
-| `-o, --output <folder>` | Output folder (created if missing). Default: beside each input. |
+| `-o, --output <folder>` | Output root: the `<name>_views/` job folder is created under it. Default: beside each input. |
 | `--views <front,back,left,right,top,bottom>` | Which views to generate. Default: all six. |
 | `-f, --format <png,dxf>` | `png`, `dxf`, or `png,dxf` (default both). |
 | `--section <height>` | Add a section-cut plan at this height above the model's bottom, in target units: `--section 4` with `-u m:ft` cuts 4 ft up and writes `house_section.png/.dxf`. |
@@ -246,13 +253,13 @@ automatically.
 
 ```sh
 # Six views, PNG + DXF, dimensions in meters
-plyforge views house.ply -u m
+scanforge views house.ply -u m
 
 # Scaled to feet, plus a floor-plan section cut 4 ft up, into views/
-plyforge views house.ply -u m:ft --section 4 -o views/
+scanforge views house.ply -u m:ft --section 4 -o views/
 
 # Just the top and front DXF linework
-plyforge views scan.ply -u ft --views top,front -f dxf
+scanforge views scan.ply -u ft --views top,front -f dxf
 ```
 
 How orientation is decided (deterministic — same file, same views):
@@ -307,9 +314,9 @@ checkpoint/resume for views; re-running regenerates the set.
 **PLY has no standard unit field.** A coordinate of `1.0` might be a
 meter, a foot, or a millimeter. Guessing wrong produces a drawing at
 the wrong size with no warning — the worst kind of error in CAD work.
-So PlyForge never guesses from coordinate magnitude. One exception:
+So ScanForge never guesses from coordinate magnitude. One exception:
 some exporters declare units in PLY header comments (e.g.
-`comment units: meters`). PlyForge reads that declaration — the GUI
+`comment units: meters`). ScanForge reads that declaration — the GUI
 shows it in the file metadata and pre-fills the source dropdown with
 output staying "Same", and the CLI accepts a missing `-u`, keeps the
 output unit unchanged, and prints
@@ -360,7 +367,7 @@ How it works, honestly:
   removed. The grid size is derived from your target, memory is
   proportional to the *target* cluster count (not the input size), and the
   summary reports the face count actually achieved — clustering is
-  approximate by nature, and PlyForge says so rather than pretending
+  approximate by nature, and ScanForge says so rather than pretending
   otherwise.
 
 Asking to reduce to more than the input has is an error with an explanation,
@@ -369,7 +376,7 @@ not a no-op. `-r 100%` is an explicit no-op.
 ## Resume: interrupted conversions finish themselves
 
 Conversions write to `<output>.partial` with a
-`<output>.plyforge-checkpoint.json` beside it recording the input identity
+`<output>.scanforge-checkpoint.json` beside it recording the input identity
 (path, size, modification time, header hash), the options, the next record
 index, the input byte offset, and the durable output byte count.
 Checkpoints are written at chunk boundaries after flushing.
@@ -379,7 +386,7 @@ Checkpoints are written at chunk boundaries after flushing.
   torn) and conversion continues. The summary notes the resume.
 - **`--restart`** (or the GUI checkbox) discards the checkpoint and starts
   fresh.
-- **If the input or options changed** since the interruption, PlyForge
+- **If the input or options changed** since the interruption, ScanForge
   refuses to resume and explains exactly what changed — resuming would
   splice two different conversions into one DXF.
 - **The finished `.dxf` only appears via rename of a complete file.** A
@@ -388,26 +395,33 @@ Checkpoints are written at chunk boundaries after flushing.
 - Batch mode: each file checkpoints independently; one bad file does not
   stop the batch, and the final summary lists failures with reasons.
 
-Temporary spill files (`*.plyforge-spill`, `*.plyforge-remap`) may appear
+Temporary spill files (`*.scanforge-spill`, `*.scanforge-remap`) may appear
 beside the output during mesh conversion; they are rebuildable scratch and
 are removed on completion.
 
 ## What is preserved, and the honest limits
 
-Preserved exactly:
+Preserved / converted:
 
 - Geometry (vertex positions; face winding; quads stay quads, n-gons are
-  fan-triangulated because DXF polyface faces hold at most 4 vertices).
-- True color: vertex colors (and per-face colors when present), written as
-  DXF group code 420.
-- Declared units in the DXF header (`INSUNITS` + `MEASUREMENT`).
+  fan-triangulated because DXF faces hold at most 4 vertices).
+- True color: vertex colors and per-face colors (3DFACE), group code 420.
+- Alpha/transparency as DXF entity transparency (group code 440).
+- Classification/material index as one DXF layer per value
+  (`CLASSIFICATION_2`, `MATERIAL_7`, …); edges on the `EDGES` layer.
+- Scalar fields (intensity, confidence, curvature, GPS time, IDs, …) and
+  UVs as XDATA under the registered `SCANFORGE` APPID.
+- Texture: a `ScanForgeTexture` MATERIAL object whose diffuse map names
+  the image, copied into the job folder. Honest limit: AutoCAD texture
+  display on DXF mesh is fragile — the image and UVs are preserved, but
+  AutoCAD may not render the texture without manual material setup.
+- Header comments/obj_info in `scanforge-report.txt`; declared units in
+  the DXF header (`INSUNITS` + `MEASUREMENT`).
 
-DXF mesh/point entities **cannot** store, so PlyForge reports and drops:
+Not convertible (named in the report with the reason):
 
-- Vertex normals.
-- UV texture coordinates / texture mapping.
-- Alpha/transparency (DXF true color has no alpha channel).
-- Non-geometry PLY elements (only `vertex` and `face` convert).
+- Vertex normals (DXF derives shading normals from geometry).
+- Non-geometry PLY elements other than `edge` (no DXF equivalent).
 
 Other limits worth knowing:
 
@@ -428,7 +442,7 @@ Other limits worth knowing:
 
 ## Errors and exit codes
 
-Every failure explains what PlyForge was doing, **why** it failed, and what
+Every failure explains what ScanForge was doing, **why** it failed, and what
 to do about it. Examples:
 
 ```
@@ -439,7 +453,7 @@ try again; no output was finalized.
 ```
 
 ```
-Error: Units not declared, so PlyForge will not convert. PLY files carry
+Error: Units not declared, so ScanForge will not convert. PLY files carry
 no unit information — a coordinate of 1.0 could be a meter, a foot, or a
 millimeter, and guessing wrong would silently produce a drawing at the
 wrong size. Declare the units: -u m labels the output meters without
@@ -472,7 +486,7 @@ CLI exit codes are stable and per-category, so scripts can react to the
 Known-size models live in
 [`examples/test-files/`](examples/test-files/README.md) so any
 conversion or view can be checked against exact dimensions in AutoCAD
-or by the dimension labels PlyForge draws:
+or by the dimension labels ScanForge draws:
 
 | File | Type | Units | True overall size |
 |---|---|---|---|
@@ -497,7 +511,7 @@ exports DXF; views export PNG + DXF linework.
 
 ```
 crates/
-  plyforge-core/    The engine. Zero external dependencies.
+  scanforge-core/    The engine. Zero external dependencies.
     src/ply.rs      Streaming PLY reader (ASCII + binary LE/BE),
                     untrusted-input validation, exact byte offsets.
     src/dxf.rs      Streaming DXF writer (POINT, polyface, INSUNITS).
@@ -512,12 +526,12 @@ crates/
     src/error.rs    Descriptive error categories + exit codes.
     src/help.rs     The one help content source (structured topics)
                     shared by CLI -?, GUI modals, and web modals.
-  plyforge-cli/     The CLI as a library (convert + `views`
+  scanforge-cli/     The CLI as a library (convert + `views`
                     subcommand, switch parsing with -? help and
                     formatted errors, wildcard expansion, progress
                     bar, batch, dual-mode dispatch decision) plus a
                     standalone test binary (not published).
-  plyforge-wasm/    WebAssembly bindings for the web version.
+  scanforge-wasm/    WebAssembly bindings for the web version.
 src-tauri/          Dual-mode desktop binary (Tauri 2): no args =
                     GUI, args = CLI (Windows console attach preserves
                     redirected stdout/stderr). Command layer over core.
@@ -552,18 +566,18 @@ has no dependencies).
 
 ```sh
 # Core + CLI + tests
-cargo test --workspace --exclude plyforge-wasm
-cargo build --release -p plyforge-cli        # target/release/plyforge
+cargo test --workspace --exclude scanforge-wasm
+cargo build --release -p scanforge-cli        # target/release/scanforge
 
 # Desktop dual-mode app (needs platform webview libraries; see Tauri prerequisites)
 npm install
-npx tauri build --no-bundle                  # single binary: src-tauri/target/release/PlyForge
+npx tauri build --no-bundle                  # single binary: src-tauri/target/release/ScanForge
 npx tauri build --bundles appimage           # Linux single-file AppImage
 npx tauri build --bundles app,dmg            # macOS .app + DMG
 
 # Web version
 cargo install wasm-pack   # or use a prebuilt wasm-pack binary
-wasm-pack build crates/plyforge-wasm --target web --release --out-dir ../../web/pkg
+wasm-pack build crates/scanforge-wasm --target web --release --out-dir ../../web/pkg
 # then serve web/ with any static file server
 ```
 
@@ -575,11 +589,11 @@ GitHub Actions, push-triggered (no manual dispatch dependency):
   denied, unit + integration tests, WebAssembly build, frontend JS syntax
   check, CLI smoke tests (`-?` help, formatted errors with exit codes,
   units gate, conversion, views generation), responsive-CSS gate.
-- **`build.yml`** — Windows single-file `PlyForge.exe` (icon + version
+- **`build.yml`** — Windows single-file `ScanForge.exe` (icon + version
   info verified in CI, signed with certificate fingerprint
   verification; the job **fails** rather than ship unsigned if the
   `WINDOWS_CERT_PASSWORD` secret is missing) and Linux single-file
-  `PlyForge.AppImage` (icon/desktop entry verified). Both are
+  `ScanForge.AppImage` (icon/desktop entry verified). Both are
   smoke-tested in CLI mode (`-?`, `--version`, error exit codes).
   Pushing a `v*` tag publishes a GitHub Release with exactly those
   artifacts.
@@ -597,7 +611,7 @@ Version numbers live in the workspace `Cargo.toml`, `src-tauri/Cargo.toml`,
 
 ## License
 
-PlyForge is licensed under the **Apache License, Version 2.0** — see
+ScanForge is licensed under the **Apache License, Version 2.0** — see
 [LICENSE](LICENSE) and [NOTICE](NOTICE).
 
 In plain language: you may use, copy, modify, and share this code, including

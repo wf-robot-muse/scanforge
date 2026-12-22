@@ -1,4 +1,4 @@
-//! CLI integration tests: run the real `plyforge` binary and check exit
+//! CLI integration tests: run the real `scanforge` binary and check exit
 //! codes, help/examples, switch aliases, batch partial failure, and
 //! output placement — the contract scripts and users rely on.
 
@@ -10,7 +10,7 @@ static COUNTER: AtomicUsize = AtomicUsize::new(0);
 
 fn temp_dir(name: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!(
-        "plyforge-cli-test-{}-{}-{}",
+        "scanforge-cli-test-{}-{}-{}",
         std::process::id(),
         name,
         COUNTER.fetch_add(1, Ordering::SeqCst)
@@ -19,8 +19,8 @@ fn temp_dir(name: &str) -> PathBuf {
     dir
 }
 
-fn plyforge(args: &[&str], cwd: &PathBuf) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_plyforge"))
+fn scanforge(args: &[&str], cwd: &PathBuf) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_scanforge"))
         .args(args)
         .current_dir(cwd)
         .output()
@@ -63,29 +63,32 @@ end_header
 #[test]
 fn help_has_examples_and_version_works() {
     let dir = temp_dir("help");
-    let out = plyforge(&["--help"], &dir);
+    let out = scanforge(&["--help"], &dir);
     assert!(out.status.success());
     let text = String::from_utf8_lossy(&out.stdout);
     assert!(text.contains("Examples:"));
-    assert!(text.contains("PlyForge scan.ply -u m"));
+    assert!(text.contains("scanforge scan.ply -u m"));
     assert!(text.contains("--reduce"));
     assert!(text.contains("Resume / restart:"));
     assert!(text.contains("-?"));
 
-    let out = plyforge(&["-V"], &dir);
+    let out = scanforge(&["-V"], &dir);
     assert!(out.status.success());
-    assert!(String::from_utf8_lossy(&out.stdout).starts_with("plyforge "));
+    assert!(String::from_utf8_lossy(&out.stdout).starts_with("scanforge "));
 }
 
 #[test]
 fn missing_units_refuses_with_exit_3() {
     let dir = temp_dir("units");
     std::fs::write(dir.join("mesh.ply"), MESH).unwrap();
-    let out = plyforge(&["mesh.ply"], &dir);
+    let out = scanforge(&["mesh.ply"], &dir);
     assert_eq!(out.status.code(), Some(3));
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(stderr.contains("Units not declared"));
-    assert!(!dir.join("mesh.dxf").exists(), "no output without units");
+    assert!(
+        !dir.join("mesh_scanforge/mesh.dxf").exists(),
+        "no output without units"
+    );
 }
 
 #[test]
@@ -95,20 +98,20 @@ fn convert_with_aliases_and_output_forms() {
     std::fs::write(dir.join("cloud.ply"), POINTS).unwrap();
 
     // Short forms.
-    let out = plyforge(&["mesh.ply", "-u", "m"], &dir);
+    let out = scanforge(&["mesh.ply", "-u", "m"], &dir);
     assert!(
         out.status.success(),
         "{}",
         String::from_utf8_lossy(&out.stderr)
     );
-    assert!(dir.join("mesh.dxf").exists());
+    assert!(dir.join("mesh_scanforge/mesh.dxf").exists());
 
     // Long forms with =value, explicit output file, scaled units.
-    let out = plyforge(
+    let out = scanforge(
         &[
             "cloud.ply",
             "--units=m:ft",
-            "--output=site.dxf",
+            "--output=converted",
             "--mode=point",
         ],
         &dir,
@@ -118,7 +121,7 @@ fn convert_with_aliases_and_output_forms() {
         "{}",
         String::from_utf8_lossy(&out.stderr)
     );
-    let dxf = std::fs::read_to_string(dir.join("site.dxf")).unwrap();
+    let dxf = std::fs::read_to_string(dir.join("converted/cloud_scanforge/cloud.dxf")).unwrap();
     assert!(dxf.contains("POINT"));
     assert!(dxf.contains("$INSUNITS"));
 }
@@ -130,7 +133,7 @@ fn batch_partial_failure_continues_and_summarizes() {
     std::fs::write(dir.join("bad.ply"), "this is not ply").unwrap();
     std::fs::write(dir.join("also-good.ply"), POINTS).unwrap();
 
-    let out = plyforge(
+    let out = scanforge(
         &[
             "good.ply",
             "bad.ply",
@@ -144,8 +147,10 @@ fn batch_partial_failure_continues_and_summarizes() {
     );
     // First (only) failure is invalid PLY = exit 6.
     assert_eq!(out.status.code(), Some(6));
-    assert!(dir.join("converted/good.dxf").exists());
-    assert!(dir.join("converted/also-good.dxf").exists());
+    assert!(dir.join("converted/good_scanforge/good.dxf").exists());
+    assert!(dir
+        .join("converted/also-good_scanforge/also-good.dxf")
+        .exists());
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(stdout.contains("2 converted, 1 failed, 3 total"));
     let stderr = String::from_utf8_lossy(&out.stderr);
@@ -157,17 +162,17 @@ fn wildcard_expansion_and_unknown_switch() {
     let dir = temp_dir("wildcard");
     std::fs::write(dir.join("a.ply"), MESH).unwrap();
     std::fs::write(dir.join("b.ply"), POINTS).unwrap();
-    let out = plyforge(&["*.ply", "-u", "m", "-q"], &dir);
+    let out = scanforge(&["*.ply", "-u", "m", "-q"], &dir);
     assert!(
         out.status.success(),
         "{}",
         String::from_utf8_lossy(&out.stderr)
     );
-    assert!(dir.join("a.dxf").exists() && dir.join("b.dxf").exists());
+    assert!(dir.join("a_scanforge/a.dxf").exists() && dir.join("b_scanforge/b.dxf").exists());
     // Quiet: no summaries on stdout.
     assert!(out.stdout.is_empty());
 
-    let out = plyforge(&["a.ply", "-u", "m", "--bogus"], &dir);
+    let out = scanforge(&["a.ply", "-u", "m", "--bogus"], &dir);
     assert_eq!(out.status.code(), Some(2));
     assert!(String::from_utf8_lossy(&out.stderr).contains("Unknown switch"));
 }
@@ -177,18 +182,18 @@ fn invalid_option_values_are_descriptive() {
     let dir = temp_dir("invalid");
     std::fs::write(dir.join("mesh.ply"), MESH).unwrap();
 
-    let out = plyforge(&["mesh.ply", "-u", "furlongs"], &dir);
+    let out = scanforge(&["mesh.ply", "-u", "furlongs"], &dir);
     assert_eq!(out.status.code(), Some(4));
     assert!(String::from_utf8_lossy(&out.stderr).contains("Unknown unit"));
 
-    let out = plyforge(&["mesh.ply", "-u", "m", "-r", "banana"], &dir);
+    let out = scanforge(&["mesh.ply", "-u", "m", "-r", "banana"], &dir);
     assert_eq!(out.status.code(), Some(4));
 
-    let out = plyforge(&["mesh.ply", "-u", "m", "-f", "obj"], &dir);
+    let out = scanforge(&["mesh.ply", "-u", "m", "-f", "obj"], &dir);
     assert_eq!(out.status.code(), Some(4));
     assert!(String::from_utf8_lossy(&out.stderr).contains("DXF only"));
 
-    let out = plyforge(&["missing.ply", "-u", "m"], &dir);
+    let out = scanforge(&["missing.ply", "-u", "m"], &dir);
     assert_eq!(out.status.code(), Some(5));
     assert!(String::from_utf8_lossy(&out.stderr).contains("does not exist"));
 }
@@ -197,7 +202,7 @@ fn invalid_option_values_are_descriptive() {
 fn views_subcommand_writes_six_views_plus_section() {
     let dir = temp_dir("views");
     std::fs::write(dir.join("tetra.ply"), MESH).unwrap();
-    let out = plyforge(
+    let out = scanforge(
         &[
             "views",
             "tetra.ply",
@@ -223,11 +228,11 @@ fn views_subcommand_writes_six_views_plus_section() {
     assert!(stdout.contains("Wrote 14 files"), "{stdout}");
     for view in ["front", "back", "left", "right", "top", "bottom", "section"] {
         for ext in ["png", "dxf"] {
-            let path = dir.join(format!("views-out/tetra_{view}.{ext}"));
+            let path = dir.join(format!("views-out/tetra_views/tetra_{view}.{ext}"));
             assert!(path.exists(), "missing {}", path.display());
         }
     }
-    let png = std::fs::read(dir.join("views-out/tetra_front.png")).unwrap();
+    let png = std::fs::read(dir.join("views-out/tetra_views/tetra_front.png")).unwrap();
     assert_eq!(&png[..8], &[137, 80, 78, 71, 13, 10, 26, 10]);
 }
 
@@ -236,10 +241,10 @@ fn views_units_gate_and_subsets() {
     let dir = temp_dir("views-gate");
     std::fs::write(dir.join("tetra.ply"), MESH).unwrap();
     // No units: exit 3, same as conversion.
-    let out = plyforge(&["views", "tetra.ply"], &dir);
+    let out = scanforge(&["views", "tetra.ply"], &dir);
     assert_eq!(out.status.code(), Some(3));
     // Subset + format subset + no dimensions, beside the input.
-    let out = plyforge(
+    let out = scanforge(
         &[
             "views",
             "tetra.ply",
@@ -259,14 +264,14 @@ fn views_units_gate_and_subsets() {
         "{}",
         String::from_utf8_lossy(&out.stderr)
     );
-    assert!(dir.join("tetra_front.dxf").exists());
-    assert!(dir.join("tetra_top.dxf").exists());
-    assert!(!dir.join("tetra_front.png").exists());
-    assert!(!dir.join("tetra_back.dxf").exists());
-    let dxf = std::fs::read_to_string(dir.join("tetra_front.dxf")).unwrap();
+    assert!(dir.join("tetra_views/tetra_front.dxf").exists());
+    assert!(dir.join("tetra_views/tetra_top.dxf").exists());
+    assert!(!dir.join("tetra_views/tetra_front.png").exists());
+    assert!(!dir.join("tetra_views/tetra_back.dxf").exists());
+    let dxf = std::fs::read_to_string(dir.join("tetra_views/tetra_front.dxf")).unwrap();
     assert!(dxf.contains("$INSUNITS\n 70\n2\n"), "feet after m:ft");
     // Unknown view name: invalid option exit 4.
-    let out = plyforge(
+    let out = scanforge(
         &["views", "tetra.ply", "-u", "m", "--views", "sideways"],
         &dir,
     );
@@ -276,12 +281,15 @@ fn views_units_gate_and_subsets() {
 #[test]
 fn help_contains_views_examples() {
     let dir = temp_dir("help-views");
-    let out = plyforge(&["--help"], &dir);
+    let out = scanforge(&["--help"], &dir);
     let stdout = String::from_utf8_lossy(&out.stdout);
-    assert!(stdout.contains("PlyForge views house.ply -u m"), "{stdout}");
+    assert!(
+        stdout.contains("scanforge views house.ply -u m"),
+        "{stdout}"
+    );
     assert!(stdout.contains("--section 4"));
     assert!(stdout.contains("--views top,front"));
-    let out = plyforge(&["views", "--help"], &dir);
+    let out = scanforge(&["views", "--help"], &dir);
     assert_eq!(out.status.code(), Some(0));
     assert!(String::from_utf8_lossy(&out.stdout).contains("Views:"));
 }
@@ -293,7 +301,7 @@ fn question_mark_help_and_formatted_errors() {
 
     // -? is help at top level, convert, and views.
     for args in [&["-?"][..], &["mesh.ply", "-?"][..], &["views", "-?"][..]] {
-        let out = plyforge(args, &dir);
+        let out = scanforge(args, &dir);
         assert_eq!(out.status.code(), Some(0), "{args:?}");
         let stdout = String::from_utf8_lossy(&out.stdout);
         assert!(stdout.contains("USAGE:"), "{args:?}: {stdout}");
@@ -302,45 +310,45 @@ fn question_mark_help_and_formatted_errors() {
     }
 
     // Unknown switch: did-you-mean + usage + example + help pointer, exit 2.
-    let out = plyforge(&["mesh.ply", "--unit", "m"], &dir);
+    let out = scanforge(&["mesh.ply", "--unit", "m"], &dir);
     assert_eq!(out.status.code(), Some(2));
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(stderr.contains("Did you mean --units?"), "{stderr}");
     assert!(stderr.contains("Usage:"), "{stderr}");
     assert!(stderr.contains("Example:"), "{stderr}");
-    assert!(stderr.contains("plyforge -?"), "{stderr}");
+    assert!(stderr.contains("scanforge -?"), "{stderr}");
 
     // Missing value: exit 2, formatted.
-    let out = plyforge(&["mesh.ply", "--units"], &dir);
+    let out = scanforge(&["mesh.ply", "--units"], &dir);
     assert_eq!(out.status.code(), Some(2));
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(stderr.contains("needs a value"), "{stderr}");
     assert!(stderr.contains("Usage:"), "{stderr}");
 
     // Missing units: exit 3, formatted with example.
-    let out = plyforge(&["mesh.ply"], &dir);
+    let out = scanforge(&["mesh.ply"], &dir);
     assert_eq!(out.status.code(), Some(3));
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(stderr.contains("Units not declared"), "{stderr}");
     assert!(stderr.contains("Example:"), "{stderr}");
 
     // Invalid value lists valid values: exit 4.
-    let out = plyforge(&["mesh.ply", "-u", "furlongs"], &dir);
+    let out = scanforge(&["mesh.ply", "-u", "furlongs"], &dir);
     assert_eq!(out.status.code(), Some(4));
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(stderr.contains("mm"), "{stderr}");
     assert!(stderr.contains("Usage:"), "{stderr}");
 
     // No input: exit 2. Nonexistent input: exit 5.
-    let out = plyforge(&["-u", "m"], &dir);
+    let out = scanforge(&["-u", "m"], &dir);
     assert_eq!(out.status.code(), Some(2));
     assert!(String::from_utf8_lossy(&out.stderr).contains("No input files"));
-    let out = plyforge(&["nope.ply", "-u", "m"], &dir);
+    let out = scanforge(&["nope.ply", "-u", "m"], &dir);
     assert_eq!(out.status.code(), Some(5));
     assert!(String::from_utf8_lossy(&out.stderr).contains("does not exist"));
 
     // Views unknown switch suggests views switches.
-    let out = plyforge(&["views", "mesh.ply", "--sectoin", "4"], &dir);
+    let out = scanforge(&["views", "mesh.ply", "--sectoin", "4"], &dir);
     assert_eq!(out.status.code(), Some(2));
     assert!(String::from_utf8_lossy(&out.stderr).contains("Did you mean --section?"));
 }
@@ -358,7 +366,7 @@ fn mesh_with_comment(comment: &str) -> String {
 fn declared_units_convert_without_u_and_notify() {
     let dir = temp_dir("declared");
     std::fs::write(dir.join("house.ply"), mesh_with_comment("units: meters")).unwrap();
-    let out = plyforge(&["house.ply"], &dir);
+    let out = scanforge(&["house.ply"], &dir);
     assert_eq!(
         out.status.code(),
         Some(0),
@@ -370,7 +378,7 @@ fn declared_units_convert_without_u_and_notify() {
         stdout.contains("Units: meters (declared in file) — output unchanged."),
         "{stdout}"
     );
-    let dxf = std::fs::read_to_string(dir.join("house.dxf")).unwrap();
+    let dxf = std::fs::read_to_string(dir.join("house_scanforge/house.dxf")).unwrap();
     // Label-only meters: INSUNITS 6, coordinates unchanged.
     assert!(dxf.contains("$INSUNITS\n 70\n6\n"), "{dxf}");
 }
@@ -379,11 +387,11 @@ fn declared_units_convert_without_u_and_notify() {
 fn explicit_units_override_declared() {
     let dir = temp_dir("declared-override");
     std::fs::write(dir.join("house.ply"), mesh_with_comment("units: meters")).unwrap();
-    let out = plyforge(&["house.ply", "-u", "m:ft"], &dir);
+    let out = scanforge(&["house.ply", "-u", "m:ft"], &dir);
     assert_eq!(out.status.code(), Some(0));
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(!stdout.contains("declared in file"), "{stdout}");
-    let dxf = std::fs::read_to_string(dir.join("house.dxf")).unwrap();
+    let dxf = std::fs::read_to_string(dir.join("house_scanforge/house.dxf")).unwrap();
     assert!(dxf.contains("$INSUNITS\n 70\n2\n"), "feet after override");
 }
 
@@ -393,7 +401,7 @@ fn declared_units_batch_is_per_file() {
     std::fs::write(dir.join("a.ply"), mesh_with_comment("units: meters")).unwrap();
     std::fs::write(dir.join("b.ply"), mesh_with_comment("unit: ft")).unwrap();
     std::fs::write(dir.join("c.ply"), MESH).unwrap(); // declares nothing
-    let out = plyforge(&["a.ply", "b.ply", "c.ply", "-o", "converted/"], &dir);
+    let out = scanforge(&["a.ply", "b.ply", "c.ply", "-o", "converted/"], &dir);
     // The undeclared file fails with the missing-units exit code;
     // the declared ones still convert, each with its own unit.
     assert_eq!(out.status.code(), Some(3));
@@ -413,11 +421,11 @@ fn declared_units_batch_is_per_file() {
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(stderr.contains("Units not declared"), "{stderr}");
     assert!(stderr.contains("Example:"), "{stderr}");
-    let a = std::fs::read_to_string(dir.join("converted/a.dxf")).unwrap();
-    let b = std::fs::read_to_string(dir.join("converted/b.dxf")).unwrap();
+    let a = std::fs::read_to_string(dir.join("converted/a_scanforge/a.dxf")).unwrap();
+    let b = std::fs::read_to_string(dir.join("converted/b_scanforge/b.dxf")).unwrap();
     assert!(a.contains("$INSUNITS\n 70\n6\n"), "a labelled meters");
     assert!(b.contains("$INSUNITS\n 70\n2\n"), "b labelled feet");
-    assert!(!dir.join("converted/c.dxf").exists());
+    assert!(!dir.join("converted/c_scanforge/c.dxf").exists());
 }
 
 #[test]
@@ -429,10 +437,10 @@ fn conflicting_declared_units_still_refuse() {
         1,
     );
     std::fs::write(dir.join("house.ply"), ply).unwrap();
-    let out = plyforge(&["house.ply"], &dir);
+    let out = scanforge(&["house.ply"], &dir);
     assert_eq!(out.status.code(), Some(3));
     assert!(String::from_utf8_lossy(&out.stderr).contains("Units not declared"));
-    assert!(!dir.join("house.dxf").exists());
+    assert!(!dir.join("house_scanforge/house.dxf").exists());
 }
 
 #[test]
@@ -441,7 +449,7 @@ fn declared_units_views_without_u() {
     std::fs::write(dir.join("a.ply"), mesh_with_comment("units: meters")).unwrap();
     std::fs::write(dir.join("b.ply"), mesh_with_comment("units = ft")).unwrap();
     std::fs::write(dir.join("c.ply"), MESH).unwrap();
-    let out = plyforge(
+    let out = scanforge(
         &[
             "views",
             "a.ply",
@@ -469,14 +477,14 @@ fn declared_units_views_without_u() {
         "{stdout}"
     );
     assert!(stdout.contains("2 done, 1 failed, 3 total"), "{stdout}");
-    let a = std::fs::read_to_string(dir.join("views-out/a_front.dxf")).unwrap();
-    let b = std::fs::read_to_string(dir.join("views-out/b_front.dxf")).unwrap();
+    let a = std::fs::read_to_string(dir.join("views-out/a_views/a_front.dxf")).unwrap();
+    let b = std::fs::read_to_string(dir.join("views-out/b_views/b_front.dxf")).unwrap();
     assert!(a.contains("$INSUNITS\n 70\n6\n"), "a views in meters");
     assert!(b.contains("$INSUNITS\n 70\n2\n"), "b views in feet");
-    assert!(!dir.join("views-out/c_front.dxf").exists());
+    assert!(!dir.join("views-out/c_views/c_front.dxf").exists());
 
     // Explicit -u overrides the declaration in views too, no notice.
-    let out = plyforge(
+    let out = scanforge(
         &[
             "views", "a.ply", "-u", "m:ft", "--views", "front", "-f", "dxf", "-o", "views-ft",
         ],
@@ -484,7 +492,7 @@ fn declared_units_views_without_u() {
     );
     assert_eq!(out.status.code(), Some(0));
     assert!(!String::from_utf8_lossy(&out.stdout).contains("declared in file"));
-    let a = std::fs::read_to_string(dir.join("views-ft/a_front.dxf")).unwrap();
+    let a = std::fs::read_to_string(dir.join("views-ft/a_views/a_front.dxf")).unwrap();
     assert!(a.contains("$INSUNITS\n 70\n2\n"), "override scales to feet");
 }
 
@@ -496,7 +504,7 @@ fn house_test_file_views_measure_exactly_via_cli() {
     let house = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("../../examples/test-files/test-house-mesh-meters.ply");
     let house = house.to_str().unwrap().to_string();
-    let out = plyforge(
+    let out = scanforge(
         &[
             "views",
             &house,
@@ -525,13 +533,16 @@ fn house_test_file_views_measure_exactly_via_cli() {
         "{stdout}"
     );
     // Without -u the declared meters are used, output unchanged.
-    let out = plyforge(&[&house, "-o", "house.dxf"], &dir);
+    let out = scanforge(&[&house, "-o", "."], &dir);
     assert_eq!(out.status.code(), Some(0));
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(
         stdout.contains("Units: meters (declared in file) — output unchanged."),
         "{stdout}"
     );
-    let dxf = std::fs::read_to_string(dir.join("house.dxf")).unwrap();
+    let dxf = std::fs::read_to_string(
+        dir.join("test-house-mesh-meters_scanforge/test-house-mesh-meters.dxf"),
+    )
+    .unwrap();
     assert!(dxf.contains("$INSUNITS\n 70\n6\n"));
 }

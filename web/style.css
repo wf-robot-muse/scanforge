@@ -1,4 +1,4 @@
-/* PlyForge adaptive UI (v0.3.0).
+/* ScanForge adaptive UI (v0.3.0).
    Wide window: side rail + work area. Narrow window OR large platform
    font: top bar + segmented switch + single column. The breakpoint is
    in em, so it scales with the user's font size; layout sizes are in

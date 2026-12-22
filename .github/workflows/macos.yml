@@ -11,7 +11,7 @@ name: macOS
 # The .app inside the DMG is dual-mode like the other platforms:
 # open it normally for the GUI, or run the bundle executable from a
 # terminal for the CLI:
-#   /Applications/PlyForge.app/Contents/MacOS/PlyForge -?
+#   /Applications/ScanForge.app/Contents/MacOS/ScanForge -?
 # There is no separate macOS CLI download.
 
 on:
@@ -72,15 +72,15 @@ jobs:
           echo "Icon(s):"
           find "$app/Contents/Resources" -name '*.icns'
 
-          bin="$app/Contents/MacOS/PlyForge"
+          bin="$app/Contents/MacOS/ScanForge"
           if [ ! -x "$bin" ]; then
             # Transitional fallback while the binary rename lands.
-            fallback="$app/Contents/MacOS/plyforge-gui"
+            fallback="$app/Contents/MacOS/scanforge-gui"
             if [ -x "$fallback" ]; then
-              echo "WARNING: bundle executable is still named plyforge-gui"
+              echo "WARNING: bundle executable is still named scanforge-gui"
               bin="$fallback"
             else
-              echo "No PlyForge (or plyforge-gui) executable in $app/Contents/MacOS:"
+              echo "No ScanForge (or scanforge-gui) executable in $app/Contents/MacOS:"
               ls -la "$app/Contents/MacOS" || true
               exit 1
             fi
@@ -114,18 +114,18 @@ jobs:
             wait "$pid" || code=$?
             out=$(cat "$outfile")
             rm -f "$outfile"
-            echo "--- PlyForge $* -> exit $code"
+            echo "--- ScanForge $* -> exit $code"
             echo "$out"
             if [ "$code" -ne "$want_exit" ]; then
-              echo "FAIL: PlyForge $*: exit $code, expected $want_exit"
+              echo "FAIL: ScanForge $*: exit $code, expected $want_exit"
               exit 1
             fi
             if [ -n "$want_pattern" ] && ! printf '%s' "$out" | grep -qiE -- "$want_pattern"; then
-              echo "FAIL: PlyForge $*: output does not match /$want_pattern/"
+              echo "FAIL: ScanForge $*: output does not match /$want_pattern/"
               exit 1
             fi
           }
-          expect 0 'plyforge' '-?'
+          expect 0 'scanforge' '-?'
           expect 0 "${VERSION//./\\.}" --version
           expect 2 'did you mean' --unit m
           expect 5 'does not exist' no-such-file.ply -u m
@@ -143,7 +143,7 @@ jobs:
             ls -la src-tauri/target/release/bundle/dmg/ || true
             exit 1
           fi
-          cp "${dmgs[0]}" "dist-artifacts/PlyForge_${VERSION}_aarch64.dmg"
+          cp "${dmgs[0]}" "dist-artifacts/ScanForge_${VERSION}_aarch64.dmg"
           ls -la dist-artifacts
           count=$(find dist-artifacts -type f | wc -l)
           if [ "$count" -ne 1 ]; then
@@ -154,7 +154,7 @@ jobs:
       - name: Upload artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: plyforge-macos-arm64
+          name: scanforge-macos-arm64
           path: dist-artifacts/*
           if-no-files-found: error
 

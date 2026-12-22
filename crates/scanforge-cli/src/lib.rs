@@ -1,14 +1,14 @@
-//! PlyForge command-line interface, as a library.
+//! ScanForge command-line interface, as a library.
 //!
-//! Since v0.3.0 there is one PlyForge file per platform and it is both
+//! Since v0.3.0 there is one ScanForge file per platform and it is both
 //! the GUI and the CLI: opened with no arguments it shows the window,
 //! run with arguments it executes this CLI. That is why the CLI lives
 //! in a library — the desktop binary (`src-tauri`) calls [`run_cli`]
-//! when arguments are present, and the standalone `plyforge` binary
+//! when arguments are present, and the standalone `scanforge` binary
 //! (kept for tests and CI smoke checks, no longer published) calls it
 //! always. [`launch_mode`] is the one dispatch decision both share.
 //!
-//! Thin shell over `plyforge-core`: parse switches (short and long forms
+//! Thin shell over `scanforge-core`: parse switches (short and long forms
 //! are exact aliases; `-?`, `-h`, and `--help` all show help), expand
 //! wildcards on platforms whose shell does not (Windows), convert each
 //! input with a progress bar, print summaries, and map failures to the
@@ -31,13 +31,13 @@ use std::io::{IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
-use plyforge_core::{
-    convert_file, generate_views_file, help_text, inspect_file, parse_view_formats, thousands,
+use scanforge_core::{
+    convert_job_file, help_text, inspect_file, parse_view_formats, thousands, views_job_file,
     ConvertOptions, ErrorKind, Mode, PlyError, Progress, ProgressSink, Reduce, Summary, Unit,
     Units, ViewKind, ViewsOptions, VERSION,
 };
 
-/// Which face of the single dual-mode PlyForge file to run.
+/// Which face of the single dual-mode ScanForge file to run.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LaunchMode {
     /// No arguments: open the GUI window (double-click / Finder /
@@ -72,15 +72,15 @@ enum Command {
 impl Command {
     fn usage(self) -> &'static str {
         match self {
-            Command::Convert => "plyforge [OPTIONS] <input.ply> [more.ply ...] -u <units>",
-            Command::Views => "plyforge views <input.ply> [more.ply ...] -u <units> [OPTIONS]",
+            Command::Convert => "scanforge [OPTIONS] <input.ply> [more.ply ...] -u <units>",
+            Command::Views => "scanforge views <input.ply> [more.ply ...] -u <units> [OPTIONS]",
         }
     }
 
     fn example(self) -> &'static str {
         match self {
-            Command::Convert => "plyforge scan.ply -u m:ft",
-            Command::Views => "plyforge views house.ply -u m:ft --section 4",
+            Command::Convert => "scanforge scan.ply -u m:ft",
+            Command::Views => "scanforge views house.ply -u m:ft --section 4",
         }
     }
 
@@ -119,7 +119,7 @@ impl Command {
 /// prints this after an `Error: ` prefix on stderr.
 fn format_cli_error(command: Command, headline: &str) -> String {
     format!(
-        "{headline}\n\nUsage: {}\nExample: {}\n\nRun 'plyforge -?' for full help with examples.",
+        "{headline}\n\nUsage: {}\nExample: {}\n\nRun 'scanforge -?' for full help with examples.",
         command.usage(),
         command.example()
     )
@@ -178,7 +178,7 @@ fn unknown_switch_error(command: Command, unknown: &str) -> PlyError {
     let list = command.switches().join(", ");
     usage_error(
         command,
-        format!("Unknown switch \"{unknown}\".{suggestion} PlyForge switches: {list} (short forms: -u -o -f -m -r -q -h -? -V)."),
+        format!("Unknown switch \"{unknown}\".{suggestion} ScanForge switches: {list} (short forms: -u -o -f -m -r -q -h -? -V)."),
     )
 }
 
@@ -205,7 +205,7 @@ struct Args {
     quiet: bool,
 }
 
-/// Parsed `plyforge views ...` command line.
+/// Parsed `scanforge views ...` command line.
 struct ViewsArgs {
     inputs: Vec<String>,
     output: Option<String>,
@@ -246,7 +246,7 @@ pub fn run_cli(argv: &[String]) -> i32 {
         Ok(code) => code,
         Err(_) => {
             let error = PlyError::internal(
-                "Something unexpected failed inside PlyForge. No output was                  finalized. Please re-run with the same command; if it fails                  again, report the input file and command line as a bug.",
+                "Something unexpected failed inside ScanForge. No output was                  finalized. Please re-run with the same command; if it fails                  again, report the input file and command line as a bug.",
             );
             eprintln!("Error: {}", error.message);
             error.kind.exit_code()
@@ -335,7 +335,7 @@ fn parse_args(argv: &[String]) -> Result<Parsed, PlyError> {
         match name.as_str() {
             "-h" | "-?" | "--help" => return Ok(Parsed::Print(help_text())),
             "-V" | "--version" => {
-                return Ok(Parsed::Print(format!("plyforge {VERSION}\n")));
+                return Ok(Parsed::Print(format!("scanforge {VERSION}\n")));
             }
             "-o" | "--output" => args.output = Some(take_value("--output")?),
             "-f" | "--format" => args.format = take_value("--format")?,
@@ -371,7 +371,7 @@ fn parse_args(argv: &[String]) -> Result<Parsed, PlyError> {
                             'q' => args.quiet = true,
                             'h' | '?' => return Ok(Parsed::Print(help_text())),
                             'V' => {
-                                return Ok(Parsed::Print(format!("plyforge {VERSION}\n")));
+                                return Ok(Parsed::Print(format!("scanforge {VERSION}\n")));
                             }
                             _ => unreachable!(),
                         }
@@ -417,7 +417,7 @@ fn resolve_units(
         Some(unit) => Ok((Units::label_only(unit), Some(unit))),
         None => Err(option_error(
             command,
-            plyforge_core::units::missing_units_error(),
+            scanforge_core::units::missing_units_error(),
         )),
     }
 }
@@ -438,7 +438,7 @@ fn run(args: &Args) -> i32 {
         let error = option_error(
             Command::Convert,
             PlyError::invalid_option(format!(
-                "Output format \"{}\" is not available in PlyForge {VERSION}: \
+                "Output format \"{}\" is not available in ScanForge {VERSION}: \
                  conversion writes DXF only (the architecture supports more \
                  formats later). Valid value: dxf. Use -f dxf, or drop --format \
                  since dxf is the default.",
@@ -475,9 +475,10 @@ fn run(args: &Args) -> i32 {
         .map(|input| resolve_units(Command::Convert, args.units, input))
         .collect();
 
-    // Resolve output destinations.
-    let outputs = match resolve_outputs(&inputs, args.output.as_deref()) {
-        Ok(outputs) => outputs,
+    // -o is the output ROOT: each conversion creates its
+    // <name>_scanforge/ job folder under it (default: beside input).
+    let output_root = match resolve_output_root(args.output.as_deref()) {
+        Ok(root) => root,
         Err(error) => {
             eprintln!("Error: {}", error.message);
             return error.kind.exit_code();
@@ -488,12 +489,7 @@ fn run(args: &Args) -> i32 {
     let mut failures: Vec<(PathBuf, PlyError)> = Vec::new();
     let mut converted = 0usize;
 
-    for (index, ((input, output), units_result)) in inputs
-        .iter()
-        .zip(outputs.iter())
-        .zip(units_per_file.iter())
-        .enumerate()
-    {
+    for (index, (input, units_result)) in inputs.iter().zip(units_per_file.iter()).enumerate() {
         let (units, declared) = match units_result {
             Ok(pair) => *pair,
             Err(error) => {
@@ -509,15 +505,17 @@ fn run(args: &Args) -> i32 {
             restart: args.restart,
         };
         let mut bar = ProgressBar::new(args.quiet, index + 1, total, input);
-        match convert_file(input, output, &options, &mut bar) {
-            Ok(summary) => {
+        match convert_job_file(input, output_root.as_deref(), &options, &mut bar) {
+            Ok(job) => {
+                let summary = &job.summary;
+                let output = &job.folder;
                 bar.finish();
                 converted += 1;
                 if !args.quiet {
                     if let Some(unit) = declared {
                         println!("{}", declared_units_notice(unit));
                     }
-                    println!("{}", summary_line(input, output, &options, &summary));
+                    println!("{}", summary_line(input, output, &options, summary));
                     for note in &summary.notes {
                         println!("  Note: {note}");
                     }
@@ -566,7 +564,7 @@ fn expand_inputs(patterns: &[String]) -> Result<Vec<PathBuf>, PlyError> {
                         ErrorKind::InputUnreadable,
                         format!(
                             "No files match \"{pattern}\". Check the folder and the \
-                             pattern; PlyForge expands * and ? wildcards itself so \
+                             pattern; ScanForge expands * and ? wildcards itself so \
                              they work the same on Windows, macOS, and Linux."
                         ),
                     ));
@@ -580,43 +578,35 @@ fn expand_inputs(patterns: &[String]) -> Result<Vec<PathBuf>, PlyError> {
     Ok(inputs)
 }
 
-/// Decide each output path. Default: beside the input, `.dxf` extension.
-/// `-o` with one input may name the file or a folder; with several
-/// inputs it must be a folder (created if needed).
-fn resolve_outputs(inputs: &[PathBuf], output: Option<&str>) -> Result<Vec<PathBuf>, PlyError> {
-    let default_for = |input: &Path| -> PathBuf {
-        let mut path = input.to_path_buf();
-        path.set_extension("dxf");
-        path
-    };
+/// Resolve the `-o` output root. Every conversion creates a
+/// `<name>_scanforge/` job folder (DXF + texture + report) under
+/// this root; without `-o` the job folder goes beside the input.
+/// Naming a `.dxf` file is refused with the job-folder explanation.
+fn resolve_output_root(output: Option<&str>) -> Result<Option<PathBuf>, PlyError> {
     let Some(output) = output else {
-        return Ok(inputs.iter().map(|i| default_for(i)).collect());
+        return Ok(None);
     };
     let output_path = PathBuf::from(output);
-    let looks_like_file = output_path
+    if output_path
         .extension()
         .map(|e| e.eq_ignore_ascii_case("dxf"))
-        .unwrap_or(false);
-
-    if inputs.len() == 1 && looks_like_file {
-        return Ok(vec![output_path]);
-    }
-    if inputs.len() > 1 && looks_like_file {
+        .unwrap_or(false)
+    {
         return Err(usage_error(
             Command::Convert,
             format!(
-                "--output \"{output}\" names a single .dxf file, but {} inputs were \
-                 given; they cannot all write to one file. Give an output folder \
-                 instead (for example -o converted/), or convert one file at a time.",
-                inputs.len()
+                "--output \"{output}\" names a .dxf file, but ScanForge always \
+                 creates a job folder (<name>_scanforge/ containing the DXF, any \
+                 texture image, and scanforge-report.txt). Give -o the folder \
+                 under which job folders should be created (for example \
+                 -o converted/), or drop -o to create the job folder beside \
+                 each input."
             ),
         ));
     }
-    // Folder destination: create it if missing so `-o converted/` just
-    // works in scripts.
     if !output_path.exists() {
         std::fs::create_dir_all(&output_path).map_err(|e| {
-            plyforge_core::error::output_io_error(
+            scanforge_core::error::output_io_error(
                 &format!("output folder \"{}\"", output_path.display()),
                 &e,
             )
@@ -625,21 +615,13 @@ fn resolve_outputs(inputs: &[PathBuf], output: Option<&str>) -> Result<Vec<PathB
         return Err(usage_error(
             Command::Convert,
             format!(
-                "--output \"{output}\" exists and is not a folder. Give a folder for \
-                 batch output, or a .dxf file name for a single input."
+                "--output \"{output}\" exists and is not a folder. Give the \
+                 output root folder under which <name>_scanforge/ job folders \
+                 are created."
             ),
         ));
     }
-    Ok(inputs
-        .iter()
-        .map(|input| {
-            let name = default_for(input)
-                .file_name()
-                .map(|n| n.to_os_string())
-                .unwrap_or_else(|| "output.dxf".into());
-            output_path.join(name)
-        })
-        .collect())
+    Ok(Some(output_path))
 }
 
 /// Expand a `*`/`?` wildcard against its folder listing.
@@ -654,7 +636,7 @@ fn expand_wildcard(pattern: &str) -> Result<Vec<PathBuf>, PlyError> {
         .map(|p| p.to_path_buf())
         .unwrap_or_else(|| PathBuf::from("."));
     let entries = std::fs::read_dir(&folder_path).map_err(|e| {
-        plyforge_core::error::input_io_error(&format!("folder \"{}\"", folder_path.display()), &e)
+        scanforge_core::error::input_io_error(&format!("folder \"{}\"", folder_path.display()), &e)
     })?;
     let mut matches = Vec::new();
     for entry in entries.flatten() {
@@ -708,14 +690,14 @@ fn summary_line(input: &Path, output: &Path, options: &ConvertOptions, s: &Summa
     match s.mode_used {
         Mode::Mesh => {
             text += &format!(
-                ", {} faces in, {} faces out in {} polyface {}",
+                ", {} faces in, {} faces out in {} {}",
                 thousands(s.faces_in),
                 thousands(s.faces_out),
                 thousands(s.entities_out),
                 if s.entities_out == 1 {
-                    "entity"
+                    "DXF entity"
                 } else {
-                    "entities"
+                    "DXF entities"
                 }
             );
         }
@@ -764,7 +746,7 @@ struct ProgressBar {
     file_name: String,
     started: Instant,
     stage_started: Instant,
-    last_stage: Option<plyforge_core::Stage>,
+    last_stage: Option<scanforge_core::Stage>,
     last_draw: Instant,
     drawn: bool,
 }
@@ -854,7 +836,7 @@ impl ProgressSink for ProgressBar {
     }
 }
 
-/// Parse `plyforge views ...` switches. Same conventions as convert:
+/// Parse `scanforge views ...` switches. Same conventions as convert:
 /// short/long aliases, `--name value` and `--name=value`.
 fn parse_views_args(argv: &[String]) -> Result<Parsed, PlyError> {
     let mut args = ViewsArgs {
@@ -906,7 +888,7 @@ fn parse_views_args(argv: &[String]) -> Result<Parsed, PlyError> {
         match name.as_str() {
             "-h" | "-?" | "--help" => return Ok(Parsed::Print(help_text())),
             "-V" | "--version" => {
-                return Ok(Parsed::Print(format!("plyforge {VERSION}\n")));
+                return Ok(Parsed::Print(format!("scanforge {VERSION}\n")));
             }
             "-o" | "--output" => args.output = Some(take_value("--output", "views/")?),
             "-f" | "--format" => {
@@ -1015,17 +997,10 @@ fn run_views(args: &ViewsArgs) -> i32 {
             reduce: args.reduce,
             previews: false,
         };
-        let output_dir = match &args.output {
-            Some(dir) => PathBuf::from(dir),
-            None => input
-                .parent()
-                .filter(|p| !p.as_os_str().is_empty())
-                .map(|p| p.to_path_buf())
-                .unwrap_or_else(|| PathBuf::from(".")),
-        };
+        let output_root = args.output.as_ref().map(PathBuf::from);
         let mut bar = ProgressBar::new(args.quiet, index + 1, total, input);
-        match generate_views_file(input, &output_dir, &options, &mut bar) {
-            Ok(summary) => {
+        match views_job_file(input, output_root.as_deref(), &options, &mut bar) {
+            Ok((output_dir, summary)) => {
                 bar.finish();
                 done += 1;
                 if !args.quiet {
@@ -1150,7 +1125,7 @@ mod tests {
         );
         assert!(err.message.contains("Usage:"), "{}", err.message);
         assert!(err.message.contains("Example:"), "{}", err.message);
-        assert!(err.message.contains("plyforge -?"), "{}", err.message);
+        assert!(err.message.contains("scanforge -?"), "{}", err.message);
 
         let err = parse_args(&argv(&["views", "house.ply", "--sectoin", "4"]))
             .err()
@@ -1160,7 +1135,7 @@ mod tests {
             "{}",
             err.message
         );
-        assert!(err.message.contains("plyforge views"), "{}", err.message);
+        assert!(err.message.contains("scanforge views"), "{}", err.message);
     }
 
     #[test]
@@ -1178,7 +1153,7 @@ mod tests {
         // Valid values are listed, with usage + example + help pointer.
         assert!(err.message.contains("mm"), "{}", err.message);
         assert!(err.message.contains("Example:"), "{}", err.message);
-        assert!(err.message.contains("plyforge -?"), "{}", err.message);
+        assert!(err.message.contains("scanforge -?"), "{}", err.message);
     }
 
     #[test]

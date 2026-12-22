@@ -9,7 +9,7 @@
         "height": 760,
         "minHeight": 480,
         "minWidth": 360,
-        "title": "PlyForge",
+        "title": "ScanForge",
         "width": 860
       }
     ],
@@ -29,7 +29,7 @@
       "icons/icon.icns",
       "icons/icon.ico"
     ],
-    "longDescription": "PlyForge converts .ply files (mesh and point cloud) to AutoCAD-compatible DXF, with declared units, optional reduction, and resumable conversions for large files. Views mode auto-aligns a model to its principal axes and generates the six principal orthogonal views plus an optional section cut as PNG renders and DXF linework with scale bars and dimensions.",
+    "longDescription": "ScanForge converts .ply files (mesh and point cloud) to AutoCAD-compatible DXF, with declared units, optional reduction, and resumable conversions for large files. Views mode auto-aligns a model to its principal axes and generates the six principal orthogonal views plus an optional section cut as PNG renders and DXF linework with scale bars and dimensions.",
     "publisher": "Wade Feltman",
     "shortDescription": "Convert PLY mesh/point-cloud files to AutoCAD DXF; generate six orthogonal views",
     "targets": [
@@ -38,7 +38,7 @@
       "app"
     ]
   },
-  "identifier": "com.wf.robot.muse.plyforge",
-  "productName": "PlyForge",
-  "version": "0.5.0"
+  "identifier": "com.wf.robot.muse.scanforge",
+  "productName": "ScanForge",
+  "version": "1.0.0"
 }

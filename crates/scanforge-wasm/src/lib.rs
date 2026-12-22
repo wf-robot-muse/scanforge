@@ -1,15 +1,15 @@
-//! WebAssembly bindings for the PlyForge web version.
+//! WebAssembly bindings for the ScanForge web version.
 //!
 //! The browser reads the user's PLY file locally and hands the bytes to
 //! [`convert_ply`]; the DXF bytes come back for download. Nothing is
 //! uploaded anywhere — conversion happens entirely in the tab, using the
-//! same `plyforge-core` engine as the desktop app and CLI. The only
+//! same `scanforge-core` engine as the desktop app and CLI. The only
 //! desktop feature the web version lacks is checkpoint/resume (a browser
 //! tab has nowhere durable to keep a checkpoint), and the page says so.
 
-use plyforge_core::{
-    convert_bytes, help_topics_json, inspect_bytes, ConvertOptions, Mode, Progress, ProgressSink,
-    Reduce, Units, VERSION,
+use scanforge_core::{
+    convert_job_bytes, help_topics_json, inspect_bytes, views_job_bytes, ConvertOptions, Mode,
+    Progress, ProgressSink, Reduce, Units, VERSION,
 };
 use wasm_bindgen::prelude::*;
 
@@ -39,7 +39,7 @@ impl ProgressSink for JsSink {
 fn parse_options(units: &str, mode: &str, reduce: &str) -> Result<ConvertOptions, JsValue> {
     let units = if units.trim().is_empty() {
         return Err(JsValue::from_str(
-            &plyforge_core::units::missing_units_error().message,
+            &scanforge_core::units::missing_units_error().message,
         ));
     } else {
         Units::parse(units).map_err(|e| JsValue::from_str(&e.message))?
@@ -93,16 +93,16 @@ pub fn inspect_ply(bytes: &[u8], label: &str) -> Result<String, JsValue> {
 /// via getters.
 #[wasm_bindgen]
 pub struct ConvertResult {
-    dxf: Vec<u8>,
+    zip: Vec<u8>,
     summary: String,
 }
 
 #[wasm_bindgen]
 impl ConvertResult {
-    /// The converted DXF file bytes.
+    /// The job-folder ZIP bytes (<name>_scanforge/ with DXF + report).
     #[wasm_bindgen(getter)]
-    pub fn dxf(&self) -> Vec<u8> {
-        self.dxf.clone()
+    pub fn zip(&self) -> Vec<u8> {
+        self.zip.clone()
     }
 
     /// Human-readable conversion summary (same wording as CLI/GUI).
@@ -131,43 +131,43 @@ pub fn convert_ply(
 ) -> Result<ConvertResult, JsValue> {
     let options = parse_options(units, mode, reduce)?;
     let mut sink = JsSink { callback: progress };
-    let (dxf, summary) = convert_bytes(bytes, label, &options, &mut sink)
+    let (zip, summary) = convert_job_bytes(bytes, label, &options, &mut sink)
         .map_err(|e| JsValue::from_str(&e.message))?;
 
     let mut text = format!(
         "Converted {} -> DXF ({}): {} vertices in",
         label,
         options.units.describe(),
-        plyforge_core::thousands(summary.vertices_in)
+        scanforge_core::thousands(summary.vertices_in)
     );
     if summary.mode_used == Mode::Mesh {
         text += &format!(
-            ", {} faces in, {} faces out in {} polyface {}",
-            plyforge_core::thousands(summary.faces_in),
-            plyforge_core::thousands(summary.faces_out),
-            plyforge_core::thousands(summary.entities_out),
+            ", {} faces in, {} faces out in {} {}",
+            scanforge_core::thousands(summary.faces_in),
+            scanforge_core::thousands(summary.faces_out),
+            scanforge_core::thousands(summary.entities_out),
             if summary.entities_out == 1 {
-                "entity"
+                "DXF entity"
             } else {
-                "entities"
+                "DXF entities"
             }
         );
     } else {
         text += &format!(
             ", {} points out",
-            plyforge_core::thousands(summary.points_out)
+            scanforge_core::thousands(summary.points_out)
         );
     }
     text += &format!(
         ". Output {} bytes in {:.2}s.",
-        plyforge_core::thousands(summary.output_bytes),
+        scanforge_core::thousands(summary.output_bytes),
         summary.elapsed_secs
     );
     for note in &summary.notes {
         text += &format!("\nNote: {note}");
     }
 
-    Ok(ConvertResult { dxf, summary: text })
+    Ok(ConvertResult { zip, summary: text })
 }
 
 /// The shared help topics as JSON — the one help content source
@@ -181,10 +181,10 @@ pub fn help_topics() -> String {
 /// The shared help as plain text (identical to CLI `-?` output).
 #[wasm_bindgen]
 pub fn help_text() -> String {
-    plyforge_core::help_text()
+    scanforge_core::help_text()
 }
 
-/// PlyForge version string.
+/// ScanForge version string.
 #[wasm_bindgen]
 pub fn version() -> String {
     VERSION.to_string()
@@ -260,12 +260,10 @@ pub fn views_ply(
     reduce: &str,
     progress: Option<js_sys::Function>,
 ) -> Result<ViewsResult, JsValue> {
-    use plyforge_core::{
-        bundle_zip, generate_views_bytes, parse_view_formats, ViewKind, ViewsOptions,
-    };
+    use scanforge_core::{parse_view_formats, ViewKind, ViewsOptions};
     if units.trim().is_empty() {
         return Err(JsValue::from_str(
-            &plyforge_core::units::missing_units_error().message,
+            &scanforge_core::units::missing_units_error().message,
         ));
     }
     let units = Units::parse(units).map_err(|e| JsValue::from_str(&e.message))?;
@@ -302,13 +300,12 @@ pub fn views_ply(
         previews: true,
     };
     let mut sink = JsSink { callback: progress };
-    let (outputs, summary) = generate_views_bytes(bytes, label, base_name, &options, &mut sink)
+    let (zip, summary) = views_job_bytes(bytes, label, base_name, &options, &mut sink)
         .map_err(|e| JsValue::from_str(&e.message))?;
 
-    let file_count: usize = outputs
-        .iter()
-        .map(|o| o.png.is_some() as usize + o.dxf.is_some() as usize)
-        .sum();
+    let per_view = options.png as usize + options.dxf as usize;
+    let file_count: usize =
+        (options.views.len() + options.section.is_some() as usize) * per_view + 1;
     let mut text = format!(
         "Views for {} ({}): overall dimensions {} (auto-aligned to principal axes). \
          {} files in the ZIP, {} bytes total.",
@@ -316,7 +313,7 @@ pub fn views_ply(
         units.describe(),
         summary.dimensions_line(units),
         file_count,
-        plyforge_core::thousands(summary.output_bytes)
+        scanforge_core::thousands(summary.output_bytes)
     );
     for note in &summary.notes {
         text += &format!("\nNote: {note}");
@@ -331,7 +328,7 @@ pub fn views_ply(
             .join(",")
     );
     Ok(ViewsResult {
-        zip: bundle_zip(&outputs),
+        zip,
         summary: text,
         preview_names,
         previews: summary.previews.into_iter().map(|(_, png)| png).collect(),

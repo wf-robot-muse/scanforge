@@ -1,14 +1,14 @@
-//! PlyForge desktop GUI (Tauri 2) — command layer.
+//! ScanForge desktop GUI (Tauri 2) — command layer.
 //!
 //! The webview (`gui/`) is a clean single window; everything substantive
-//! happens here and in `plyforge-core`: inspecting dropped files,
+//! happens here and in `scanforge-core`: inspecting dropped files,
 //! converting with progress events, cancellation, and the shared help
 //! text. The frontend never touches the filesystem directly — paths come
 //! from the native dialog plugin or drag-and-drop, and all user text is
 //! rendered as text, never HTML (input-security rule).
 //!
 //! Conversions run on a blocking worker thread so the window stays
-//! responsive; progress is emitted as `plyforge-progress` events,
+//! responsive; progress is emitted as `scanforge-progress` events,
 //! throttled to ~10/second. Cancel sets a flag the engine polls at chunk
 //! boundaries — the checkpoint is kept, so converting again resumes.
 
@@ -17,8 +17,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use plyforge_core::{
-    convert_file, generate_views_file, help_topics_json, inspect_file, parse_view_formats,
+use scanforge_core::{
+    convert_job_file, convert_job_folder, help_topics_json, inspect_file, parse_view_formats,
+    views_job_file, views_job_folder,
     thousands, ConvertOptions, Mode, Progress, ProgressSink, Reduce, Units, ViewKind, ViewsOptions,
     VERSION,
 };
@@ -107,7 +108,7 @@ impl ProgressSink for GuiSink {
         }
         self.last_emit = Instant::now();
         let _ = self.app.emit(
-            "plyforge-progress",
+            "scanforge-progress",
             ProgressDto {
                 file_index: self.file_index,
                 file_total: self.file_total,
@@ -154,7 +155,7 @@ fn help_topics() -> String {
     help_topics_json()
 }
 
-/// PlyForge version for the About line.
+/// ScanForge version for the About line.
 #[tauri::command]
 fn version() -> String {
     VERSION.to_string()
@@ -177,7 +178,7 @@ async fn convert_files(
 ) -> Result<BatchDto, String> {
     // Parse options with the core parsers (identical errors to the CLI).
     if request.units.trim().is_empty() {
-        return Err(plyforge_core::units::missing_units_error().message);
+        return Err(scanforge_core::units::missing_units_error().message);
     }
     let units = Units::parse(&request.units).map_err(|e| e.message)?;
     let mode = Mode::parse(&request.mode).map_err(|e| e.message)?;
@@ -211,22 +212,13 @@ async fn convert_files(
 
         for (index, input) in request.paths.iter().enumerate() {
             let input_path = PathBuf::from(input);
-            let output_path = match &request.output_dir {
-                Some(dir) if !dir.trim().is_empty() => {
-                    let mut name = input_path.clone();
-                    name.set_extension("dxf");
-                    PathBuf::from(dir).join(
-                        name.file_name()
-                            .map(|n| n.to_os_string())
-                            .unwrap_or_else(|| "output.dxf".into()),
-                    )
-                }
-                _ => {
-                    let mut path = input_path.clone();
-                    path.set_extension("dxf");
-                    path
-                }
+            // Output folder field is the root; the job folder
+            // (<name>_scanforge/) is created under it.
+            let output_root = match &request.output_dir {
+                Some(dir) if !dir.trim().is_empty() => Some(PathBuf::from(dir)),
+                _ => None,
             };
+            let output_path = convert_job_folder(&input_path, output_root.as_deref());
             let file_name = input_path
                 .file_name()
                 .map(|n| n.to_string_lossy().into_owned())
@@ -239,20 +231,21 @@ async fn convert_files(
                 file_name,
                 last_emit: Instant::now() - Duration::from_secs(1),
             };
-            match convert_file(&input_path, &output_path, &options, &mut sink) {
-                Ok(summary) => {
+            match convert_job_file(&input_path, output_root.as_deref(), &options, &mut sink) {
+                Ok(job) => {
+                    let summary = job.summary;
                     converted += 1;
                     let mut message = format!("{} vertices in", thousands(summary.vertices_in));
                     if summary.mode_used == Mode::Mesh {
                         message += &format!(
-                            ", {} faces in, {} faces out in {} polyface {}",
+                            ", {} faces in, {} faces out in {} {}",
                             thousands(summary.faces_in),
                             thousands(summary.faces_out),
                             thousands(summary.entities_out),
                             if summary.entities_out == 1 {
-                                "entity"
+                                "DXF entity"
                             } else {
-                                "entities"
+                                "DXF entities"
                             }
                         );
                     } else {
@@ -386,10 +379,10 @@ pub fn run() {
             // the message still lands in the OS error log via stderr
             // when launched from a terminal.)
             eprintln!(
-                "Error: PlyForge GUI failed to start: {error}. On Windows the GUI \
+                "Error: ScanForge GUI failed to start: {error}. On Windows the GUI \
                  needs the Microsoft WebView2 runtime (preinstalled on Windows 11 \
                  and current Windows 10); on Linux it needs a graphical session. \
-                 The command line in this same file still works: PlyForge -?"
+                 The command line in this same file still works: ScanForge -?"
             );
             std::process::exit(15);
         });
@@ -478,7 +471,7 @@ async fn generate_views(
     request: ViewsRequest,
 ) -> Result<ViewsBatchDto, String> {
     if request.units.trim().is_empty() {
-        return Err(plyforge_core::units::missing_units_error().message);
+        return Err(scanforge_core::units::missing_units_error().message);
     }
     let units = Units::parse(&request.units).map_err(|e| e.message)?;
     let views = if request.views.trim().is_empty() {
@@ -531,14 +524,11 @@ async fn generate_views(
 
         for (index, input) in request.paths.iter().enumerate() {
             let input_path = PathBuf::from(input);
-            let output_dir = match &request.output_dir {
-                Some(dir) if !dir.trim().is_empty() => PathBuf::from(dir),
-                _ => input_path
-                    .parent()
-                    .filter(|p| !p.as_os_str().is_empty())
-                    .map(|p| p.to_path_buf())
-                    .unwrap_or_else(|| PathBuf::from(".")),
+            let output_root = match &request.output_dir {
+                Some(dir) if !dir.trim().is_empty() => Some(PathBuf::from(dir)),
+                _ => None,
             };
+            let output_dir = views_job_folder(&input_path, output_root.as_deref());
             let file_name = input_path
                 .file_name()
                 .map(|n| n.to_string_lossy().into_owned())
@@ -551,8 +541,8 @@ async fn generate_views(
                 file_name,
                 last_emit: Instant::now() - Duration::from_secs(1),
             };
-            match generate_views_file(&input_path, &output_dir, &options, &mut sink) {
-                Ok(summary) => {
+            match views_job_file(&input_path, output_root.as_deref(), &options, &mut sink) {
+                Ok((output_dir, summary)) => {
                     done += 1;
                     let message = format!(
                         "Overall dimensions: {} (auto-aligned to principal axes). \

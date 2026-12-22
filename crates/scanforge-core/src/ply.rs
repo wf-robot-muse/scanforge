@@ -246,32 +246,76 @@ impl Header {
         color_indices(v).is_some()
     }
 
-    /// Names of input data DXF cannot carry, for the honest-limits note
-    /// in the conversion summary (normals, UVs, alpha, extra elements).
+    /// True when faces carry red/green/blue color properties.
+    pub fn has_face_color(&self) -> bool {
+        self.face_element
+            .map(|i| color_indices(&self.elements[i]).is_some())
+            .unwrap_or(false)
+    }
+
+    /// Index of the `edge` element, if present (vertex1/vertex2 pairs).
+    pub fn edge_element(&self) -> Option<usize> {
+        self.elements.iter().position(|e| e.name == "edge")
+    }
+
+    /// Texture image named by a `comment TextureFile <image>` header
+    /// line (the Metashape/Geomagic convention), if declared. Only the
+    /// file name is returned; callers must treat it as untrusted and
+    /// never follow directory components out of the input folder.
+    pub fn texture_file(&self) -> Option<String> {
+        for comment in &self.comments {
+            let text = comment.strip_prefix("comment").unwrap_or(comment).trim();
+            if let Some(rest) = text.strip_prefix("TextureFile") {
+                let name = rest.trim().trim_matches('"');
+                if !name.is_empty() && name.len() <= 512 {
+                    return Some(name.to_string());
+                }
+            }
+        }
+        None
+    }
+
+    /// Scalar property names on vertex/face elements that ScanForge
+    /// carries as DXF XDATA (everything except coordinates, color,
+    /// alpha, UVs, and normals, which have their own handling).
+    pub fn scalar_field_names(&self) -> Vec<String> {
+        let mut names = Vec::new();
+        for (i, el) in self.elements.iter().enumerate() {
+            if i != self.vertex_element && Some(i) != self.face_element {
+                continue;
+            }
+            for prop in &el.properties {
+                if let Property::Scalar { name, .. } = prop {
+                    if !is_reserved_property(name) && !names.contains(name) {
+                        names.push(name.clone());
+                    }
+                }
+            }
+        }
+        names
+    }
+
+    /// Names of input data DXF cannot carry, for the honest-limits
+    /// note in the conversion report. Since ScanForge 1.0 this is
+    /// short: face/vertex color, alpha, classification/material
+    /// layers, scalar fields and IDs (XDATA), edges, UVs (XDATA +
+    /// MATERIAL texture), and header metadata all convert. What
+    /// remains: vertex normals (report-only; DXF derives shading
+    /// normals) and non-geometry elements other than `edge`.
     pub fn data_dxf_cannot_carry(&self) -> Vec<String> {
         let mut dropped = Vec::new();
         let v = &self.elements[self.vertex_element];
         let names: Vec<&str> = v.properties.iter().map(|p| p.name()).collect();
         if names.iter().any(|n| matches!(*n, "nx" | "ny" | "nz")) {
-            dropped
-                .push("vertex normals (DXF mesh/point entities have nowhere to store them)".into());
-        }
-        if names
-            .iter()
-            .any(|n| matches!(*n, "u" | "v" | "texture_u" | "texture_v" | "s" | "t"))
-        {
-            dropped.push("texture coordinates / UVs (DXF carries no texture mapping for mesh or point entities)".into());
-        }
-        if names
-            .iter()
-            .any(|n| matches!(*n, "alpha" | "diffuse_alpha"))
-        {
-            dropped.push("vertex alpha/transparency (DXF true color has no alpha channel)".into());
+            dropped.push(
+                "vertex normals (DXF mesh/point entities have nowhere to store them;                  AutoCAD derives shading normals from the geometry)"
+                    .into(),
+            );
         }
         for (i, el) in self.elements.iter().enumerate() {
-            if i != self.vertex_element && Some(i) != self.face_element {
+            if i != self.vertex_element && Some(i) != self.face_element && el.name != "edge" {
                 dropped.push(format!(
-                    "element \"{}\" ({} records; only vertex and face geometry converts to DXF)",
+                    "element \"{}\" ({} records; no DXF equivalent)",
                     el.name, el.count
                 ));
             }
@@ -295,8 +339,46 @@ fn color_indices(element: &Element) -> Option<(usize, usize, usize)> {
     ))
 }
 
-/// One vertex: position plus optional true color.
-#[derive(Debug, Clone, Copy, Default)]
+/// Property names with dedicated handling (not XDATA scalar fields).
+pub fn is_reserved_property(name: &str) -> bool {
+    matches!(
+        name,
+        "x" | "y"
+            | "z"
+            | "red"
+            | "green"
+            | "blue"
+            | "diffuse_red"
+            | "diffuse_green"
+            | "diffuse_blue"
+            | "alpha"
+            | "diffuse_alpha"
+            | "nx"
+            | "ny"
+            | "nz"
+            | "u"
+            | "v"
+            | "s"
+            | "t"
+            | "texture_u"
+            | "texture_v"
+            | "vertex1"
+            | "vertex2"
+    )
+}
+
+/// Classification/material property names that become DXF layers.
+pub fn is_layer_property(name: &str) -> bool {
+    matches!(
+        name,
+        "classification" | "class" | "material" | "material_index" | "material_id"
+    )
+}
+
+/// One vertex: position, optional true color/alpha/UV, and every
+/// other scalar property (scalar fields, classification, IDs) kept
+/// for XDATA/layer conversion.
+#[derive(Debug, Clone, Default)]
 pub struct Vertex {
     /// X coordinate (unscaled, as stored in the PLY).
     pub x: f64,
@@ -306,6 +388,22 @@ pub struct Vertex {
     pub z: f64,
     /// True color if the PLY carries vertex colors.
     pub color: Option<[u8; 3]>,
+    /// Alpha (opacity) 0-255 if the PLY carries it.
+    pub alpha: Option<u8>,
+    /// Texture coordinates if the PLY carries UVs.
+    pub uv: Option<[f64; 2]>,
+    /// All other scalar properties, in header order.
+    pub extras: Vec<(String, ScalarValue)>,
+}
+
+impl Vertex {
+    /// Value of a classification/material property, for layer naming.
+    pub fn layer_value(&self) -> Option<(String, ScalarValue)> {
+        self.extras
+            .iter()
+            .find(|(n, _)| is_layer_property(n))
+            .cloned()
+    }
 }
 
 /// One face: vertex indices (0-based, as stored) plus optional face color.
@@ -315,6 +413,38 @@ pub struct Face {
     pub indices: Vec<u32>,
     /// Face true color if the PLY carries per-face colors.
     pub color: Option<[u8; 3]>,
+    /// Face alpha (opacity) 0-255 if present.
+    pub alpha: Option<u8>,
+    /// Per-corner texture coordinates (`texcoord` list), if present.
+    pub texcoords: Vec<f64>,
+    /// All other scalar properties, in header order.
+    pub extras: Vec<(String, ScalarValue)>,
+}
+
+impl Face {
+    /// Value of a classification/material property, for layer naming.
+    pub fn layer_value(&self) -> Option<(String, ScalarValue)> {
+        self.extras
+            .iter()
+            .find(|(n, _)| is_layer_property(n))
+            .cloned()
+    }
+}
+
+/// One `edge` element record: two vertex indices plus color/alpha/
+/// scalar properties.
+#[derive(Debug, Clone, Default)]
+pub struct Edge {
+    /// First vertex index.
+    pub a: u32,
+    /// Second vertex index.
+    pub b: u32,
+    /// True color if present.
+    pub color: Option<[u8; 3]>,
+    /// Alpha (opacity) 0-255 if present.
+    pub alpha: Option<u8>,
+    /// All other scalar properties, in header order.
+    pub extras: Vec<(String, ScalarValue)>,
 }
 
 /// Buffered, offset-tracking byte source over any `Read + Seek` (a file
@@ -466,21 +596,25 @@ impl<R: Read + Seek> Source<R> {
 }
 
 /// A scalar value read from a record, before interpretation.
-#[derive(Debug, Clone, Copy)]
-enum ScalarValue {
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum ScalarValue {
+    /// Integer-typed property value.
     Int(i64),
+    /// Float-typed property value.
     Float(f64),
 }
 
 impl ScalarValue {
-    fn as_f64(self) -> f64 {
+    /// Numeric value as f64.
+    pub fn as_f64(self) -> f64 {
         match self {
             ScalarValue::Int(i) => i as f64,
             ScalarValue::Float(f) => f,
         }
     }
 
-    fn as_i64(self) -> i64 {
+    /// Numeric value truncated to i64.
+    pub fn as_i64(self) -> i64 {
         match self {
             ScalarValue::Int(i) => i,
             ScalarValue::Float(f) => f as i64,
@@ -500,6 +634,42 @@ impl ScalarValue {
             _ => self.as_i64().clamp(0, 255) as u8,
         }
     }
+}
+
+/// Build the extras/alpha/UV triple from a record's scalar values.
+/// `values[i]` corresponds to `element.properties[i]`; list properties
+/// carry a placeholder and are skipped.
+#[allow(clippy::type_complexity)]
+fn record_extras(
+    element: &Element,
+    values: &[Option<ScalarValue>],
+) -> (Option<u8>, Option<[f64; 2]>, Vec<(String, ScalarValue)>) {
+    let mut alpha = None;
+    let mut uv_u = None;
+    let mut uv_v = None;
+    let mut extras = Vec::new();
+    for (i, prop) in element.properties.iter().enumerate() {
+        let Property::Scalar { ty, name } = prop else {
+            continue;
+        };
+        let Some(value) = values.get(i).copied().flatten() else {
+            continue;
+        };
+        match name.as_str() {
+            "alpha" | "diffuse_alpha" => {
+                alpha = Some(value.as_color_channel(*ty));
+            }
+            "u" | "s" | "texture_u" => uv_u = Some(value.as_f64()),
+            "v" | "t" | "texture_v" => uv_v = Some(value.as_f64()),
+            _ if is_reserved_property(name) => {}
+            _ => extras.push((name.clone(), value)),
+        }
+    }
+    let uv = match (uv_u, uv_v) {
+        (Some(u), Some(v)) => Some([u, v]),
+        _ => None,
+    };
+    (alpha, uv, extras)
 }
 
 /// Streaming PLY reader. After [`PlyReader::open`], call
@@ -603,7 +773,7 @@ impl<R: Read + Seek> PlyReader<R> {
                             return Err(PlyError::new(
                                 ErrorKind::UnsupportedPly,
                                 format!(
-                                    "{label} uses PLY format \"{other}\", which PlyForge \
+                                    "{label} uses PLY format \"{other}\", which ScanForge \
                                      does not support. Supported formats are ascii, \
                                      binary_little_endian, and binary_big_endian. \
                                      Re-export the file in one of those formats."
@@ -615,7 +785,7 @@ impl<R: Read + Seek> PlyReader<R> {
                         return Err(PlyError::new(
                             ErrorKind::UnsupportedPly,
                             format!(
-                                "{label} declares PLY version \"{version}\"; PlyForge \
+                                "{label} declares PLY version \"{version}\"; ScanForge \
                                  supports version 1.0 (the only version in real-world \
                                  use). Re-export as PLY 1.0 if your tool offers it."
                             ),
@@ -710,7 +880,7 @@ impl<R: Read + Seek> PlyReader<R> {
                                     ErrorKind::UnsupportedPly,
                                     format!(
                                         "{label} header line \"{}\" uses property type \
-                                         \"{first}\", which PlyForge does not support. \
+                                         \"{first}\", which ScanForge does not support. \
                                          Supported types: char, uchar, short, ushort, \
                                          int, uint, float, double (and the sized \
                                          spellings int8..float64).",
@@ -725,7 +895,7 @@ impl<R: Read + Seek> PlyReader<R> {
                 other => {
                     return Err(PlyError::invalid_ply(format!(
                         "{label} header contains an unrecognized line starting with \
-                         \"{other}\". PlyForge cannot safely guess what it means, so it \
+                         \"{other}\". ScanForge cannot safely guess what it means, so it \
                          will not convert the file. The header may be corrupt, or the \
                          file may use a nonstandard PLY dialect."
                     )))
@@ -735,7 +905,7 @@ impl<R: Read + Seek> PlyReader<R> {
 
         let format = format.ok_or_else(|| {
             PlyError::invalid_ply(format!(
-                "{label} header has no \"format\" line, so PlyForge cannot tell whether \
+                "{label} header has no \"format\" line, so ScanForge cannot tell whether \
                  the data is ASCII or binary. The header is corrupt."
             ))
         })?;
@@ -748,7 +918,7 @@ impl<R: Read + Seek> PlyReader<R> {
                 PlyError::new(
                     ErrorKind::UnsupportedPly,
                     format!(
-                        "{label} has no \"vertex\" element (found: {}). PlyForge converts \
+                        "{label} has no \"vertex\" element (found: {}). ScanForge converts \
                          vertex geometry — a mesh or point cloud — so there is nothing \
                          it can convert here.",
                         elements
@@ -800,7 +970,7 @@ impl<R: Read + Seek> PlyReader<R> {
                             ErrorKind::UnsupportedPly,
                             format!(
                                 "{label} has a \"face\" element but no vertex_indices \
-                                 list property (found: {}), so PlyForge cannot tell \
+                                 list property (found: {}), so ScanForge cannot tell \
                                  which vertices form each face.",
                                 f.properties
                                     .iter()
@@ -1149,11 +1319,18 @@ impl<R: Read + Seek> PlyReader<R> {
                     get(self, record, b).as_color_channel(element.scalar_type(b)),
                 ]
             });
+            let values: Vec<Option<ScalarValue>> = (0..element.properties.len())
+                .map(|pi| Some(get(self, record, pi)))
+                .collect();
+            let (alpha, uv, extras) = record_extras(&element, &values);
             out.push(Vertex {
                 x: get(self, record, self.v_x).as_f64(),
                 y: get(self, record, self.v_y).as_f64(),
                 z: get(self, record, self.v_z).as_f64(),
                 color,
+                alpha,
+                uv,
+                extras,
             });
         }
         self.current_index += want as u64;
@@ -1267,11 +1444,16 @@ impl<R: Read + Seek> PlyReader<R> {
                 values[b].as_color_channel(element.scalar_type(b)),
             ]
         });
+        let opt_values: Vec<Option<ScalarValue>> = values.iter().map(|v| Some(*v)).collect();
+        let (alpha, uv, extras) = record_extras(&element, &opt_values);
         Ok(Vertex {
             x: values[self.v_x].as_f64(),
             y: values[self.v_y].as_f64(),
             z: values[self.v_z].as_f64(),
             color,
+            alpha,
+            uv,
+            extras,
         })
     }
 
@@ -1301,6 +1483,7 @@ impl<R: Read + Seek> PlyReader<R> {
         let index = self.current_index;
         let vertex_count = self.header.vertex_count();
         let mut indices: Vec<u32> = Vec::new();
+        let mut texcoords: Vec<f64> = Vec::new();
         let mut color_values: Vec<Option<ScalarValue>> = vec![None; element.properties.len()];
 
         match self.header.format {
@@ -1345,11 +1528,39 @@ impl<R: Read + Seek> PlyReader<R> {
                                 .parse_scalar(*count_ty, token, "face list count")?
                                 .as_i64();
                             t += 1;
+                            if name == "texcoord" || name == "texture_coords" {
+                                if count < 0 || count as u64 > MAX_LIST_LEN {
+                                    return Err(PlyError::invalid_ply(format!(
+                                        "{} face {index} texcoord list claims {count} items, which is not plausible. The file is corrupt.",
+                                        self.label()
+                                    )));
+                                }
+                                for _ in 0..count {
+                                    let token = tokens.get(t).ok_or_else(|| {
+                                        PlyError::invalid_ply(format!(
+                                            "{} face {index} texcoord list ends early. The file is corrupt.",
+                                            self.label()
+                                        ))
+                                    })?;
+                                    texcoords.push(
+                                        self.parse_scalar(
+                                            *item_ty,
+                                            token,
+                                            &format!("face {index} texcoord"),
+                                        )?
+                                        .as_f64(),
+                                    );
+                                    t += 1;
+                                }
+                                continue;
+                            }
                             let items = self.read_ascii_list_items(
                                 &tokens, &mut t, count, *item_ty, index, name,
                             )?;
                             if Some(pi) == self.f_list {
                                 indices = items;
+                            } else if name == "texcoord" || name == "texture_coords" {
+                                texcoords = items.iter().map(|v| *v as f64).collect();
                             }
                         }
                     }
@@ -1392,6 +1603,10 @@ impl<R: Read + Seek> PlyReader<R> {
                                         vertex_count,
                                     )?);
                                 }
+                            } else if name == "texcoord" || name == "texture_coords" {
+                                for _ in 0..count {
+                                    texcoords.push(self.read_scalar(*item_ty)?.as_f64());
+                                }
                             } else {
                                 self.src.skip(count as u64 * item_ty.size() as u64)?;
                             }
@@ -1417,7 +1632,14 @@ impl<R: Read + Seek> PlyReader<R> {
                 color_values[b]?.as_color_channel(element.scalar_type(b)),
             ])
         });
-        Ok(Face { indices, color })
+        let (alpha, _uv, extras) = record_extras(&element, &color_values);
+        Ok(Face {
+            indices,
+            color,
+            alpha,
+            texcoords,
+            extras,
+        })
     }
 
     fn read_ascii_list_items(
@@ -1453,6 +1675,133 @@ impl<R: Read + Seek> PlyReader<R> {
             *t += 1;
         }
         Ok(items)
+    }
+
+    /// Read up to `max` edge records. Reader must be positioned in
+    /// the edge element (see [`Header::edge_element`]).
+    pub fn read_edge_chunk(&mut self, out: &mut Vec<Edge>, max: usize) -> Result<usize> {
+        out.clear();
+        let Some(edge_element) = self.header.edge_element() else {
+            return Ok(0);
+        };
+        let total = self.header.elements[edge_element].count;
+        let want = max.min((total - self.current_index.min(total)) as usize);
+        for _ in 0..want {
+            let edge = self.read_one_edge(edge_element)?;
+            out.push(edge);
+            self.current_index += 1;
+        }
+        Ok(out.len())
+    }
+
+    fn read_one_edge(&mut self, edge_element: usize) -> Result<Edge> {
+        let element = self.header.elements[edge_element].clone();
+        let index = self.current_index;
+        let vertex_count = self.header.vertex_count();
+        let mut values: Vec<Option<ScalarValue>> = vec![None; element.properties.len()];
+        match self.header.format {
+            PlyFormat::Ascii => {
+                if !self.read_ascii_line()? {
+                    return Err(self.truncated(
+                        edge_element,
+                        index,
+                        self.header.elements[edge_element].count,
+                    ));
+                }
+                let text = String::from_utf8_lossy(&self.line).into_owned();
+                let tokens: Vec<&str> = text.split_whitespace().collect();
+                let mut t = 0usize;
+                for (pi, prop) in element.properties.iter().enumerate() {
+                    match prop {
+                        Property::Scalar { ty, name } => {
+                            let token = tokens.get(t).ok_or_else(|| {
+                                PlyError::invalid_ply(format!(
+                                    "{} edge {index} has too few values (missing \"{name}\"). The file is corrupt.",
+                                    self.label()
+                                ))
+                            })?;
+                            values[pi] = Some(self.parse_scalar(
+                                *ty,
+                                token,
+                                &format!("edge {index} property \"{name}\""),
+                            )?);
+                            t += 1;
+                        }
+                        Property::List { count_ty, name, .. } => {
+                            let token = tokens.get(t).ok_or_else(|| {
+                                PlyError::invalid_ply(format!(
+                                    "{} edge {index} is missing its \"{name}\" list. The file is corrupt.",
+                                    self.label()
+                                ))
+                            })?;
+                            let count = self
+                                .parse_scalar(*count_ty, token, "edge list count")?
+                                .as_i64();
+                            if count < 0 || count as u64 > MAX_LIST_LEN {
+                                return Err(PlyError::invalid_ply(format!(
+                                    "{} edge {index} list \"{name}\" claims {count} items, which is not plausible. The file is corrupt.",
+                                    self.label()
+                                )));
+                            }
+                            t += 1 + count as usize;
+                        }
+                    }
+                }
+            }
+            _ => {
+                for (pi, prop) in element.properties.iter().enumerate() {
+                    match prop {
+                        Property::Scalar { ty, .. } => {
+                            values[pi] = Some(self.read_scalar(*ty)?);
+                        }
+                        Property::List {
+                            count_ty,
+                            item_ty,
+                            name,
+                        } => {
+                            let count = self.read_scalar(*count_ty)?.as_i64();
+                            if count < 0 || count as u64 > MAX_LIST_LEN {
+                                return Err(PlyError::invalid_ply(format!(
+                                    "{} edge {index} list \"{name}\" claims {count} items, which is not plausible. The file is corrupt.",
+                                    self.label()
+                                )));
+                            }
+                            self.src.skip(count as u64 * item_ty.size() as u64)?;
+                        }
+                    }
+                }
+            }
+        }
+        let get_index = |name: &str| -> Result<u32> {
+            let pi = element.scalar_index(name).ok_or_else(|| {
+                PlyError::new(
+                    ErrorKind::UnsupportedPly,
+                    format!(
+                        "{} edge element has no \"{name}\" property, so ScanForge cannot tell which vertices its edges join.",
+                        self.label()
+                    ),
+                )
+            })?;
+            let v = values[pi].map(|v| v.as_i64()).unwrap_or(-1);
+            self.validate_face_index(v, index, vertex_count)
+        };
+        let a = get_index("vertex1")?;
+        let b = get_index("vertex2")?;
+        let color = color_indices(&element).and_then(|(r, g, bl)| {
+            Some([
+                values[r]?.as_color_channel(element.scalar_type(r)),
+                values[g]?.as_color_channel(element.scalar_type(g)),
+                values[bl]?.as_color_channel(element.scalar_type(bl)),
+            ])
+        });
+        let (alpha, _uv, extras) = record_extras(&element, &values);
+        Ok(Edge {
+            a,
+            b,
+            color,
+            alpha,
+            extras,
+        })
     }
 
     fn validate_face_index(&self, value: i64, face_index: u64, vertex_count: u64) -> Result<u32> {

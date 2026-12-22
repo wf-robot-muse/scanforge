@@ -1,7 +1,7 @@
 //! Units: declaration, labelling, and scaling.
 //!
 //! The PLY format itself carries **no unit information** — a coordinate
-//! of `1.0` might be a meter, a foot, or a millimeter. PlyForge
+//! of `1.0` might be a meter, a foot, or a millimeter. ScanForge
 //! therefore refuses to convert until the units are declared, either by
 //! the user or by the file itself: some exporters write a header comment
 //! such as `comment units: meters`, and
@@ -22,7 +22,7 @@
 
 use crate::error::{ErrorKind, PlyError, Result};
 
-/// A length unit PlyForge understands.
+/// A length unit ScanForge understands.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Unit {
     /// Millimeters.
@@ -140,7 +140,7 @@ impl Unit {
                 return Err(PlyError::new(
                     ErrorKind::InvalidOption,
                     format!(
-                        "Unknown unit \"{text}\". PlyForge understands: mm, cm, m, km, \
+                        "Unknown unit \"{text}\". ScanForge understands: mm, cm, m, km, \
                          in, ft, yd, mi (full names like \"meters\" and \"feet\" also \
                          work). Example: -u m labels the output meters; -u m:ft \
                          converts meters to feet."
@@ -232,7 +232,7 @@ impl Units {
 /// Recognises declarations of the form `units: meters`, `unit: ft`,
 /// `units = m` (case-insensitive; symbols and full names; the value may
 /// be quoted or bracketed) anywhere in a `comment` / `obj_info` line.
-/// This is the *only* way a file can declare its units to PlyForge:
+/// This is the *only* way a file can declare its units to ScanForge:
 /// coordinate magnitude is never used to guess.
 ///
 /// Returns `None` — safely, so the caller falls back to asking the
@@ -382,7 +382,7 @@ fn parse_declaration(lower: &str, start: usize) -> Option<(usize, Option<Unit>)>
 pub fn missing_units_error() -> PlyError {
     PlyError::new(
         ErrorKind::MissingUnits,
-        "Units not declared, so PlyForge will not convert. The PLY format carries no \
+        "Units not declared, so ScanForge will not convert. The PLY format carries no \
          unit information and this file does not declare units in its header — a \
          coordinate of 1.0 could be a meter, a foot, or a millimeter, and guessing \
          wrong would silently produce a drawing at the wrong size. Declare the \
@@ -438,11 +438,11 @@ mod tests {
         assert_eq!(declared(&["Units: Feet"]), Some(Unit::Foot));
         assert_eq!(declared(&["UNITS=MM"]), Some(Unit::Millimeter));
         assert_eq!(
-            declared(&["PlyForge test house mesh, units: meters"]),
+            declared(&["ScanForge test house mesh, units: meters"]),
             Some(Unit::Meter)
         );
         assert_eq!(
-            declared(&["PlyForge calibration cube, units: feet, 10 x 10 x 10"]),
+            declared(&["ScanForge calibration cube, units: feet, 10 x 10 x 10"]),
             Some(Unit::Foot)
         );
         assert_eq!(

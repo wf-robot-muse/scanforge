@@ -1,10 +1,10 @@
-//! PlyForge dual-mode entry point (v0.3.0): one file, both jobs.
+//! ScanForge dual-mode entry point (v0.3.0): one file, both jobs.
 //!
 //! Opened with **no arguments** (double-click, Finder, file manager)
 //! this starts the GUI. Run with **arguments** it executes the CLI
-//! (`plyforge_cli::run_cli`) and never opens a window — convert and
+//! (`scanforge_cli::run_cli`) and never opens a window — convert and
 //! `views` subcommand, all switches, documented exit codes. The
-//! dispatch decision itself lives in `plyforge_cli::launch_mode` so
+//! dispatch decision itself lives in `scanforge_cli::launch_mode` so
 //! it is unit-tested without launching a GUI.
 //!
 //! On Windows release builds the binary is GUI-subsystem
@@ -20,14 +20,14 @@ use std::process::ExitCode;
 
 fn main() -> ExitCode {
     let argv: Vec<String> = std::env::args().skip(1).collect();
-    match plyforge_cli::launch_mode(&argv) {
-        plyforge_cli::LaunchMode::Gui => {
-            plyforge_gui_lib::run();
+    match scanforge_cli::launch_mode(&argv) {
+        scanforge_cli::LaunchMode::Gui => {
+            scanforge_gui_lib::run();
             ExitCode::from(0)
         }
-        plyforge_cli::LaunchMode::Cli => {
+        scanforge_cli::LaunchMode::Cli => {
             attach_parent_console();
-            ExitCode::from(plyforge_cli::run_cli(&argv) as u8)
+            ExitCode::from(scanforge_cli::run_cli(&argv) as u8)
         }
     }
 }
@@ -38,10 +38,10 @@ fn main() -> ExitCode {
 fn attach_parent_console() {}
 
 /// Windows: attach to the parent process's console so CLI output
-/// lands in the terminal the user ran PlyForge from.
+/// lands in the terminal the user ran ScanForge from.
 ///
 /// The subtlety is redirection: when the user runs
-/// `PlyForge.exe scan.ply -u m > log.txt` or pipes output, cmd/
+/// `ScanForge.exe scan.ply -u m > log.txt` or pipes output, cmd/
 /// PowerShell pass valid file/pipe handles as stdout/stderr even to
 /// a GUI-subsystem child. `AttachConsole` would replace those with
 /// the console, sending output to the screen and leaving the file

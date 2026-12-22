@@ -46,7 +46,7 @@ ANSI_1252
   9
 $LASTSAVEDBY
   1
-PlyForge
+ScanForge
   9
 $INSBASE
  10
@@ -1705,7 +1705,7 @@ AcDbSymbolTableRecord
 100
 AcDbRegAppTableRecord
   2
-PLYFORGE
+SCANFORGE
  70
 0
   0
@@ -2061,7 +2061,7 @@ ACAD_VISUALSTYLE
 350
 16
   3
-PLYFORGE_META
+SCANFORGE_META
 350
 2D
   0
@@ -2124,7 +2124,7 @@ ByLayer
 Global
 350
 21
-  0
+{{TEXTURE_MATERIAL_ENTRY}}  0
 DICTIONARY
   5
 F
@@ -2985,11 +2985,11 @@ AcDbDictionary
 281
 1
   3
-CREATED_BY_PLYFORGE
+CREATED_BY_SCANFORGE
 350
 2E
   3
-WRITTEN_BY_PLYFORGE
+WRITTEN_BY_SCANFORGE
 350
 2F
   0
@@ -3003,7 +3003,7 @@ DictionaryVariables
 280
 0
   1
-PlyForge
+ScanForge
   0
 DICTIONARYVAR
   5
@@ -3015,7 +3015,7 @@ DictionaryVariables
 280
 0
   1
-PlyForge
-  0
+ScanForge
+{{TEXTURE_MATERIAL}}  0
 ENDSEC
 "#;

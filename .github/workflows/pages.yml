@@ -43,7 +43,7 @@ jobs:
         uses: swatinem/rust-cache@v2
 
       # Prebuilt wasm-bindgen CLI matching the pinned crate version
-      # (crates/plyforge-wasm/Cargo.toml). Compiling wasm-bindgen-cli
+      # (crates/scanforge-wasm/Cargo.toml). Compiling wasm-bindgen-cli
       # from source in CI is slow and flaky; the release tarball is not.
       - name: Install wasm-bindgen CLI (prebuilt, pinned)
         run: |
@@ -53,10 +53,10 @@ jobs:
 
       - name: Build WebAssembly package
         run: |
-          cargo build -p plyforge-wasm --target wasm32-unknown-unknown --release
+          cargo build -p scanforge-wasm --target wasm32-unknown-unknown --release
           mkdir -p web/pkg
           wasm-bindgen --target web --out-dir web/pkg \
-            target/wasm32-unknown-unknown/release/plyforge_wasm.wasm
+            target/wasm32-unknown-unknown/release/scanforge_wasm.wasm
           ls -la web/pkg
 
       - uses: actions/configure-pages@v5

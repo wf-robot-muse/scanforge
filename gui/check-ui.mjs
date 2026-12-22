@@ -1,4 +1,4 @@
-// PlyForge UI contract checks (v0.5.0): lightweight static assertions
+// ScanForge UI contract checks (v0.5.0): lightweight static assertions
 // over the GUI + web frontends. Run from the repo root:
 //
 //     node gui/check-ui.mjs
@@ -128,7 +128,7 @@ check("web: memory release hooks (revoke + wasm free + file drop)",
   const sandbox = {};
   vm.createContext(sandbox);
   vm.runInContext(read("gui/history.js"), sandbox);
-  const H = sandbox.PlyForgeHistory;
+  const H = sandbox.ScanForgeHistory;
   const entry = (id, startedAt, extra = {}) => ({
     id, task: "convert", fileName: `${id}.ply`, startedAt,
     status: "done", durationMs: 1200,
@@ -202,7 +202,7 @@ const tauri = read("src-tauri/src/lib.rs");
 check("tauri: inspect returns declared_units",
   tauri.includes("declared_units: Option<String>") &&
     tauri.includes("info.declared_units"));
-const wasm = read("crates/plyforge-wasm/src/lib.rs");
+const wasm = read("crates/scanforge-wasm/src/lib.rs");
 check("wasm: inspect returns declared_units",
   wasm.includes('\\"declared_units\\":') && wasm.includes("info.declared_units"));
 
